@@ -10,20 +10,29 @@ process.env.HOME = root;
 process.env.PI_CODING_AGENT_DIR = root;
 process.env.SENPI_CODING_AGENT_DIR = root;
 const pkg = process.argv[2] === "senpi" ? "@code-yeongyu/senpi" : "@earendil-works/pi-coding-agent";
-const { ModelRuntime, createAgentSession, SettingsManager, SessionManager, createExtensionRuntime } = await import(pkg);
+const { ModelRuntime, createAgentSession, SettingsManager, SessionManager, createExtensionRuntime } =
+  await import(pkg);
 const runtime = await ModelRuntime.create({
-  authPath: join(root, "auth.json"), modelsPath: null, modelsStorePath: join(root, "catalog.json"),
-  allowModelNetwork: false, refreshOnCreate: false,
+  authPath: join(root, "auth.json"),
+  modelsPath: null,
+  modelsStorePath: join(root, "catalog.json"),
+  allowModelNetwork: false,
+  refreshOnCreate: false,
 });
 let session;
 try {
   const loader = {
     getExtensions: () => ({ extensions: [], errors: [], runtime: createExtensionRuntime() }),
-    getSkills: () => ({ skills: [], diagnostics: [] }), getPrompts: () => ({ prompts: [], diagnostics: [] }),
-    getThemes: () => ({ themes: [], diagnostics: [] }), getAgentsFiles: () => ({ agentsFiles: [] }),
-    getSystemPrompt: () => "Ata probe", getSystemPromptSource: () => undefined,
-    getAppendSystemPrompt: () => [], getAppendSystemPromptSources: () => [],
-    extendResources() {}, async reload() {},
+    getSkills: () => ({ skills: [], diagnostics: [] }),
+    getPrompts: () => ({ prompts: [], diagnostics: [] }),
+    getThemes: () => ({ themes: [], diagnostics: [] }),
+    getAgentsFiles: () => ({ agentsFiles: [] }),
+    getSystemPrompt: () => "Ata probe",
+    getSystemPromptSource: () => undefined,
+    getAppendSystemPrompt: () => [],
+    getAppendSystemPromptSources: () => [],
+    extendResources() {},
+    async reload() {},
   };
   const sessions = join(root, "sessions");
   const manager = SessionManager.create(root, sessions);
@@ -31,10 +40,25 @@ try {
   assert.ok(model);
   await runtime.setRuntimeApiKey("openai", "fixture-only");
   ({ session } = await createAgentSession({
-    cwd: root, agentDir: root, model, modelRuntime: runtime, sessionManager: manager,
-    settingsManager: SettingsManager.inMemory({ retry: { enabled: false } }), resourceLoader: loader,
-    tools: ["evidence"], customTools: [{ name: "evidence", label: "Read", description: "Read evidence",
-      parameters: { type: "object", properties: {} }, async execute() { return { content: [], details: {} }; } }],
+    cwd: root,
+    agentDir: root,
+    model,
+    modelRuntime: runtime,
+    sessionManager: manager,
+    settingsManager: SettingsManager.inMemory({ retry: { enabled: false } }),
+    resourceLoader: loader,
+    tools: ["evidence"],
+    customTools: [
+      {
+        name: "evidence",
+        label: "Read",
+        description: "Read evidence",
+        parameters: { type: "object", properties: {} },
+        async execute() {
+          return { content: [], details: {} };
+        },
+      },
+    ],
   }));
   assert.deepEqual(session.getActiveToolNames(), ["evidence"]);
   manager.appendCustomEntry("ata-marker", { state: "started" });
@@ -47,9 +71,15 @@ try {
   const reopened = SessionManager.open(manager.getSessionFile(), sessions);
   const entries = await reopened.getEntries();
   assert.equal(reopened.getSessionId(), manager.getSessionId());
-  assert.ok(entries.some(e => e.type === "custom" && e.customType === "ata-marker"));
-  assert.ok(entries.some(e => e.type === "message" && e.message.role === "user"));
-  console.log({ pkg, tools: session.getActiveToolNames(), markerOnly, restored: true, stats: typeof session.getSessionStats });
+  assert.ok(entries.some((e) => e.type === "custom" && e.customType === "ata-marker"));
+  assert.ok(entries.some((e) => e.type === "message" && e.message.role === "user"));
+  console.log({
+    pkg,
+    tools: session.getActiveToolNames(),
+    markerOnly,
+    restored: true,
+    stats: typeof session.getSessionStats,
+  });
 } finally {
   await session?.dispose();
   await runtime.settleCredentialWrites?.();

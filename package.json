@@ -1,0 +1,66 @@
+{
+  "name": "@goberomsu/ata",
+  "version": "0.1.0",
+  "description": "Find, cite and deliberately capture knowledge in local Markdown vaults.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GoBeromsu/ata.git"
+  },
+  "homepage": "https://github.com/GoBeromsu/ata",
+  "bugs": "https://github.com/GoBeromsu/ata/issues",
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "bin": {
+    "ata": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "defaults",
+    "README.md",
+    "LICENSE",
+    "npm-shrinkwrap.json"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc --noEmit",
+    "dev": "node src/cli.ts",
+    "test": "node --test tests/*.test.ts",
+    "format": "biome format --write src tests scripts",
+    "lint": "biome check src tests scripts",
+    "verify": "npm run check && npm run build && npm test"
+  },
+  "dependencies": {
+    "@code-yeongyu/senpi": "2026.12.20-2",
+    "@earendil-works/pi-tui": "npm:@code-yeongyu/senpi-tui@2026.12.20-2",
+    "@inquirer/prompts": "10.0.1",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "chalk": "6.0.0",
+    "commander": "15.1.0",
+    "defuddle": "0.19.13",
+    "linkedom": "0.18.15",
+    "minisearch": "7.2.0",
+    "mustache": "4.2.0",
+    "node-fetch": "3.3.2",
+    "piscina": "5.4.0",
+    "proper-lockfile": "4.1.2",
+    "request-filtering-agent": "3.3.1",
+    "semver": "7.8.6",
+    "typebox": "1.4.10",
+    "write-file-atomic": "8.0.0",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@types/mustache": "4.2.6",
+    "@types/node": "24.19.5",
+    "@types/proper-lockfile": "4.1.4",
+    "@types/semver": "7.8.0",
+    "@types/write-file-atomic": "4.0.3",
+    "@xterm/headless": "6.0.0",
+    "typescript": "7.1.2"
+  }
+}

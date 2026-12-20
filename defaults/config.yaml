@@ -1,0 +1,35 @@
+# An absolute vault path is set by ata init. Relative paths start at ATA_HOME.
+version: 1
+# Leave model unset for local retrieval. Choose an authenticated Pi provider/model for synthesis.
+# model: openai-codex/gpt-5.4
+defaultTemplate: reference
+templates:
+  reference:
+    folder: Sources
+    tags: [source]
+    fields:
+      kind: reference
+    body: |
+      # {{title}}
+
+      ## Source
+      {{content}}
+
+      ## My notes
+      {{reflection}}
+  idea:
+    folder: Ideas
+    tags: [idea]
+    fields:
+      kind: idea
+    body: |
+      # {{title}}
+
+      {{reflection}}
+
+      ## Evidence
+      {{content}}
+limits:
+  seconds: 90
+  turns: 5
+  results: 5

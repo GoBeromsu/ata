@@ -6,3 +6,9 @@
 - Ran both isolated SDK probes on Bun and Node. Tested the HTTP agent boundary on a disposable server. [Results](evaluation.md) and [decision](adr/0001-runtime.md).
 - Created the public repository and chose MIT for the original code. No connection to a personal vault or paid provider.
 - Next checkpoint is a tested local knowledge layer, followed by research, sessions, MCP, terminal and release verification. No working-product claim at this point.
+
+## 2026-12-20 · Lifecycle comparison
+
+- Superseded the initial Pi choice. [ADR 0003](adr/0003-runtime-ownership.md) weighs first-call recovery, bounded operation, goal ownership and upgrade costs above size. [ADR 0002](adr/0002-composition.md) lists existing solutions and the gaps requiring application code.
+- Executed 23 local transport scenarios including goal continuation, fallback, deadlines, repeated calls and the two prior SDK versions. Four fresh native login-store probes passed. Pinned Senpi and its matching TUI. TypeScript and production audit passed at this step.
+- Next implement the local evidence and profile boundaries, then connect them to native sessions.

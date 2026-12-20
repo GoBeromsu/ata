@@ -1,0 +1,1 @@
+Draft the requested piece for its intended audience using the supplied evidence. Cite the supporting passages inline. Keep interpretation and any new proposal clearly distinguishable. Produce a draft only.

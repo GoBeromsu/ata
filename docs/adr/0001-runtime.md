@@ -1,6 +1,6 @@
 # 0001 · Embed upstream Pi with TypeScript on Node 24
 
-Accepted 2026-12-20. See [source identities](../research/prior-art.md) and [probe results](../evaluation.md). Both candidates can satisfy the core agent requirement. No fork or new agent runtime is justified.
+Superseded on 2026-12-20 by [0003](0003-runtime-ownership.md) for runtime choice. The Node networking decision stands. See [source identities](../research/prior-art.md) and [probe results](../evaluation.md). Both candidates can satisfy the core agent requirement. No fork or new agent runtime is justified.
 
 | Requirement | Senpi 2026.12.20-2 | Pi 1.10.0 |
 | --- | --- | --- |

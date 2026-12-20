@@ -12,3 +12,24 @@ macOS arm64. In independent empty directories install either `@code-yeongyu/senp
 All four runs allowed only the fixture evidence tool, exposed session stats, aborted an idle session and recovered a user message and custom marker under the same ID. A custom marker alone did **not** flush a file for either runtime. The harness uses a disposable key override and makes no inference call. Size depends on platform and package-manager storage.
 
 A separate IPv4 HTTP fixture tried `127.0.0.1` and `localhost` through `node-fetch@3.3.2` and `request-filtering-agent@3.3.1`. Node blocked both before the server handler. Bun reached it twice. Both extracted a Korean paragraph from a LinkeDOM document using Defuddle 0.19.13 with asynchronous fallback disabled.
+
+## Reassessment · actual requests on loopback, 2026-12-20
+
+Same clean installation procedure as above. Copy [probe-policy.mjs](../scripts/probe-policy.mjs) and [probe-storage.mjs](../scripts/probe-storage.mjs) and use Node. Run `env -i HOME="$PWD" PATH="$PATH" node probe-storage.mjs senpi` and `env -i HOME="$PWD" PATH="$PATH" node probe-policy.mjs senpi normal`. Replace the final scenario with `stall`, `retry`, `repeat`, `fallback` or `goal`. Substitute `pi` for the other SDK. Install `@narumitw/pi-goal@0.58.3` alongside Pi 1.10.0 only for its goal scenario. The test server produces OpenAI-compatible synthetic SSE, never bills a provider and never receives a real key.
+
+| Observed behavior | Pi 1.6.0 → 1.10.0 | Senpi 2026.11.21-2 → 2026.12.20-2 |
+| --- | --- | --- |
+| Single native API-key prompt, later available in a fresh runtime, private file mode | both pass | both pass |
+| Explicit header API plus custom marker visible before first user message | unavailable in both | both pass |
+| Only fixture tool on wire, no vault AGENTS.md marker | both pass | both pass |
+| Simulated 64 input including 32 cached, 8 output | 32 input + 32 cache read + 8 output | same |
+| HTTP 503 once then success, one allowed retry | two requests | two requests |
+| Continuing 503, Senpi fallback policy supplied to both | two requests to primary, no switch | primary twice then configured backup |
+| No response, 500 ms Senpi wall cap, 1.9 s harness guard | guard called at ~1.9 s both times | stopped in 527 / 534 ms without guard, current version also emitted `turn_deadline_stop` |
+| Four identical tool rounds followed by text | five requests both times | five requests both times |
+| One goal wake allowed plus direct response | 1.10.0 with extension and separate limit issued two requests | both issued two with only goal builtin |
+| Repeated tool prompts | stable system text within run | stable system text within run |
+
+This tests a named configuration, not the impossibility of other arrangements. Pi has provider timeouts. A total cap differs from an idle timeout. The 550 ms observation of goal wakes doesn't certify arbitrary background schedules. These are synthetic counters, not measured savings. No auth refresh against a live account was attempted.
+
+Counted timestamped versions using `npm view <package> time --json` from 2026-11-20 05:51:14 inclusive to 2026-12-20 05:51:14 UTC exclusive, counting numeric-leading names. Seven Pi versions, 103 Senpi versions (28 unsuffixed). Compared installed public declarations across endpoints. The new Senpi returned Promises from session reads and stats. The same JavaScript probes with `await` succeeded on both versions. A cold npm install of the current Senpi + matching TUI alias with lifecycle scripts disabled passed the normal policy probe.
