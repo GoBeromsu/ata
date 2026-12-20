@@ -1,0 +1,216 @@
+import { readFile, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve, sep } from "node:path";
+import Mustache from "mustache";
+import { parse, parseDocument } from "yaml";
+import { z } from "zod";
+import {
+  directory,
+  exclusive,
+  hash,
+  publish,
+  readBounded,
+  relativeName,
+  replaceOwned,
+  statIfPresent,
+  subdirectory,
+  UserError,
+} from "./safety.ts";
+
+const field = z.union([
+  z.string().max(512),
+  z.number(),
+  z.boolean(),
+  z.array(z.string().max(128)).max(60),
+]);
+export const reserved = [
+  "title",
+  "tags",
+  "source",
+  "captured",
+  "snapshot",
+  "ata_id",
+  "sha256",
+  "template",
+  "previous_sha256",
+  "resolved_url",
+  "media_type",
+  "content_sha256",
+];
+const fieldKey = z
+  .string()
+  .regex(/^[\p{L}][\p{L}\p{N}_-]{0,63}$/u)
+  .refine((k) => !reserved.includes(k) && !Object.hasOwn(Object.prototype, k), "Reserved field");
+export const extraFields = z.record(fieldKey, field);
+export const templateName = z
+  .string()
+  .regex(/^[\p{L}\p{N}][\p{L}\p{N}_-]{0,48}$/u)
+  .refine((k) => !Object.hasOwn(Object.prototype, k));
+const template = z
+  .strictObject({
+    folder: z.string().refine(relativeName, "Use a relative, visible folder"),
+    tags: z
+      .array(
+        z
+          .string()
+          .trim()
+          .min(1)
+          .max(80)
+          .regex(/^[\p{L}\p{N}_/-]+$/u),
+      )
+      .max(40)
+      .default([]),
+    fields: extraFields.default({}),
+    body: z.string().min(1).max(16384),
+  })
+  .superRefine(({ body }, ctx) => {
+    try {
+      const names = ["title", "content", "reflection", "source", "captured", "snapshot"];
+      const parsed = Mustache.parse(body);
+      if (
+        !parsed.every(([kind, name]) => kind === "text" || (kind === "name" && names.includes(name))) ||
+        !parsed.some(([kind, name]) => kind === "name" && name === "content")
+      )
+        throw new Error();
+    } catch {
+      ctx.addIssue({
+        code: "custom",
+        path: ["body"],
+        message: "Use {{content}} and supported plain fields only",
+      });
+    }
+  });
+export const modelName = z
+  .string()
+  .max(180)
+  .regex(/^[\w.-]+\/[\w:/.-]+$/);
+export const configSchema = z
+  .strictObject({
+    version: z.literal(1),
+    vault: z.string().min(1).optional(),
+    model: modelName.optional(),
+    defaultTemplate: templateName,
+    templates: z.record(templateName, template),
+    limits: z
+      .strictObject({
+        seconds: z.number().int().min(2).max(600).default(90),
+        turns: z.number().int().min(1).max(12).default(5),
+        results: z.number().int().min(1).max(12).default(5),
+      })
+      .prefault({}),
+  })
+  .refine((c) => Object.hasOwn(c.templates, c.defaultTemplate), {
+    path: ["defaultTemplate"],
+    message: "Unknown template",
+  });
+
+export type Config = z.infer<typeof configSchema>;
+export type Workspace = {
+  home: string;
+  vault: string;
+  state: string;
+  config: Config;
+};
+export type Location = { home?: string; vault?: string; model?: string };
+
+export function homePath(options: Location = {}) {
+  return resolve(options.home ?? process.env.ATA_HOME ?? join(homedir(), ".ata"));
+}
+
+export const defaultFile = (name: string) =>
+  readFile(new URL(`../defaults/${name}`, import.meta.url), "utf8");
+export async function optionalText(path: string, limit = 65_536) {
+  if (!(await statIfPresent(path))) return;
+  return (await readBounded(path, limit)).toString("utf8");
+}
+
+export function parseConfig(source: string): Config {
+  let raw: unknown;
+  try {
+    raw = parse(source, { maxAliasCount: 0, prettyErrors: false });
+  } catch {
+    throw new UserError("config.yaml is invalid YAML. Check indentation and duplicate keys.");
+  }
+  const parsed = configSchema.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new UserError(
+      `Invalid config.yaml • ${issue?.path.join(".") || "schema"} (v1). Check the example in defaults/config.yaml.`,
+    );
+  }
+  return parsed.data;
+}
+
+export async function configText(home: string) {
+  return (await optionalText(join(home, "config.yaml"))) ?? (await defaultFile("config.yaml"));
+}
+
+export async function settings(options: Location = {}) {
+  const home = homePath(options);
+  const config = parseConfig(await configText(home));
+  if (options.model) {
+    if (!modelName.safeParse(options.model).success)
+      throw new UserError("Use provider/model for --model.");
+    config.model = options.model;
+  }
+  return { home, config };
+}
+
+export async function workspace(options: Location = {}): Promise<Workspace> {
+  const { home, config } = await settings(options);
+  const chosen = options.vault ?? process.env.ATA_VAULT;
+  const requested = chosen ? resolve(chosen) : config.vault && resolve(home, config.vault);
+  if (!requested)
+    throw new UserError(
+      "Choose a folder with ata init <folder> or --vault <folder>. Try ata demo first.",
+    );
+  const vault = await realpath(requested).catch(() => undefined);
+  if (!vault || !(await stat(vault)).isDirectory())
+    throw new UserError("Vault not found. Check --vault or use ata init <folder>.");
+  const root = await realpath(home).catch(() => home);
+  if (vault === root || vault.startsWith(root + sep) || root.startsWith(vault + sep))
+    throw new UserError("Keep your Ata profile outside your vault.");
+  const state = join(home, "workspaces", hash(vault).slice(0, 24));
+  return { home, config, vault, state };
+}
+
+export async function updateSetting(home: string, key: "vault" | "model", value?: string) {
+  await directory(home);
+  const file = join(home, "config.yaml");
+  await exclusive(file, async () => {
+    const original = await configText(home);
+    parseConfig(original);
+    const doc = parseDocument(original);
+    if (value) doc.set(key, value);
+    else doc.delete(key);
+    const next = doc.toString();
+    parseConfig(next);
+    await replaceOwned(file, next);
+  });
+}
+
+export async function initialize(options: Location & { vault: string }) {
+  const home = homePath(options);
+  const vault = await directory(resolve(options.vault));
+  const root = await realpath(home).catch(() => home);
+  if (vault === root || vault.startsWith(root + sep) || root.startsWith(vault + sep))
+    throw new UserError("Keep your Ata profile separate from your vault.");
+  await directory(home);
+  await subdirectory(home, "skills");
+  for (const name of [
+    "SOUL.md",
+    "USER.md",
+    "skills/ask.md",
+    "skills/compose.md",
+    "skills/verify.md",
+    "skills/research.md",
+  ]) {
+    await publish(join(home, name), await defaultFile(name));
+  }
+  await updateSetting(home, "vault", vault);
+  if (options.model) await updateSetting(home, "model", options.model);
+  const ws = await workspace({ ...options, vault });
+  await directory(ws.state);
+  await publish(join(ws.state, "MEMORY.md"), await defaultFile("MEMORY.md"));
+  return ws;
+}

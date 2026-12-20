@@ -1,9 +1,9 @@
 // Run from a clean directory with just ONE candidate installed. No live credential or network needed.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { existsSync } from "node:fs";
 
 const root = await mkdtemp(join(tmpdir(), "ata-probe-"));
 process.env.HOME = root;

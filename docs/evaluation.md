@@ -33,3 +33,9 @@ Same clean installation procedure as above. Copy [probe-policy.mjs](../scripts/p
 This tests a named configuration, not the impossibility of other arrangements. Pi has provider timeouts. A total cap differs from an idle timeout. The 550 ms observation of goal wakes doesn't certify arbitrary background schedules. These are synthetic counters, not measured savings. No auth refresh against a live account was attempted.
 
 Counted timestamped versions using `npm view <package> time --json` from 2026-11-20 05:51:14 inclusive to 2026-12-20 05:51:14 UTC exclusive, counting numeric-leading names. Seven Pi versions, 103 Senpi versions (28 unsuffixed). Compared installed public declarations across endpoints. The new Senpi returned Promises from session reads and stats. The same JavaScript probes with `await` succeeded on both versions. A cold npm install of the current Senpi + matching TUI alias with lifecycle scripts disabled passed the normal policy probe.
+
+## Local evidence and profiles · 2026-12-20
+
+`npm run verify` passed all seven tests in [vault.test.ts](../tests/vault.test.ts) on Node 24.24.0. Seven curated Korean and English queries over five notes returned the expected note and first line at rank one. A heading-only result initially beat the body. Skipping bare headings as standalone passages corrected that case. This tiny deterministic sample does not estimate real-world recall or semantic retrieval performance.
+
+Four concurrent saves of the same bytes with different titles produced one note. Tests covered an interrupted raw-only save, an edited snapshot, a moved note, original URL, changed source version, byte-for-byte CRLF preservation, rejection of reserved fields, custom folder and body, unsafe paths, proposal visibility, manual edits, undo and vault isolation. Real vaults were not opened. These tests cover local filesystems with hard links.

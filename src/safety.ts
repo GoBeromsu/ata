@@ -115,7 +115,8 @@ export async function directory(path: string): Promise<string> {
 
 // Resolve one component at a time before creating the next one.
 export async function subdirectory(root: string, relativePath: string): Promise<string> {
-  let current = root;
+  const base = await realpath(root);
+  let current = base;
   for (const part of relativePath.split("/")) {
     if (!part || part === ".." || part === "." || /[\\:]/.test(part))
       throw new UserError("Invalid directory.");
@@ -124,7 +125,10 @@ export async function subdirectory(root: string, relativePath: string): Promise<
     if (existing && !existing.isDirectory())
       throw new UserError("The destination contains a link or a file.");
     const actual = await directory(current);
-    if (relative(root, actual).split(sep)[0] === ".." || actual !== resolve(current))
+    if (
+      relative(base, actual).split(sep)[0] === ".." ||
+      actual.normalize("NFC") !== resolve(current).normalize("NFC")
+    )
       throw new UserError("Destination outside the vault.");
   }
   return current;

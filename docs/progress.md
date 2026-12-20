@@ -12,3 +12,8 @@
 - Superseded the initial Pi choice. [ADR 0003](adr/0003-runtime-ownership.md) weighs first-call recovery, bounded operation, goal ownership and upgrade costs above size. [ADR 0002](adr/0002-composition.md) lists existing solutions and the gaps requiring application code.
 - Executed 23 local transport scenarios including goal continuation, fallback, deadlines, repeated calls and the two prior SDK versions. Four fresh native login-store probes passed. Pinned Senpi and its matching TUI. TypeScript and production audit passed at this step.
 - Next implement the local evidence and profile boundaries, then connect them to native sessions.
+
+## 2026-12-20 · Local evidence and profiles
+
+- Local Markdown, Korean/English BM25+ passage search, capture, provenance, templates, editable procedures and reversible preferences implemented. Seven tests, type check and build passed. See [evaluation](evaluation.md).
+- Next exercise filtered public web research, then attach task and model sessions, stdio MCP, CLI, terminal and publishing. The current module checkpoint does not expose a CLI yet.

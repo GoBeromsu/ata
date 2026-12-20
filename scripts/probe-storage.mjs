@@ -1,9 +1,10 @@
 // Disposable SDK login with a synthetic key, without a provider request.
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+
 const root = await mkdtemp(join(tmpdir(), "ata-storage-"));
 process.env.HOME = root;
 process.env.PI_CODING_AGENT_DIR = root;

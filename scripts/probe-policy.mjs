@@ -1,6 +1,6 @@
 // Execute in a disposable installation. Tests ONLY loopback with a synthetic streaming provider.
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -58,7 +58,7 @@ const server = createServer(async (req, res) => {
                 tool_calls: [
                   {
                     index: 0,
-                    id: "call_" + captured.length,
+                    id: `call_${captured.length}`,
                     type: "function",
                     function: { name: "evidence", arguments: "{}" },
                   },
@@ -80,7 +80,7 @@ const server = createServer(async (req, res) => {
       },
     },
   ])
-    res.write("data: " + JSON.stringify({ ...reply, ...data }) + "\n\n");
+    res.write(`data: ${JSON.stringify({ ...reply, ...data })}\n\n`);
   res.end("data: [DONE]\n\n");
 });
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -90,7 +90,7 @@ await writeFile(
   JSON.stringify({
     providers: {
       fixture: {
-        baseUrl: "http://127.0.0.1:" + server.address().port + "/v1",
+        baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
         api: "openai-completions",
         apiKey: "fixture",
         models: [
