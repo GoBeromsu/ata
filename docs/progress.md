@@ -73,3 +73,9 @@
 
 - Reproduced both 0.1.0 findings. Applied the [existing search and autocomplete controls](adr/0008-passage-and-picker.md). All 38 local tests and the compiled PTY check passed.
 - Next run the hosted matrix for this revision and the release tag. Compare the attested archive to the local build, check a clean install and upgrade both 0.1.0 prefixes with precomputed hashes.
+
+## 2026-12-20 · Released and verified 0.1.1
+
+- [Public release](https://github.com/GoBeromsu/ata/releases/tag/v0.1.1) from `465a092` passed the [tag matrix and publication](https://github.com/GoBeromsu/ata/actions/runs/50597906562). Verified the attested bytes, public clean install, Korean and English PTYs, MCP client and real manual and automatic upgrades from 0.1.0. [Results and limits](evaluation.md).
+- Added a regression test for profile edits and approved memory in fresh CLI requests. All 39 tests, Biome, build and production audit passed locally. The tagged package and main have the same application code. The public release is ready to use.
+- To resume development, follow [CONTRIBUTING](../CONTRIBUTING.md). Keep the Senpi SDK, TUI and PTY pinned together and repeat the policy probes before changing them. Live paid accounts, browser sessions and personal notes were deliberately excluded. No further release is pending.

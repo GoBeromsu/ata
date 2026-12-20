@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { mkdir, readFile, rename } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rename } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
@@ -97,4 +97,33 @@ test("Running inside a vault never selects the vault's Senpi provider or credent
   for (const name of ["models.json", "auth.json"])
     await rename(join(project, "agent", name), join(shared, name));
   assert.deepEqual(await list(), ["fixture/fixture"]);
+});
+
+test("Fresh CLI requests use edited instructions and only approved, current memory", async (t) => {
+  const { env, ws, requests, authorized } = await provider(t);
+  await invoke(env, "model", "fixture/fixture");
+  const ask = async () => {
+    const result = await invoke(env, "ask", "retrieval");
+    assert.equal(result.summary, "Retrieved evidence [1]");
+    return JSON.stringify(requests.at(-1));
+  };
+  const before = await ask();
+  const markers = [
+    ["SOUL.md", "VOICE_SEA"],
+    ["USER.md", "STYLE_LAKE"],
+    ["skills/ask.md", "ASK_RIVER"],
+  ] as const;
+  for (const [path, marker] of markers) {
+    assert.ok(!before.includes(marker));
+    await appendFile(join(ws.home, path), `\n${marker}\n`);
+  }
+  const proposal = await invoke(env, "memory", "propose", "APPROVAL_BOAT");
+  const pending = await ask();
+  for (const [, marker] of markers) assert.ok(pending.includes(marker));
+  assert.doesNotMatch(pending, /APPROVAL_BOAT/);
+  await invoke(env, "memory", "approve", proposal.id);
+  assert.match(await ask(), /APPROVAL_BOAT/);
+  await invoke(env, "memory", "undo");
+  assert.doesNotMatch(await ask(), /APPROVAL_BOAT/);
+  assert.deepEqual(authorized, [true, true, true, true]);
 });

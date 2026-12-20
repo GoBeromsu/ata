@@ -1,5 +1,24 @@
 # Evaluation
 
+## What the MVP demonstrates
+
+Use `npm ci --ignore-scripts`, `npm run lint` and `npm run verify` on a checkout. The suite creates disposable profiles and vaults. Model fixtures use a local endpoint. Live HTTPS, local model and signed release checks are separate experiments recorded below.
+
+| User action | What was observed | Scope of the check |
+| --- | --- | --- |
+| 1. Sign in once | [Masked native login](../tests/terminal.test.ts) authenticated two later questions in a new terminal. | Disposable Senpi provider. No live account, OAuth refresh or plan entitlement test. |
+| 2. Ask about Markdown | [Korean and English questions](../tests/vault.test.ts) returned known notes and paragraphs. | Lexical matching on synthetic data. |
+| 3. Inspect an answer | [Open a citation](../tests/terminal.test.ts) with a number and Enter. Ctrl+O revealed the location and hash. | Number checks cannot prove factual support. |
+| 4. Research without saving | Public lookups returned references and Defuddle extracted an article. Hashes in the test vault stayed unchanged. | The profile records questions and references. Web requests leave the device. |
+| 5. Save deliberately | [Template tests](../tests/vault.test.ts) validated metadata and byte-preserving snapshots. | Local filesystem with hard links. |
+| 6. Save again | Concurrent identical captures produced one note. An edited source received a new revision. | Content and source identity, no semantic deduplication. |
+| 7. Interrupt and resume | [SIGINT](../tests/cli.test.ts) returned 130. A new process completed attempt two under the same ID. | A retry reads current evidence. It can cost tokens. |
+| 8. Cancel delegated work | [A live parsing worker](../tests/research.test.ts) and [the fixture Aside CLI](../tests/aside.test.ts) exited after interruption. | No model subagents. An external browser task may outlive its CLI. |
+| 9. Change preferences | The interview waited for review. [Repeated questions](../tests/cli.test.ts) used manual edits and respected approval and undo. | Tested what entered the request. Model adherence can vary. |
+| 10. Use an MCP client | [External stdio client](../tests/mcp.test.ts) searched and opened an original. An optional grant allowed one exact draft. | The default grant includes all eligible notes in the chosen folder. |
+| 11. Inspect usage | A real local llama.cpp response reported 626 cache-read tokens on a repeated query. [Fixture tests](../tests/tasks.test.ts) covered accounting and retry. | Cost unknown. Cache hits depend on the provider. |
+| 12. Start from scratch | [Smoke check](../scripts/smoke.mjs) installed the package outside the checkout. Public release checks include a separate anonymous download. | macOS and Linux with Node.js 24.15+ and npm. |
+
 ## Runtime probes · 2026-12-20 UTC
 
 macOS arm64. In independent empty directories install either `@code-yeongyu/senpi@2026.12.20-2` or `@earendil-works/pi-coding-agent@1.10.0` with `bun add --exact --ignore-scripts`. Copy [probe-runtime.mjs](../scripts/probe-runtime.mjs) to each, run `env -i HOME="$PWD" PATH="$PATH" node probe-runtime.mjs pi` (or `senpi`), then repeat with Bun 1.4.2.
@@ -111,3 +130,14 @@ A shorter MCP query matching the exact capture title initially selected the pers
 ## Patch candidate 0.1.1 · 2026-12-20
 
 Both regressions failed on 0.1.0. The test saw `interview` first, and the reflection instead of the paragraph with 84%. On the same three-note fixture used with the public CLI, the compiled patch returned the evidence on line 22 for `인출 연습` and the reflection on line 19 for `참가자 수도`. The original heading remained available. The 52 × 22 PTY showed `search`, `research`, `aside`, `recent` and `capture` in that order with the draft still on row 20. The 49 × 20 test also filtered `/as`, completed it with Tab and returned with Esc. All 38 tests, Biome, type checks, build and production dependency audit passed locally. No new dependencies.
+
+## Public 0.1.1 · 2026-12-20
+
+[Main](https://github.com/GoBeromsu/ata/actions/runs/50597784325) and [tag](https://github.com/GoBeromsu/ata/actions/runs/50597906562) passed the full three-job matrix with 38 tests plus the install check. The [release](https://github.com/GoBeromsu/ata/releases/tag/v0.1.1) contains a 91,578-byte `ata.tgz` with SHA-256 `7bafa9dd82ea03886fa20d9ea57ae850cb1cc8642b78ef6a4daeadbfbe574883`. Verified GitHub's attestation for the publisher workflow, tag and source commit `465a09209e82e6c480bb227bf48f0429dab994a1`. The anonymous latest download matched byte for byte. All 30 files matched the unpacked local candidate. The local and hosted compressed archives themselves had different digests.
+
+- An empty HOME and prefix installed the public release with lifecycle scripts off in 11 seconds here. Default automatic updates were off. Live research left the test vault unchanged. Repeated text and URL captures each produced one note. An external MCP client found and read the original line 22 with the short title query. It could confirm a preapproved draft twice, producing one note. It could not substitute different text. Both server processes exited.
+- Two independent **public 0.1.0 to public 0.1.1** upgrades succeeded. On one prefix, `ata update --check` identified the patch and `ata update` installed it. Hashes of three visible notes, their three original snapshots, the voice, preferences and configuration stayed unchanged. Its previously failing title lookup now returned the original in the CLI and over MCP.
+- On the other prefix, the ordinary PTY launch after `ata update --enable` installed the patch. A prior launch with `ATA_NO_UPDATE=1` had left the check due. The next ordinary launch opened the TUI without changing the check time. The existing note, configuration and edited profile digests matched. The same test on an already-current prefix opened the TUI without installing. Updates were disabled again in both test profiles. An unauthenticated metadata request briefly returned the previous release during propagation. Both updater clients resolved the new release.
+- The installed demo kept the draft on row 26 (92 × 28 Korean dark) and row 20 (52 × 22 English light). The same five commands appeared first, ordered from `/search` to `/capture`. Both demo processes restored the terminal and removed their sample workspaces.
+- The installed CLI reused one native fixture login in four fresh processes. Editing `SOUL.md`, `USER.md` and `skills/ask.md` changed the next request. A proposed memory was absent until approval, present once approved and absent again after undo. The extra regression test on main raises the local total to 39. No change to the shipped application.
+- A separate compiled CLI experiment wrote 500 small synthetic Korean notes with similar language and one target. `인출 연습` and `인출 연습은 일주일 뒤 정답률에 어떤 영향을 줬어?` each found the target's line 10 first, with no notes skipped. The two processes took 270 and 239 ms including startup on this Mac. These two runs used a warm filesystem. They do not establish typical performance or retrieval quality.
