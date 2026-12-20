@@ -128,7 +128,7 @@ test("A real PTY opens the Korean demo, follows a citation, resizes, handles the
   term.send("\t");
   await wait(100);
   term.send("\r");
-  const found = await term.see(/84%[\s\S]*번호 ↵/);
+  const found = await term.see(/84%[\s\S]*번호 ↵[\s\S]*예시 · 종료 시 삭제/);
   assert.doesNotMatch(found, /\.md|sha256|cache|a t a/);
   assert.equal(row(found), anchor);
   term.send("\x0f");
@@ -161,7 +161,10 @@ test("A real PTY opens the Korean demo, follows a citation, resizes, handles the
   await term.see(/다시 읽기보다/);
   await term.enter("/details");
   await term.see(/05 - 회상\.md:8/);
+  await term.enter("/note 임시 기록 | 읽은 뒤 다시 떠올리기");
+  await term.see(/종료하면 삭제됩니다[\s\S]*\/init/);
   await term.close();
+  assert.deepEqual(await readdir(f.ws.vault), []);
   assert.ok(!(await readdir(f.root)).some((name) => name.startsWith("ata-demo-")));
 });
 
@@ -283,5 +286,22 @@ test("One masked login in a PTY authenticates two later turns in a fresh termina
   await term.see(/Second answer[\s\S]*No\. ↵/);
   assert.deepEqual(f.authorized, [true, true]);
   assert.ok(!term.bytes().includes(f.secret));
+  await term.close();
+});
+
+test("Verification opens with evidence. An uncited model answer leaves the source usable without retrying", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, ["--model", "fixture/fixture"]);
+  await term.see(/무엇을 찾을까요/);
+  await term.enter("/verify retrieval");
+  const verified = await term.see(/Retrieved evidence[\s\S]*PRIVATE_PASSAGE[\s\S]*번호 ↵/);
+  assert.doesNotMatch(verified, /Evidence\.md/);
+  f.behavior.answer = "UNSUPPORTED_CLAIM [39]";
+  await term.enter("spaced intervals");
+  const safe = await term.see(/PRIVATE_PASSAGE[\s\S]*인용 번호[\s\S]*번호 ↵/);
+  assert.doesNotMatch(safe, /UNSUPPORTED_CLAIM|Retrieved evidence/);
+  await term.enter("1");
+  await term.see(/Evidence\.md:3[\s\S]*Nearby paragraph/);
+  assert.equal(f.requests.length, 2);
   await term.close();
 });

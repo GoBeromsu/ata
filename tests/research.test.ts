@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Worker } from "node:worker_threads";
 import { capture } from "../src/capture.ts";
-import { extractHtml, research, wikiResults, workResults } from "../src/research.ts";
+import { extractHtml, research, topicMatches, wikiResults, workResults } from "../src/research.ts";
 import { fixture } from "./fixture.ts";
 
 const url = "https://example.org/article";
@@ -60,13 +60,14 @@ test("Topic responses distinguish metadata from abstracts and retain source URLs
   const works = workResults({
     message: {
       items: [
-        { title: ["Paper"], URL: "https://doi.org/10.1/2" },
+        { title: ["Paper"], URL: "https://doi.org/10.1/2", published: { "date-parts": [[2025]] } },
         { title: ["No"], URL: "file:///oops" },
         { title: ["Work"], URL: "https://doi.org/10.1/3", abstract: "<p>Important finding</p>" },
       ],
     },
   });
   assert.equal(works.length, 2);
+  assert.equal(works[0]?.title, "Paper (2025)");
   assert.match(works[0]?.text ?? "", /Bibliographic/);
   assert.match(works[1]?.text ?? "", /Important finding/);
 });
@@ -83,4 +84,34 @@ test("Research blocks non-public targets and credentials", async () => {
   ]) {
     await assert.rejects(research(value, 3, AbortSignal.timeout(2500)), /blocked|HTTP|credentials/);
   }
+});
+
+test("A topic needs every search term, preserves source mix, de-duplicates and skips partial titles", () => {
+  const notes = wikiResults(
+    {
+      pages: [
+        { key: "River", title: "저수지", excerpt: "급수조에서 물을 인출한다" },
+        { key: "Study", title: "기억의 인출", excerpt: "연습을 통해 기억을 강화한다" },
+        { key: "Recall", title: "인출 연습", excerpt: "다시 기억하기" },
+      ],
+    },
+    "ko",
+  );
+  const articles = workResults({
+    message: {
+      items: [
+        { title: ["문장 번역 연습"], URL: "https://doi.org/10.1/a" },
+        { title: ["인출 연습 연구"], URL: "https://doi.org/10.1/b" },
+      ],
+    },
+  });
+  const result = topicMatches("인출 연습", [notes, articles, notes], 3);
+  assert.ok(result.partial);
+  assert.deepEqual(
+    result.items.map((i) => i.title),
+    ["기억의 인출", "인출 연습 연구", "인출 연습"],
+  );
+  assert.equal(topicMatches("인출 연습", [notes, articles], 1).items.length, 1);
+  assert.deepEqual(topicMatches("코끼리 관찰", [notes, articles], 5).items, []);
+  assert.deepEqual(topicMatches("x", [], 5), { items: [], partial: false });
 });

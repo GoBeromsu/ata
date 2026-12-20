@@ -174,7 +174,9 @@ export function show(page: Page, width: number, p: Colors, t: Translate) {
       }
     if (page.items?.length) {
       if (page.text) rows.push(p.quiet(t("출처", "Sources")), "");
-      rows.push(...resultLines(page.items, w, p, !!page.expanded, !!page.text));
+      rows.push(
+        ...resultLines(page.items, w, p, !!page.expanded, !!page.text && page.job?.mode !== "verify"),
+      );
     }
     if (page.expanded) {
       const { job, details } = page;

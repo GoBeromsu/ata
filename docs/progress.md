@@ -57,3 +57,9 @@
 
 - Hosted verification passed for the reading and Aside changes. A new PTY authenticated a fixture once and reused the grant for two requests. Reproduced and fixed project runtime discovery and a model-free resume calling a previously selected model. [Decision](adr/0006-provider-scope.md). All 35 local tests passed, audit clean.
 - Remaining release gate is the public user guide, then a main run, tag run, independent download and fresh install, followed by an opt-in upgrade from a disposable older version.
+
+## 2026-12-20 · Release candidate 0.1.0
+
+- [Korean guide](guide.md), [English guide](english.md), security reporting and contribution instructions prepared. Private vulnerability reporting is enabled for this public repository. Kept only original Ata screens from disposable data in the repository.
+- Retested Korean, English, writing, verification and web lookups with an offline model. Improved the default profile, topic filtering, direct URL prompts, evidence on synthesis failures and the demo disposal notice. [Decision](adr/0007-topic-evidence.md). The offline model server is stopped.
+- 37 tests passed locally. Lint, production audit, internal documentation targets and a clean packed smoke install passed. Next verify the exact main revision, push tag `v0.1.0`, verify the hosted archive and exercise installation, the daily check and an actual upgrade in temp prefixes.

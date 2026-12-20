@@ -184,7 +184,7 @@ function* sections(note: Note) {
 }
 
 // Keep the original word. Add a form without one common Korean particle for natural questions.
-function forms(word: string) {
+export function forms(word: string) {
   const term = word.normalize("NFC").toLowerCase();
   const stem = term.replace(
     /^([가-힣]{2,}?)(?:에서는|으로는|에서|에게|으로|에는|이란|이|가|은|는|을|를|와|과|에|의|도|로)$/u,
@@ -225,6 +225,16 @@ const filler = new Set([
   "대한",
   "했지",
 ]);
+
+export function searchTerms(query: string) {
+  const terms = clean(query)
+    .trim()
+    .split(/[\p{P}\p{Z}\s]+/u)
+    .filter(Boolean)
+    .slice(0, 40);
+  const useful = terms.filter((term) => !filler.has(term.toLowerCase()));
+  return (useful.length ? useful : terms).join(" ");
+}
 
 export async function buildIndex(ws: Workspace, signal?: AbortSignal) {
   const index = new MiniSearch<Indexed>({
@@ -289,14 +299,9 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal) {
     skipped,
     limited,
     search(query: string, limit = ws.config.limits.results): Evidence[] {
-      const terms = clean(query)
-        .trim()
-        .split(/[\p{P}\p{Z}\s]+/u)
-        .filter(Boolean)
-        .slice(0, 40);
-      if (!terms.length) return [];
-      const useful = terms.filter((t) => !filler.has(t.toLowerCase()));
-      const results = index.search((useful.length ? useful : terms).join(" "), {
+      const terms = searchTerms(query);
+      if (!terms) return [];
+      const results = index.search(terms, {
         prefix: (term) => term.length >= 2,
         boost: { title: 2.1, heading: 1.3, tags: 1.8, path: 0.65 },
       });

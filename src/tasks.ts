@@ -46,6 +46,7 @@ type Hooks = {
   signal: AbortSignal;
   onProgress?: (stage: string) => void;
   onStart?: (id: string) => void;
+  onModelFailure?: (answer: Answer) => void;
 };
 
 const marker = "ata-run-v1";
@@ -113,10 +114,12 @@ async function execute(ws: Workspace, manager: SessionManager, run: Run, hooks: 
   manager.appendCustomEntry(marker, run);
   const deadline = AbortSignal.timeout(ws.config.limits.seconds * 1000);
   const combined = AbortSignal.any([signal, deadline]);
+  let evidence: Awaited<ReturnType<typeof collect>> | undefined;
   try {
     hooks.onStart?.(id);
     combined.throwIfAborted();
-    const { source, items, notices } = await collect(ws, run, { ...hooks, signal: combined });
+    evidence = await collect(ws, run, { ...hooks, signal: combined });
+    const { source, items, notices } = evidence;
     run.sources = items.map(({ path, line, digest }) => ({ path: redact(path), line, digest }));
     combined.throwIfAborted();
     let summary: string | undefined;
@@ -124,7 +127,9 @@ async function execute(ws: Workspace, manager: SessionManager, run: Run, hooks: 
     else if (run.model) {
       onProgress?.("Reading evidence");
       summary = await synthesize(ws, {
-        query: run.query,
+        query: source
+          ? `What is this page for? Summarize its key point and cite [1].\n${run.query}`
+          : run.query,
         model: run.model,
         mode: run.mode,
         items,
@@ -149,6 +154,10 @@ async function execute(ws: Workspace, manager: SessionManager, run: Run, hooks: 
       throw new UserError(
         `${signal.aborted ? "Cancelled" : "Time limit reached"}. Retry explicitly with ata resume ${id.slice(0, 18)}.`,
       );
+    if (evidence?.items.length && run.model) {
+      run.ended = new Date().toISOString();
+      hooks.onModelFailure?.({ job: { id, ...run }, ...evidence });
+    }
     throw error;
   } finally {
     run.ended ??= new Date().toISOString();

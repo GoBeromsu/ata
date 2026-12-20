@@ -1,4 +1,5 @@
 import { Readable } from "node:stream";
+import MiniSearch from "minisearch";
 import fetch from "node-fetch";
 import { Piscina } from "piscina";
 import { useAgent } from "request-filtering-agent";
@@ -7,7 +8,7 @@ import type { Source } from "./capture.ts";
 import type extract from "./extract.ts";
 import type { Extraction } from "./extract.ts";
 import { clean, hash, publicUrl, redact, UserError } from "./safety.ts";
-import { type Evidence, MAX_NOTE } from "./vault.ts";
+import { type Evidence, forms, MAX_NOTE, searchTerms } from "./vault.ts";
 
 export type Discovery = { items: Evidence[]; source?: Source; notices: string[] };
 const userAgent = "AtaResearch/0.1 (https://github.com/GoBeromsu/ata)";
@@ -171,8 +172,34 @@ export function workResults(data: unknown) {
       const note = item.abstract
         ? text(item.abstract).slice(0, 1300)
         : "Bibliographic record only. Open the original to check its claims.";
-      return [snippet(item.title[0], item.URL, `Crossref ${year ?? ""} · ${note}`)];
+      const title = year ? `${item.title[0]} (${year})` : item.title[0];
+      return [snippet(title, item.URL, `Crossref · ${note}`)];
     });
+}
+
+// Keep the service ordering and source mix, but check whether the excerpt actually covers the topic.
+export function topicMatches(query: string, groups: Evidence[][], limit: number) {
+  const candidates = new Map(groups.flat().map((e) => [e.path, e]));
+  const index = new MiniSearch<Evidence>({
+    idField: "path",
+    fields: ["title", "text"],
+    processTerm: forms,
+  });
+  index.addAll([...candidates.values()]);
+  const matches = index.search(searchTerms(query), {
+    prefix: (term) => term.length >= 2,
+    combineWith: "AND",
+  });
+  const allowed = new Set(matches.map((hit) => hit.id));
+  const filtered = groups.map((group) => group.filter((e) => allowed.has(e.path)));
+  const items: Evidence[] = [];
+  for (let i = 0; items.length < limit && filtered.some((group) => i < group.length); i++) {
+    for (const group of filtered) {
+      const item = group[i];
+      if (item && items.length < limit && allowed.delete(item.path)) items.push(item);
+    }
+  }
+  return { items, partial: matches.length < candidates.size };
 }
 
 // Topic discovery sends only the query to two public metadata services. Never auto-open results.
@@ -196,7 +223,7 @@ export async function research(query: string, limit: number, signal: AbortSignal
   )
     throw new UserError("Use a short public topic or one HTTP(S) URL without credentials.");
   const locale = /[가-힣]/u.test(request) ? "ko" : "en";
-  const n = String(Math.min(limit, 10));
+  const n = "10";
   const wiki =
     `https://${locale}.wikipedia.org/w/rest.php/v1/search/page?` +
     new URLSearchParams({ q: request, limit: n });
@@ -216,12 +243,8 @@ export async function research(query: string, limit: number, signal: AbortSignal
   });
   if (notices.length === 2)
     throw new UserError("Both topic searches failed. Check your connection or enter a public URL.");
-  const items: Evidence[] = [];
-  for (let i = 0; i < 10; i++) {
-    for (const group of groups) {
-      const item = group[i];
-      if (item && items.length < limit && !items.some((row) => row.path === item.path)) items.push(item);
-    }
-  }
+  const { items, partial } = topicMatches(request, groups, limit);
+  if (partial && items.length < limit)
+    notices.push("Partial topic matches omitted. Try a shorter topic.");
   return { items, notices };
 }

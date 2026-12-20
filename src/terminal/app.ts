@@ -38,7 +38,11 @@ function view(answer: Answer, t: Translate): Page {
   const notes = notices
     .filter((s) => !s.startsWith("Source excerpts"))
     .map((s) =>
-      s.startsWith("No matching") ? t("근거를 찾지 못했습니다. 검색어를 조금 줄여 보세요.", s) : s,
+      s.startsWith("No matching")
+        ? t("근거를 찾지 못했습니다. 검색어를 조금 줄여 보세요.", s)
+        : s.startsWith("Partial topic")
+          ? t("일부 단어만 맞는 자료는 제외했습니다.", s)
+          : s,
     );
   return {
     title: source?.title ?? job.query,
@@ -141,6 +145,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
     scroll.scrollToStart();
     refresh();
   }
+  function temporary() {
+    return t(
+      "예시 보관함은 종료하면 삭제됩니다. 계속 쓸 노트는 /init 폴더 경로로 연결한 뒤 저장하세요.",
+      "Demo changes disappear on exit. Use /init <folder> before saving anything you want to keep.",
+    );
+  }
   function home() {
     answers = undefined;
     message = "";
@@ -195,7 +205,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
               .map((s) => p.accent(s)),
           );
         const elapsed = (performance.now() - started) / 1000;
-        const right = isDemo ? "" : ws.config.model && !page ? redact(ws.config.model) : "";
+        const right = isDemo
+          ? page && !menu.length
+            ? t("예시 · 종료 시 삭제", "Demo · discarded on exit")
+            : ""
+          : ws.config.model && !page
+            ? redact(ws.config.model)
+            : "";
         if (device.rows >= 10) {
           if (busy) {
             const frame =
@@ -358,7 +374,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         navigate(
           {
             title: t("답변 취향을 저장했습니다.", "Preferences saved"),
-            caption: "USER.md · ata preferences --undo",
+            caption: isDemo ? temporary() : "USER.md · ata preferences --undo",
           },
           false,
         );
@@ -474,7 +490,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         text: [await profileText(ws, "MEMORY.md"), `## ${t("검토 대기", "Pending")}`, body || "—"].join(
           "\n\n",
         ),
-        notes: ["/approve <id>  ·  /reject <id>  ·  /undo"],
+        notes: ["/approve <id>  ·  /reject <id>  ·  /undo", ...(isDemo ? [temporary()] : [])],
       });
     }
     if (cmd === "capture" || cmd === "note") {
@@ -498,7 +514,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         title: receipt.created
           ? t("원문을 보관했습니다.", "Source saved")
           : t("이미 보관한 원문입니다.", "Source already saved"),
-        caption: receipt.path,
+        caption: isDemo ? temporary() : receipt.path,
         text: `${receipt.title}\n\n\x60SHA-256 ${receipt.sha256}\x60`,
         notes: [`/read ${receipt.path}`],
       });
@@ -516,6 +532,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const { runTask, resume } = await import("../tasks.ts");
       const hooks = {
         signal: s,
+        onModelFailure: (answer: Answer) => navigate(view(answer, t)),
         onProgress: (value: string) => {
           stage = value;
           refresh();
@@ -548,6 +565,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     current = submit(text, run)
       .catch((error) => {
         message = explain(error);
+        if (ko && message.startsWith("The model returned missing or unknown citations"))
+          message = "답변의 인용 번호를 확인할 수 없어 원문만 표시합니다.";
         if (ko && message.startsWith("Cancelled")) message = "중단했습니다. 다시 시도하려면 /resume";
         if (ko && message.startsWith("Stopped waiting."))
           message =
