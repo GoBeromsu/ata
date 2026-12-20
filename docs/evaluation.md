@@ -39,3 +39,9 @@ Counted timestamped versions using `npm view <package> time --json` from 2026-11
 `npm run verify` passed all seven tests in [vault.test.ts](../tests/vault.test.ts) on Node 24.24.0. Seven curated Korean and English queries over five notes returned the expected note and first line at rank one. A heading-only result initially beat the body. Skipping bare headings as standalone passages corrected that case. This tiny deterministic sample does not estimate real-world recall or semantic retrieval performance.
 
 Four concurrent saves of the same bytes with different titles produced one note. Tests covered an interrupted raw-only save, an edited snapshot, a moved note, original URL, changed source version, byte-for-byte CRLF preservation, rejection of reserved fields, custom folder and body, unsafe paths, proposal visibility, manual edits, undo and vault isolation. Real vaults were not opened. These tests cover local filesystems with hard links.
+
+## Research · 2026-12-20
+
+Four [research tests](../tests/research.test.ts) passed. They use Korean HTML and metadata fixtures, loopback addresses and isolated temporary paths. During an extraction of 45,000 paragraphs, a real worker was brought online, aborted, observed exiting and verified to have thread ID −1. An initial test checked the worker before the asynchronous creation event. Awaiting the event fixed the test. No delegated model processes are started.
+
+Manual live checks on the same machine fetched `https://example.org/` (577 source bytes at test time), produced a readable Defuddle passage, then returned four mixed Wikipedia/Crossref references for each of `Retrieval practice` and `정보 검색`. The HTTP agent rejected a loopback address. External searches can vary and are excluded from CI.

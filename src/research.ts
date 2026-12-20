@@ -1,0 +1,227 @@
+import { Readable } from "node:stream";
+import fetch from "node-fetch";
+import { Piscina } from "piscina";
+import { useAgent } from "request-filtering-agent";
+import { z } from "zod";
+import type { Source } from "./capture.ts";
+import type extract from "./extract.ts";
+import type { Extraction } from "./extract.ts";
+import { clean, hash, publicUrl, redact, UserError } from "./safety.ts";
+import { type Evidence, MAX_NOTE } from "./vault.ts";
+
+export type Discovery = { items: Evidence[]; source?: Source; notices: string[] };
+const userAgent = "AtaResearch/0.1 (https://github.com/GoBeromsu/ata)";
+const text = (s: string) =>
+  redact(s.replace(/<[^>]*>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+
+async function download(input: string, signal: AbortSignal, json = false) {
+  if (process.versions.bun) throw new UserError("Use Node 24 for public URL filtering.");
+  let url = publicUrl(input);
+  try {
+    for (let count = 0; count <= 4; count++) {
+      signal.throwIfAborted();
+      const res = await fetch(url, {
+        headers: {
+          "user-agent": userAgent,
+          accept: json ? "application/json" : "text/html, text/markdown, text/plain",
+        },
+        redirect: "manual",
+        size: MAX_NOTE,
+        agent: useAgent(url.href),
+        signal,
+      });
+      const type = res.headers.get("content-type") ?? "";
+      const mime = type.split(";")[0]?.trim().toLowerCase();
+      const allowed = json
+        ? mime === "application/json"
+        : ["text/html", "application/xhtml+xml", "text/plain", "text/markdown"].includes(mime ?? "");
+      const location = res.headers.get("location");
+      if (!res.ok || !allowed || Number(res.headers.get("content-length")) > MAX_NOTE) {
+        if (res.body instanceof Readable) res.body.destroy();
+        if ([301, 302, 303, 307, 308].includes(res.status) && location) {
+          const next = publicUrl(new URL(location, url).href);
+          if (url.protocol === "https:" && next.protocol === "http:")
+            throw new UserError("HTTPS downgrade declined.");
+          url = next;
+          continue;
+        }
+        if (!res.ok)
+          throw new UserError(
+            `Source returned HTTP ${res.status}. Check its public URL or try again later.`,
+          );
+        throw new UserError("Expected a public text document no larger than 2 MiB.");
+      }
+      const raw = Buffer.from(await res.arrayBuffer());
+      const encoding = type.match(/charset\s*=\s*["']?([\w-]+)/i)?.[1] ?? "utf-8";
+      const body = new TextDecoder(encoding).decode(raw);
+      return { raw, body, url: url.href, mime };
+    }
+    throw new UserError("Too many redirects while following this source.");
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof UserError) throw error;
+    throw new UserError(
+      "Unable to read this source. Check connectivity, encoding and size. Private addresses are blocked.",
+    );
+  }
+}
+
+export async function extractHtml(input: Extraction, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const pool = new Piscina<Extraction, Awaited<ReturnType<typeof extract>>>({
+    filename: new URL(import.meta.url.endsWith(".ts") ? "./extract.ts" : "./extract.js", import.meta.url)
+      .href,
+    minThreads: 0,
+    maxThreads: 1,
+    env: {},
+    execArgv: [],
+    resourceLimits: { maxOldGenerationSizeMb: 192 },
+  });
+  try {
+    return await pool.run(input, { signal });
+  } catch {
+    signal.throwIfAborted();
+    throw new UserError("Could not extract this page. Try the original text instead.");
+  } finally {
+    await pool.destroy();
+  }
+}
+
+export async function article(url: string, signal: AbortSignal): Promise<Source> {
+  const response = await download(url, signal);
+  const html = response.mime === "text/html" || response.mime === "application/xhtml+xml";
+  const result = html
+    ? await extractHtml({ html: response.body, url: response.url }, signal)
+    : { title: response.body.split("\n")[0]?.replace(/^#+\s*/, ""), content: response.body };
+  const content = clean(result.content ?? "").trim();
+  if (!content)
+    throw new UserError("No readable article found. This page may require JavaScript or a login.");
+  const title = text(result.title ?? "").slice(0, 220) || new URL(url).hostname;
+  return {
+    title,
+    raw: response.raw,
+    url,
+    resolvedUrl: response.url,
+    content,
+    mediaType: html ? "text/html" : response.mime === "text/markdown" ? "text/markdown" : "text/plain",
+  };
+}
+
+function snippet(title: string, url: string, summary: string, digest?: string): Evidence {
+  return {
+    title: text(title).slice(0, 240),
+    path: url,
+    source: url,
+    line: 1,
+    end: 1,
+    text: redact(summary).trim().slice(0, 3000),
+    digest: digest ?? hash(summary),
+  };
+}
+
+const wikipedia = z.object({
+  pages: z.array(
+    z.object({
+      key: z.string(),
+      title: z.string(),
+      excerpt: z.string().nullish(),
+      description: z.string().nullish(),
+    }),
+  ),
+});
+const crossref = z.object({
+  message: z.object({
+    items: z.array(
+      z.object({
+        title: z.array(z.string()).optional(),
+        URL: z.string().optional(),
+        abstract: z.string().optional(),
+        published: z.object({ "date-parts": z.array(z.array(z.number())) }).optional(),
+      }),
+    ),
+  }),
+});
+
+export function wikiResults(data: unknown, locale: "ko" | "en") {
+  return wikipedia
+    .parse(data)
+    .pages.slice(0, 10)
+    .map((p) =>
+      snippet(
+        p.title,
+        `https://${locale}.wikipedia.org/wiki/${encodeURIComponent(p.key)}`,
+        text(p.excerpt || p.description || p.title),
+      ),
+    );
+}
+export function workResults(data: unknown) {
+  return crossref
+    .parse(data)
+    .message.items.slice(0, 10)
+    .flatMap((item) => {
+      if (!item.title?.[0] || !item.URL) return [];
+      try {
+        if (publicUrl(item.URL).hostname !== "doi.org") return [];
+      } catch {
+        return [];
+      }
+      const year = item.published?.["date-parts"][0]?.[0];
+      const note = item.abstract
+        ? text(item.abstract).slice(0, 1300)
+        : "Bibliographic record only. Open the original to check its claims.";
+      return [snippet(item.title[0], item.URL, `Crossref ${year ?? ""} · ${note}`)];
+    });
+}
+
+// Topic discovery sends only the query to two public metadata services. Never auto-open results.
+export async function research(query: string, limit: number, signal: AbortSignal): Promise<Discovery> {
+  signal.throwIfAborted();
+  const request = query.trim();
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(request)) {
+    const source = await article(request, deadline);
+    return {
+      items: [snippet(source.title, request, source.content, hash(source.raw))],
+      source,
+      notices: [],
+    };
+  }
+  if (
+    !request ||
+    request.length > 350 ||
+    request !== redact(request) ||
+    /\w+:\/\/|^(\S+@|file:|data:|mailto:|javascript:)/i.test(request)
+  )
+    throw new UserError("Use a short public topic or one HTTP(S) URL without credentials.");
+  const locale = /[가-힣]/u.test(request) ? "ko" : "en";
+  const n = String(Math.min(limit, 10));
+  const wiki =
+    `https://${locale}.wikipedia.org/w/rest.php/v1/search/page?` +
+    new URLSearchParams({ q: request, limit: n });
+  const works =
+    "https://api.crossref.org/works?" +
+    new URLSearchParams({ "query.title": request, rows: n, select: "title,URL,abstract,published" });
+  const responses = await Promise.allSettled([
+    download(wiki, deadline, true).then((r) => wikiResults(JSON.parse(r.body), locale)),
+    download(works, deadline, true).then((r) => workResults(JSON.parse(r.body))),
+  ]);
+  signal.throwIfAborted();
+  const notices: string[] = [];
+  const groups = responses.map((res, i) => {
+    if (res.status === "fulfilled") return res.value;
+    notices.push(`${i === 0 ? "Wikipedia" : "Crossref"} could not be reached.`);
+    return [];
+  });
+  if (notices.length === 2)
+    throw new UserError("Both topic searches failed. Check your connection or enter a public URL.");
+  const items: Evidence[] = [];
+  for (let i = 0; i < 10; i++) {
+    for (const group of groups) {
+      const item = group[i];
+      if (item && items.length < limit && !items.some((row) => row.path === item.path)) items.push(item);
+    }
+  }
+  return { items, notices };
+}

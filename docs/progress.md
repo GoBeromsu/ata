@@ -17,3 +17,8 @@
 
 - Local Markdown, Korean/English BM25+ passage search, capture, provenance, templates, editable procedures and reversible preferences implemented. Seven tests, type check and build passed. See [evaluation](evaluation.md).
 - Next exercise filtered public web research, then attach task and model sessions, stdio MCP, CLI, terminal and publishing. The current module checkpoint does not expose a CLI yet.
+
+## 2026-12-20 · Temporary research
+
+- Public HTML and text research plus Korean/English topic discovery passed four additional tests and three live checks. The worker test observes exit. No key or real vault used.
+- Next wire SDK task history, resume, auth and synthesis. Then MCP, CLI, terminal and release.
