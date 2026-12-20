@@ -37,3 +37,8 @@
 
 - Korean and English alternate-screen terminal, ephemeral example vault, command completion, reader, review and interruption. Twenty-six automated tests passed and the rendered terminal was inspected at multiple sizes. [Screens](evaluation.md#terminal--2026-12-20).
 - Next verify an isolated npm prefix installation, opt-in automatic updates and digest checks. Run Actions on main, publish a version tag and verify the actual public artifact independently.
+
+## 2026-12-20 · Distribution checkpoint
+
+- Cold global-prefix installation and the automated package smoke test passed on macOS arm64. [Release decision](adr/0004-releases.md) and a pinned read-only verification matrix are ready. Only the isolated tag publisher has write rights.
+- Next inspect the first Actions run, finish and test the opt-in update path, publish user documentation and release a verified tag.
