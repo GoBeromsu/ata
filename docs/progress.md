@@ -22,3 +22,8 @@
 
 - Public HTML and text research plus Korean/English topic discovery passed four additional tests and three live checks. The worker test observes exit. No key or real vault used.
 - Next wire SDK task history, resume, auth and synthesis. Then MCP, CLI, terminal and release.
+
+## 2026-12-20 · Runtime integration
+
+- Eighteen tests passed plus two real offline-model questions. Native auth, isolated in-memory synthesis, durable references, abort, same-ID retry, budgets and cache counters exercised. See [evaluation](evaluation.md). Native OAuth with a live account remains untested.
+- Next provide the scoped MCP server, shell and terminal experiences, packaged installation and update pipeline. Keep all subsequent auth and network tests isolated.

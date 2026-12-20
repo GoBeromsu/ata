@@ -129,7 +129,9 @@ export function passage(note: Note, line = 1, count = 60): Evidence {
 }
 
 export const citation = (e: Evidence) =>
-  `${e.path}:${e.line}${e.end !== e.line ? `–${e.end}` : ""}${e.source ? ` · ${e.source}` : ""}`;
+  e.source === e.path
+    ? e.path
+    : `${e.path}:${e.line}${e.end !== e.line ? `–${e.end}` : ""}${e.source ? ` · ${e.source}` : ""}`;
 
 export async function* markdownPaths(ws: Workspace, signal?: AbortSignal) {
   const exclude = (name: string) =>
