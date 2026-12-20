@@ -31,3 +31,7 @@ A turn can retry the same provider once. One wall deadline covers discovery and 
 ## External clients
 
 The official MCP SDK runs over stdio for one vault, with at most two calls active. `search` and `read` grant access to all in-scope visible notes. `--allow-research` adds public lookups, without the language model. `--allow-capture approved.json` loads one exact local draft at startup. A client can only confirm that draft or refrain. The launch-time operator grants the authority. A client cannot supply new text, select a file, bypass the schema or invoke a command. The JSONL audit in workspace state records startup grants, draft digest and accepted handler start/completion/error state by ID and timestamp. SDK rejections before the handler are outside this audit. It records no caller arguments or note contents.
+
+## Interactive surface
+
+The paired Senpi TUI library owns raw mode, alternate-screen rendering, keyboard events, editing, scroll and Markdown. Ata selects a small command vocabulary. The initial view shows recently modified note titles and a composer. A query yields evidence. A number selects the note or deliberately follows a public reference. Escape cancels one operation or steps back. A new workspace opens in a disposable demo until the user explicitly connects a vault. The demo keeps its state under a fresh temporary directory and cleans up on normal exit.

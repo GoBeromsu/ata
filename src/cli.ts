@@ -394,7 +394,19 @@ command
     await serveMcp(await selected(), opts, signal);
   });
 
-command.action(() => command.outputHelp());
+async function openTerminal(demo = false) {
+  interactive();
+  const { terminal } = await import("./terminal/app.ts");
+  await terminal({ ...flags(), demo }, signal);
+}
+command
+  .command("demo")
+  .description("Explore a disposable bilingual sample vault")
+  .action(() => openTerminal(true));
+command.action(async () => {
+  if (!process.stdin.isTTY || !process.stdout.isTTY || flags().json) return command.outputHelp();
+  await openTerminal();
+});
 
 process.on("SIGINT", cancel);
 process.on("SIGTERM", cancel);

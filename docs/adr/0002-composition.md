@@ -17,3 +17,7 @@ Accepted before implementation, 2026-12-20. These are specific gaps that need ap
 ### Senpi session lock boundary
 
 An execution experiment with a task-wide proper-lockfile lock on the JSONL file returned `Session file is busy` at the first `persistHeaderNow()`. The SDK already serializes individual file transactions. Its transaction lock cannot cover a separate reader's entire run. Use the same library for a distinct adjacent `.run` lease, solely to reject two concurrent attempts on one job. Never override Senpi's own lock. Let a crashed owner's lease expire after 30 seconds.
+
+### Terminal verification
+
+A plain stream is insufficient for alternate screen buffers, resizing, escape handling and CJK input. The selected runtime already ships a maintained native PTY and a screen backed by xterm.js. Use the same pinned `@code-yeongyu/senpi-pty` build via its existing npm alias for tests. Use `TuiAltScreen`, `VStack`, `ScrollView`, `Editor` and the slash-command branch of `CombinedAutocompleteProvider` in the product. The combined provider also offers filesystem and at-sign lookups. Restrict its invocation to a single leading slash command, with file completion disabled.

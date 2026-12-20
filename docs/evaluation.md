@@ -57,3 +57,9 @@ Real local inference on loopback with llama.cpp and [Qwen3-0.6B Q8_0](https://hu
 Twenty-two tests passed. [CLI tests](../tests/cli.test.ts) cover fresh setup, JSON output, capture, evidence, memory and a real SIGINT during an HTTP stream followed by same-ID resume in another process. A one-shot signal listener was removed before another exit hook ran, resulting in signal termination. Keeping it installed until cleanup returned exit status 130 and an interrupted record.
 
 [Stdio tests](../tests/mcp.test.ts) spawn the CLI via the official MCP client. Default tools are exactly search and read. Traversal, loopback research, a missing confirmation and payload substitution all failed. A changed file after server startup did not change the authorized bytes. The first approval published once, the second reused that note, the audit excluded paths, queries and body text, and the child PID had exited on close.
+
+## Terminal · 2026-12-20
+
+`npm run verify` passed 26 tests. [Terminal tests](../tests/terminal.test.ts) use the matching Senpi PTY and its xterm.js screen. A real 80×24 session opens the Korean demo, asks a question, follows a citation, shrinks to 49×20, uses the command palette and renders Korean input, exits the alternate screen and deletes its sample workspace. Separate tests exercise the interview review step and Esc during a loopback provider request followed by `/resume` and displayed cache counts. Layout tests span 24 to 220 columns, light and dark palettes, 0/256/truecolor and long CJK references. The unstyled check ignores the renderer's SGR reset sequences. This tests UTF-8 input, not every terminal's OS-level composition behavior.
+
+Manual PTY captures at 52×22, 80×24, 102×29 and 120×35 informed the compact wordmark, alignment and row budgets. See [home](images/ata.png) and [evidence](images/retrieval.png), rendered from actual terminal bytes with agg and a D2Koding font. A first iteration hid the mark at 80×24.

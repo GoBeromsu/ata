@@ -32,3 +32,8 @@
 
 - CLI workflows and SDK stdio tools implemented. `npm run verify` passed all 22 tests, including interruption and recovery in separate CLI processes and external MCP tools. The packed artifact still needs testing.
 - Next build the terminal workspace and its demonstration, inspect actual PTY frames, then finish installation, automatic updates and public release.
+
+## 2026-12-20 · Interactive terminal
+
+- Korean and English alternate-screen terminal, ephemeral example vault, command completion, reader, review and interruption. Twenty-six automated tests passed and the rendered terminal was inspected at multiple sizes. [Screens](evaluation.md#terminal--2026-12-20).
+- Next verify an isolated npm prefix installation, opt-in automatic updates and digest checks. Run Actions on main, publish a version tag and verify the actual public artifact independently.

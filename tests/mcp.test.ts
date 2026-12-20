@@ -76,7 +76,7 @@ test("Optional research is filtered. Capture binds an exact approved payload at 
     assert.deepEqual(await readdir(ws.vault), []);
     for (const created of [true, false]) {
       const result = await client.callTool({ name: "capture", arguments: { confirm: true } });
-      const receipt = (result.structuredContent as Record<string,unknown>).receipt as {
+      const receipt = (result.structuredContent as Record<string, unknown>).receipt as {
         path: string;
         created: boolean;
         snapshot: string;
