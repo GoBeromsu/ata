@@ -5,7 +5,7 @@ import { type TestContext, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { TerminalScreen, TerminalSession } from "@earendil-works/pi-pty";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
-import { cover, palette } from "../src/terminal/design.ts";
+import { cover, hud, palette } from "../src/terminal/design.ts";
 import { show } from "../src/terminal/views.ts";
 import { fixture } from "./fixture.ts";
 import { provider } from "./provider.ts";
@@ -129,6 +129,31 @@ test("Korean suffixes after percentages render with no Markdown markers or hidde
     .join("\n");
   assert.match(text, /84%였어요\. 열한 명이요\./);
   assert.doesNotMatch(text, /\*\*|\ufeff/);
+});
+
+test("HUD keeps actions whole from narrow splits to full width", () => {
+  const p = palette(false, 3);
+  const detail = ["/open 1 source   ^O details", "/open 1   ^O", "/open 1"];
+  for (const model of ["local/qwen3-4b", "example/long-reasoning-model-name-20261220"]) {
+    for (let w = 22; w <= 112; w++) {
+      for (const activity of [undefined, ["·  Searching notes   Esc", "·  Esc", "Esc"]]) {
+        const text = hud(w, p, {
+          model,
+          folder: "Notes",
+          thinking: "medium",
+          percent: 89.3,
+          detail,
+          activity,
+        });
+        assert.ok(visibleWidth(text) <= w);
+        const plain = stripTerminalSequences(text);
+        assert.ok(
+          (activity ?? detail).some((label) => plain.endsWith(label)),
+          plain,
+        );
+      }
+    }
+  }
 });
 
 test("Narrow paragraphs keep a citation with the preceding words", () => {
@@ -515,6 +540,12 @@ test("Slash login, model selection, chat, citations and reopening the same sessi
   const next = await launch(t, f, ["-c"], 52, 22);
   const previous = await next.see(/uses spaced intervals[\s\S]*Type your message/);
   assert.doesNotMatch(previous, /PRIVATE_PASSAGE|Evidence\.md/);
+  assert.match(previous, /\/open 1.*\^O/);
+  assert.doesNotMatch(previous, /detai…/);
+  await next.screen.resize(44, 22);
+  assert.ok(next.pty.resize(44, 22).ok);
+  const narrow = await next.see(/\/open 1 +\^O *\n/);
+  assert.doesNotMatch(narrow, /source +\^O/);
   f.behavior.answer = "첫 인사는 안녕이었어요.";
   await next.enter("내가 처음에 한 말은?");
   await next.see(/첫 인사는 안녕이었어요/);
@@ -563,6 +594,17 @@ test("A live main turn can be sidelined, resumed and cancelled without leaking /
   await term.see(/Retry worked[\s\S]*Type your message/);
   assert.equal(f.requests.length, 5);
   assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /Side |Second aside/);
+  term.send("\x1f");
+  await term.see(/Second aside[\s\S]*Ask on the side/);
+  term.send("\x1b");
+  await term.see(/Retry worked[\s\S]*Type your message/);
+  f.behavior.answer = "Another aside";
+  await term.enter("/btw What changed?");
+  await term.see(/Another aside[\s\S]*Ask on the side/);
+  assert.match(JSON.stringify(f.requests.at(-1)), /Retry worked/);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /Side reply|Second aside/);
+  term.send("\x1b");
+  await term.see(/Retry worked[\s\S]*Type your message/);
   await term.enter("/resume");
   await term.see(/Resume session[\s\S]*Question one/);
   term.send("\x1b");
@@ -575,7 +617,7 @@ test("A live main turn can be sidelined, resumed and cancelled without leaking /
   assert.doesNotMatch(await readFile(rows[0].path, "utf8"), /Side |Second aside/);
   const restart = await launch(t, f, ["-r", rows[0].id.slice(0, 16)]);
   await restart.see(/Known answer[\s\S]*Retry worked[\s\S]*fixture/);
-  assert.equal(f.requests.length, 5);
+  assert.equal(f.requests.length, 6);
   await restart.close();
 });
 

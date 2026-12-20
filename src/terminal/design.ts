@@ -143,12 +143,11 @@ export function hud(
     thinking?: string;
     percent?: number;
     usage?: Usage;
-    activity?: string;
-    side?: string;
-    detail?: string;
+    activity?: string[];
+    detail?: string[];
   },
 ) {
-  const { model, folder, local, thinking, percent, usage, activity, side, detail } = opts;
+  const { model, folder, local, thinking, percent, usage, activity, detail } = opts;
   const name = model?.slice(model.indexOf("/") + 1) ?? (local ? "Local" : "No model");
   const support = thinking && thinking !== "off" ? `  ·  ${thinking}` : "";
   const pct = percent !== undefined ? `  ·  ${percent.toFixed(1)}%` : "";
@@ -157,18 +156,21 @@ export function hud(
     usage && w >= 88
       ? `↑${usage.input.toLocaleString("en-US")}  ↓${usage.output.toLocaleString("en-US")}${cost}`
       : "";
+  const choices = activity ?? detail;
+  const reserve = choices ? visibleWidth(choices.at(-1) ?? "") + 2 : 0;
+  const title = clipped(name, Math.min(w - reserve - 4, Math.max(9, Math.floor(w * 0.35))));
+  const room = w - reserve - 4 - visibleWidth(title);
+  const showEffort = visibleWidth(support) <= room;
+  const showPct = visibleWidth((showEffort ? support : "") + pct) <= room;
   const info = p.band(
-    " " +
-      p.sail.bold("◢") +
-      " " +
-      p.warm.bold(clipped(name, Math.max(9, Math.floor(w * 0.35)))) +
-      p.quiet(support) +
-      p.accent(pct) +
-      " ",
+    ` ${p.sail.bold("◢")} ${p.warm.bold(title)}${showEffort ? p.quiet(support) : ""}${showPct ? p.accent(pct) : ""} `,
   );
-  const combined = metric && detail && visibleWidth(info + metric + detail) + 22 <= w;
-  const status = activity || side || (combined ? `${metric}    ${detail}` : detail || metric);
-  const end = status ? p.quiet(clipped(status, Math.max(1, w - visibleWidth(info) - 3))) : "";
+  const width = w - visibleWidth(info) - 2;
+  const hint = choices?.find((s) => visibleWidth(s) <= width) ?? "";
+  const combined = metric && !activity && hint && visibleWidth(metric + hint) + 20 <= width;
+  const end = p.quiet(
+    combined ? `${metric}    ${hint}` : hint || (visibleWidth(metric) <= width ? metric : ""),
+  );
   const space = w - visibleWidth(info) - visibleWidth(end);
   const place =
     folder && space >= 13 ? p.mist("  /  ") + p.quiet(clipped(folder, Math.min(26, space - 8))) : "";

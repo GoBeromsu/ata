@@ -20,7 +20,7 @@ Use `/login` to connect a provider through Senpi, then choose a model. **Enter**
 | Action | Keys |
 | --- | --- |
 | Switch model or reasoning effort | **Ctrl+L** or `/model` · **Shift+Tab** or `/thinking` |
-| Ask a side question while the main reply runs | `/btw …` · **Esc** returns |
+| Start a side conversation, even mid-reply | `/btw …` · **Esc** returns · **Ctrl+_** switches back |
 | Inspect citations and usage | **Ctrl+O** · `/read 1` previews · `/open 1` opens in the system editor |
 | Start fresh or return to a chat | `/new` · **Ctrl+R** or `/sessions` |
 | Stop a reply or retry it | **Esc** · `/resume` |

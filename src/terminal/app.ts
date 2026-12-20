@@ -318,12 +318,21 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const progress = active
         ? `${spin}  ${activity()}${elapsed > 5 ? `  ${Math.floor(elapsed)}s` : ""}   Esc`
         : undefined;
-      const aside =
-        room === side ? (thread.stop ? "BTW  ·  main working" : "BTW  ·  Esc return") : undefined;
+      const activityHints = progress
+        ? [progress, `${spin}  Esc`, "Esc"]
+        : menu.length
+          ? [t("Tab 완성   Esc 닫기", "Tab complete   Esc close"), "Tab  Esc", "Esc"]
+          : room === side
+            ? [thread.stop ? "BTW  ·  main working" : "BTW  ·  Esc return", "BTW  Esc", "BTW"]
+            : undefined;
       const folder = ws ? redact(basename(ws.vault).normalize("NFC")).replace(/\s+/g, " ") : "";
       const first = page ? undefined : citedTurn()?.first;
       const detail = first
-        ? t(`/open ${first} 원문   ^O 상세`, `/open ${first} source   ^O details`)
+        ? [
+            t(`/open ${first} 원문   ^O 상세`, `/open ${first} source   ^O details`),
+            `/open ${first}   ^O`,
+            `/open ${first}`,
+          ]
         : undefined;
       if (device.rows > 8)
         rows.push(
@@ -334,10 +343,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
             thinking: thinking ?? last?.thinking,
             percent: last?.percent,
             usage: last?.usage,
-            activity:
-              progress ??
-              (menu.length ? t("Tab 완성   Esc 닫기", "Tab complete   Esc close") : undefined),
-            side: aside,
+            activity: activityHints,
             detail,
           }),
         );
@@ -397,7 +403,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         return refresh();
       }
       if (!busy && !answers) {
-        if (matchesKey(data, Key.ctrl("_")) || data === "\x1f") return asideChat("");
+        if (matchesKey(data, Key.ctrl("_")) || data === "\x1f") return asideChat();
         if (!thread.stop && !side?.stop && room !== side) {
           if (matchesKey(data, Key.ctrl("l"))) return run("/model");
           if (matchesKey(data, Key.ctrl("r"))) return run("/sessions");
@@ -575,7 +581,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     room = next;
     home();
   }
-  function asideChat(question: string) {
+  function asideChat(question?: string) {
     if (!scope.config.model) {
       message = t("먼저 /model 로 모델을 고르세요.", "Choose a model with /model first.");
       return refresh();
@@ -584,8 +590,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
       changeRoom(thread);
       return;
     }
-    if (!side)
-      side = { chat: { turns: [] }, background: thread.chat.turns.slice(-12), editor: makeEditor(true) };
+    if (!side || (room === thread && question !== undefined && !side.stop))
+      side = {
+        chat: { turns: [] },
+        background: thread.chat.turns.slice(-12),
+        editor: side?.editor ?? makeEditor(true),
+      };
     if (room !== side) changeRoom(side);
     if (question) talk(question);
   }
