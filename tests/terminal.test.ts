@@ -149,14 +149,17 @@ test("A real PTY opens the Korean demo, follows a citation, resizes, handles the
   const narrow = await term.see(/Tab 예시/);
   term.send("/");
   const slash = await term.see(/Tab 완성/);
+  assert.match(slash, /› \/search[\s\S]*\/research[\s\S]*\/aside/);
   assert.equal(
     slash.split("\n").findIndex((l) => l.includes("›  /")),
     row(narrow),
   );
+  term.send("as");
+  await term.see(/› \/aside[\s\S]*›  \/as\s/);
+  term.send("\t");
+  await term.see(/›  \/aside\s/);
   term.send("\x1b");
-  await wait(180);
-  term.send("\x1b");
-  await wait(180);
+  await term.see(/Tab 예시/);
   await term.enter("인출 연습");
   await term.see(/다시 읽기보다/);
   await term.enter("/details");

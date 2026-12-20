@@ -63,3 +63,13 @@
 - [Korean guide](guide.md), [English guide](english.md), security reporting and contribution instructions prepared. Private vulnerability reporting is enabled for this public repository. Kept only original Ata screens from disposable data in the repository.
 - Retested Korean, English, writing, verification and web lookups with an offline model. Improved the default profile, topic filtering, direct URL prompts, evidence on synthesis failures and the demo disposal notice. [Decision](adr/0007-topic-evidence.md). The offline model server is stopped.
 - 37 tests passed locally. Lint, production audit, internal documentation targets and a clean packed smoke install passed. Next verify the exact main revision, push tag `v0.1.0`, verify the hosted archive and exercise installation, the daily check and an actual upgrade in temp prefixes.
+
+## 2026-12-20 · Published 0.1.0
+
+- [Public release](https://github.com/GoBeromsu/ata/releases/tag/v0.1.0) passed its matrix, attestation, anonymous download, clean installation and actual automatic update from an isolated version fixture. [Evidence](evaluation.md#public-010--2026-12-20).
+- The installed package revealed an exact-title query over-ranking the first personal reflection and an empty command picker burying the most useful commands. Reproduce both in regression tests, release a patch and test a real public release-to-release upgrade.
+
+## 2026-12-20 · Patch candidate 0.1.1
+
+- Reproduced both 0.1.0 findings. Applied the [existing search and autocomplete controls](adr/0008-passage-and-picker.md). All 38 local tests and the compiled PTY check passed.
+- Next run the hosted matrix for this revision and the release tag. Compare the attested archive to the local build, check a clean install and upgrade both 0.1.0 prefixes with precomputed hashes.

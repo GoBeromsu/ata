@@ -212,3 +212,18 @@ test("Public inputs and terminal output reject common credential and control seq
     /testfixture|sensitive-value/,
   );
 });
+
+test("An exact title does not promote a duplicate heading above the paragraph containing the terms", async (t) => {
+  const { ws } = await fixture(t);
+  const original = "가상 인출 연습 실험에서 일주일 뒤 평균 정답률은 84%였다.";
+  const reflection = "다음에는 참가자 수도 기록하기";
+  const receipt = await capture(ws, textSource("인출 연습", original), { template: "idea", reflection });
+  const index = await buildIndex(ws);
+  const result = index.search("인출 연습")[0];
+  assert.equal(result?.text, original);
+  assert.equal(result.path, receipt.path);
+  assert.equal(passage(await readNote(ws, receipt.path), result.line, 1).text, original);
+  const personal = index.search("참가자 수도")[0];
+  assert.equal(personal?.text, reflection);
+  assert.equal(personal.heading, "인출 연습");
+});

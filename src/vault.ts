@@ -269,7 +269,8 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal) {
       }
       const row = { id: rows.length, path, title, tags: tags.join(" "), source, digest, ...part };
       rows.push(row);
-      index.add(row);
+      // Keep the heading for citations, but score a repeated note title only once.
+      index.add(row.heading.toLowerCase() === title.toLowerCase() ? { ...row, heading: "" } : row);
       if (rows.length % 128 === 0) {
         await yieldEventLoop();
         signal?.throwIfAborted();

@@ -93,8 +93,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
     },
     { paddingX: 0, autocompleteMaxVisible: 5 },
   );
+  const catalog = commands(t);
+  const order = new Map(catalog.map(({ name }, i) => [name, i]));
   const provider = new CombinedAutocompleteProvider(
-    commands(t).map((c) => ({ ...c, argumentHint: undefined })),
+    catalog.map((c) => ({ ...c, argumentHint: undefined })),
     ws.state,
     null,
   );
@@ -103,7 +105,14 @@ export async function terminal(options: Options, signal: AbortSignal) {
     triggerCharacters: ["/"],
     async getSuggestions(lines, line, col, opts) {
       if (line !== 0 || !/^\/[a-z]*$/i.test(lines[0] ?? "")) return null;
-      return provider.getSuggestions(lines, line, col, { ...opts, force: false });
+      const result = await provider.getSuggestions(lines, line, col, { ...opts, force: false });
+      // A bare slash opens the catalog. Keep fuzzy ranking for typed commands.
+      if (result?.prefix === "/") {
+        result.items.sort(
+          (a, b) => (order.get(a.value) ?? catalog.length) - (order.get(b.value) ?? catalog.length),
+        );
+      }
+      return result;
     },
     applyCompletion: (...args) => provider.applyCompletion(...args),
   });
@@ -387,7 +396,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text);
     const cmd = match?.[1]?.toLowerCase() ?? "ask";
     const arg = match ? (match[2] ?? "").trim() : text;
-    const definition = commands(t).find((c) => c.name === cmd);
+    const definition = catalog.find((c) => c.name === cmd);
     if (definition?.requiresArguments && !arg) {
       editor.setText(`/${cmd} `);
       throw new UserError(`/${cmd} ${definition.argumentHint}`);

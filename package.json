@@ -1,6 +1,6 @@
 {
   "name": "@goberomsu/ata",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Find, cite and deliberately capture knowledge in local Markdown vaults.",
   "type": "module",
   "license": "MIT",
