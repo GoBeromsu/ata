@@ -1,7 +1,4 @@
-# An absolute vault path is set by ata init. Relative paths start at ATA_HOME.
 version: 1
-# Leave model unset for local retrieval. Choose an authenticated Senpi provider/model for synthesis.
-# model: chatgpt-subscription/gpt-5.5
 defaultTemplate: reference
 templates:
   reference:

@@ -177,7 +177,6 @@ export function workResults(data: unknown) {
     });
 }
 
-// Keep the service ordering and source mix, but check whether the excerpt actually covers the topic.
 export function topicMatches(query: string, groups: Evidence[][], limit: number) {
   const candidates = new Map(groups.flat().map((e) => [e.path, e]));
   const index = new MiniSearch<Evidence>({
@@ -202,7 +201,6 @@ export function topicMatches(query: string, groups: Evidence[][], limit: number)
   return { items, partial: matches.length < candidates.size };
 }
 
-// Topic discovery sends only the query to two public metadata services. Never auto-open results.
 export async function research(query: string, limit: number, signal: AbortSignal): Promise<Discovery> {
   signal.throwIfAborted();
   const request = query.trim();

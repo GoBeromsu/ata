@@ -84,7 +84,6 @@ function version(note: Note) {
   return { ...info, path: note.path };
 }
 
-// Existing Markdown is the catalog. A moved note still participates in de-duplication.
 async function versions(ws: Workspace, id: string, signal?: AbortSignal) {
   const matches: Stored[] = [];
   for await (const path of markdownPaths(ws, signal)) {

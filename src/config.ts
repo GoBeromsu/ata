@@ -156,8 +156,12 @@ async function settings(options: Location) {
   return { home, config };
 }
 
-// Only a foreground CLI or TUI can infer the current folder. A client launching
-// an MCP process must not be able to widen its grant by changing the cwd.
+export async function conversationOnly(options: Location): Promise<Workspace> {
+  const { home, config } = await settings(options);
+  config.model = options.model;
+  return { home, config, vault: "", state: join(home, "workspaces", "chat") };
+}
+
 export async function resolveWorkspace(
   options: Location,
   currentFolder?: string,
@@ -200,7 +204,7 @@ export async function workspace(options: Location = {}, currentFolder?: string):
 
 export async function updateSetting(
   home: string,
-  change: { vault: string } | { model: string | undefined; folder?: string },
+  change: { vault: string; model?: string } | { model: string | undefined; folder?: string },
 ) {
   await directory(home);
   const file = join(home, "config.yaml");
@@ -214,6 +218,7 @@ export async function updateSetting(
     if ("vault" in change) {
       if (previous.model && saved !== change.vault) doc.delete("model");
       doc.set("vault", change.vault);
+      if (change.model) doc.set("model", modelName.parse(change.model));
     } else {
       const folder = change.folder || process.env.ATA_VAULT;
       if (folder && (!saved || saved !== (await realpath(folder).catch(() => undefined))))

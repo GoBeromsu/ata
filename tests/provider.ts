@@ -41,8 +41,10 @@ export async function provider(t: TestContext) {
     }
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     const id = `call_${requests.length}`;
-    const tool = behavior.mode === "repeat" || behavior.mode === "context";
-    if (behavior.mode === "context") behavior.mode = "answer";
+    const search = behavior.mode === "search" || behavior.mode === "search-read";
+    const tool = search || behavior.mode === "repeat" || behavior.mode === "context";
+    if (search) behavior.mode = behavior.mode === "search-read" ? "context" : "answer";
+    else if (behavior.mode === "context") behavior.mode = "answer";
     const delta = tool
       ? {
           role: "assistant",
@@ -51,7 +53,9 @@ export async function provider(t: TestContext) {
               index: 0,
               id,
               type: "function",
-              function: { name: "read_passage", arguments: JSON.stringify({ source: 1 }) },
+              function: search
+                ? { name: "search_notes", arguments: JSON.stringify({ query: "retrieval" }) }
+                : { name: "read_passage", arguments: JSON.stringify({ source: 1 }) },
             },
           ],
         }

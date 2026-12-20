@@ -19,7 +19,11 @@ export function palette(
     line: c("#595c5f", "#b8b9ba"),
     shade: c("#3e4143", "#d8d8d8"),
     accent: c("#eb6275", "#a32142"),
-    sail: c("#e5334a", "#bc173b"),
+    sail: c("#f23f53", "#bc173b"),
+    warm: c("#efab99", "#953343"),
+    edge: c("#ad374a", "#a32142"),
+    user: paint.bgHex(light ? "#f6e9eb" : "#281a20"),
+    band: paint.bgHex(light ? "#f2e3e6" : "#321b22"),
     reflection: paint.hex("#a32142"),
   };
 }
@@ -38,7 +42,9 @@ export function inset(width: number, content: (inner: number) => string[]) {
   return content(w).map((line) => (line ? spaces(x) + clipped(line, w) : ""));
 }
 
-// An original fixed-width vignette. Crop the outer water first on small screens.
+export function margin(width: number) {
+  return Math.max(width < 60 ? 1 : 2, Math.floor((width - 110) / 2));
+}
 function tide(p: Colors) {
   const { shade: g, line: l, mist: m, quiet: s, sail: r, reflection: b } = p;
   return [
@@ -125,4 +131,46 @@ export function resultLines(
     rows.push("");
   }
   return rows;
+}
+
+export function hud(
+  w: number,
+  p: Colors,
+  opts: {
+    model?: string;
+    folder: string;
+    local?: boolean;
+    thinking?: string;
+    percent?: number;
+    usage?: Usage;
+    activity?: string;
+    side?: string;
+    detail?: string;
+  },
+) {
+  const { model, folder, local, thinking, percent, usage, activity, side, detail } = opts;
+  const name = model?.slice(model.indexOf("/") + 1) ?? (local ? "Local" : "No model");
+  const support = thinking && thinking !== "off" ? `  ·  ${thinking}` : "";
+  const pct = percent !== undefined ? `  ·  ${percent.toFixed(1)}%` : "";
+  const cost = usage?.cost && usage.cost >= 0.005 ? `  $${usage.cost.toFixed(2)}` : "";
+  const metric =
+    usage && w >= 88
+      ? `↑${usage.input.toLocaleString("en-US")}  ↓${usage.output.toLocaleString("en-US")}${cost}`
+      : "";
+  const info = p.band(
+    " " +
+      p.sail.bold("◢") +
+      " " +
+      p.warm.bold(clipped(name, Math.max(9, Math.floor(w * 0.35)))) +
+      p.quiet(support) +
+      p.accent(pct) +
+      " ",
+  );
+  const combined = metric && detail && visibleWidth(info + metric + detail) + 22 <= w;
+  const status = activity || side || (combined ? `${metric}    ${detail}` : detail || metric);
+  const end = status ? p.quiet(clipped(status, Math.max(1, w - visibleWidth(info) - 3))) : "";
+  const space = w - visibleWidth(info) - visibleWidth(end);
+  const place =
+    folder && space >= 13 ? p.mist("  /  ") + p.quiet(clipped(folder, Math.min(26, space - 8))) : "";
+  return ends(info + place, end, w);
 }

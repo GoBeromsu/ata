@@ -1,11 +1,29 @@
-import { Markdown, type SelectList, type SlashCommand, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import {
+  Markdown,
+  type SelectList,
+  type SlashCommand,
+  visibleWidth,
+  wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
+import wrap from "wrap-ansi";
 import { type AsideResult, asideDocs } from "../aside.ts";
 import type { Source } from "../capture.ts";
+import type { Chat } from "../chat.ts";
 import { interview } from "../profile.ts";
 import { redact } from "../safety.ts";
 import type { Job } from "../tasks.ts";
 import type { Evidence } from "../vault.ts";
-import { type Colors, clipped, formatUsage, inset, resultLines, type Translate } from "./design.ts";
+import { citation } from "../vault.ts";
+import {
+  type Colors,
+  clipped,
+  formatUsage,
+  inset,
+  margin,
+  resultLines,
+  spaces,
+  type Translate,
+} from "./design.ts";
 
 export type Page = {
   title: string;
@@ -23,6 +41,14 @@ export type Page = {
 
 export function commands(t: Translate): SlashCommand[] {
   const catalog = [
+    ["login", "", "계정 연결", "Sign in to a provider"],
+    ["model", "", "모델 선택", "Choose a model"],
+    ["btw", "", "별도 대화", "Ask a side question"],
+    ["new", "", "새 대화", "Start a new chat"],
+    ["sessions", "", "대화 이어가기", "Resume a conversation"],
+    ["thinking", "", "추론 강도", "Choose reasoning effort"],
+    ["open", "", "편집기에서 노트 열기", "Open a cited note in your editor"],
+    ["ask", "question", "노트에서 답변 찾기", "Answer from notes"],
     ["search", "query", "노트에서 근거 찾기", "Search notes"],
     ["research", "topic or URL", "주제 조사 또는 웹 원문 읽기", "Research a topic or URL"],
     ["aside", "", "Aside에 직접 요청", "Ask Aside"],
@@ -33,15 +59,14 @@ export function commands(t: Translate): SlashCommand[] {
     ["verify", "claim", "주장을 원문과 대조", "Check a claim"],
     ["note", "title | text", "원문을 새 노트로 저장", "Save a text source"],
     ["details", "", "출처와 사용량 펼치기", "Toggle source details"],
-    ["history", "", "이전 질문과 사용량", "Reopen questions and review usage"],
-    ["resume", "", "중단한 작업 다시 시도", "Retry the last interruption"],
+    ["history", "", "이전 질문과 사용량", "Review earlier lookups"],
+    ["resume", "", "중단한 답변이나 대화 이어가기", "Retry an interruption or resume a chat"],
     ["interview", "", "나에게 맞는 답변 설정", "Personalize answers"],
     ["remember", "preference", "검토할 기억 제안", "Propose a preference"],
     ["memory", "", "저장한 기억과 제안 검토", "Review approved and pending memory"],
     ["approve", "id", "제안한 기억 승인", "Approve one proposal"],
     ["reject", "id", "제안한 기억 거절", "Reject one proposal"],
     ["undo", "", "마지막 기억 승인 취소", "Undo an approval"],
-    ["model", "provider/id or off", "이번 실행의 모델 선택", "Choose a model for this session"],
     ["init", "folder", "기본 폴더 선택", "Choose a default folder"],
     ["home", "", "처음 화면으로", "Return home"],
     ["help", "", "명령어와 단축키", "Commands and shortcuts"],
@@ -58,15 +83,15 @@ export function commands(t: Translate): SlashCommand[] {
 export function help(t: Translate): Page {
   const shortcuts = t(
     "Esc 뒤로 또는 중단 · Ctrl+O 상세 · PgUp/PgDn 스크롤",
-    "Esc back or cancel · Ctrl+O details · PgUp/PgDn scroll",
+    "Ctrl+L model · Ctrl+R sessions · Ctrl+O details · Esc back or cancel",
   );
   return {
     title: t("명령어", "Commands"),
     caption: shortcuts,
     text: [
       t(
-        "질문을 바로 입력하거나 결과 번호를 입력해 원문을 여세요.",
-        "Ask a question or enter a result number to open its source.",
+        "일상 대화는 그대로 입력하세요. /open 1 로 인용한 노트를 편집기에서 엽니다.",
+        "Type a message. /open 1 opens a cited note in your Markdown editor.",
       ),
       t(
         "웹 문서를 열고 /capture 를 입력해야 저장됩니다.",
@@ -127,37 +152,55 @@ export function browserPage(result: AsideResult, t: Translate): Page {
   return { title: "Aside", text: result.text, details: `/aside exec --session ${result.id} <prompt>` };
 }
 
+function bodyLines(body: string, w: number, p: Colors) {
+  // CommonMark needs a boundary between bold punctuation and a Korean suffix.
+  const text = new Markdown(
+    redact(body).replace(/(\*\*[^*\n]*[\p{P}\p{S}]\*\*)(?=[가-힣])/gu, "$1\ufeff"),
+    0,
+    0,
+    {
+      heading: p.sail.bold,
+      link: p.ink.underline,
+      linkUrl: p.quiet,
+      code: p.warm,
+      codeBlock: p.ink,
+      codeBlockBorder: p.line,
+      quote: p.quiet,
+      quoteBorder: p.line,
+      hr: p.line,
+      listBullet: p.accent,
+      bold: p.paint.bold,
+      italic: p.paint.italic,
+      strikethrough: p.paint.strikethrough,
+      underline: p.paint.underline,
+    },
+    { color: p.ink },
+    {
+      transform(value, width) {
+        if (!/[가-힣]/.test(value) || /[\x60~|]/.test(value)) return value;
+        return value
+          .split("\n")
+          .map((line) =>
+            /^[가-힣a-z0-9]/i.test(line) && !/[*_<>\\]|\]\(/.test(line)
+              ? wrap(line.replace(/ (?=\[\d+\])/g, "\u00a0"), Math.max(1, width), {
+                  hard: true,
+                }).replace(/\u00a0(?=\[\d+\])/g, " ")
+              : line,
+          )
+          .join("\n");
+      },
+    },
+  );
+
+  return text.render(w).map((line) => line.replaceAll("\ufeff", ""));
+}
 export function show(page: Page, width: number, p: Colors, t: Translate) {
   return inset(width, (w) => {
     const rows = ["", "", ...wrapTextWithAnsi(redact(page.title), w).map((line) => p.ink.bold(line))];
     if (page.caption)
       rows.push(...wrapTextWithAnsi(redact(page.caption), w).map((line) => p.quiet(line)));
     rows.push("");
-    if (page.text) {
-      const text = new Markdown(
-        redact(page.text),
-        0,
-        0,
-        {
-          heading: p.ink.bold,
-          link: p.ink.underline,
-          linkUrl: p.quiet,
-          code: p.ink,
-          codeBlock: p.ink,
-          codeBlockBorder: p.line,
-          quote: p.quiet,
-          quoteBorder: p.line,
-          hr: p.line,
-          listBullet: p.quiet,
-          bold: p.ink.bold,
-          italic: p.paint.italic,
-          strikethrough: p.paint.strikethrough,
-          underline: p.paint.underline,
-        },
-        { color: p.ink },
-      );
-      rows.push(...text.render(w), "");
-    }
+    if (page.text) rows.push(...bodyLines(page.text, w, p), "");
     if (page.tasks) rows.push(...page.tasks.list.render(w), "");
     if (page.recent)
       for (const [i, row] of page.recent.entries()) {
@@ -196,4 +239,63 @@ export function show(page: Page, width: number, p: Colors, t: Translate) {
       rows.push(...wrapTextWithAnsi(redact(note), w).map((line) => p.quiet(line)));
     return rows;
   });
+}
+
+export function conversation(
+  chat: Chat,
+  draft: string,
+  live: string,
+  expanded: boolean,
+  width: number,
+  p: Colors,
+  t: Translate,
+) {
+  const x = margin(width);
+  const w = Math.max(4, width - 2 * x);
+  const rows: string[] = [""];
+  function user(question: string) {
+    const lines = wrap(redact(question), Math.max(1, w - 4), { hard: true }).split("\n");
+    for (const [i, line] of lines.entries()) {
+      const prefix = i === 0 ? p.accent.bold(" › ") : "   ";
+      rows.push(p.user(prefix + p.ink(line) + spaces(w - 3 - visibleWidth(line))));
+    }
+    rows.push("");
+  }
+  function answer(text: string) {
+    for (const line of bodyLines(text, w - 3, p)) rows.push(`   ${line}`);
+    rows.push("");
+  }
+  for (const turn of chat.turns.slice(-40)) {
+    user(turn.query);
+    const body = turn.reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
+    answer(body);
+    const cited = new Set([...body.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
+    for (const [i, ref] of turn.sources.entries()) {
+      if (!expanded && !cited.has(i + 1)) continue;
+      rows.push(`   ${p.accent(`[${i + 1}]`)} ${p.quiet(clipped(redact(ref.title), w - 10))}`);
+      if (expanded)
+        for (const line of wrapTextWithAnsi(redact(citation({ ...ref, text: "" })), w - 6))
+          rows.push(`      ${p.mist(line)}`);
+    }
+    if (turn.partial)
+      rows.push(
+        `   ${p.warm(t("일부 노트만 검색했습니다.", "Search covered only part of this folder."))}`,
+      );
+    if (expanded && turn.usage) {
+      const usage = turn.usage;
+      for (const line of wrapTextWithAnsi(
+        `${turn.reply.model}   ${formatUsage(usage)}   ${usage.calls} ${usage.calls === 1 ? "call" : "calls"} · ${usage.tools} ${usage.tools === 1 ? "tool" : "tools"}`,
+        w - 3,
+      ))
+        rows.push(`   ${p.quiet(line)}`);
+    }
+    if (turn.sources.length || expanded) rows.push("");
+  }
+  if (draft || chat.pending) {
+    user(draft || chat.pending || "");
+    if (live) answer(live);
+    else if (!draft)
+      rows.push(`   ${p.quiet(t("미완료   /resume 으로 재시도", "No reply   /resume to retry"))}`, "");
+  }
+  return rows.map((line) => spaces(x) + clipped(line, w));
 }

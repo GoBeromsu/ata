@@ -33,7 +33,6 @@ async function launch(t: TestContext, { root, env }: Environment, args: string[]
     },
   });
   let bytes = "";
-  // A PTY can split one Hangul character across multiple reads.
   const decoder = new TextDecoder();
   pty.onData((chunk) => {
     const part = decoder.decode(chunk, { stream: true });
@@ -119,6 +118,34 @@ test("CJK, narrow terminals, color modes and long references keep bounded rows",
   }
 });
 
+test("Korean suffixes after percentages render with no Markdown markers or hidden separators", () => {
+  const text = show(
+    { title: "검사", text: "**84%**였어요. **열한 명**이요." },
+    65,
+    palette(false, 3),
+    (k) => k,
+  )
+    .map((s) => stripTerminalSequences(s))
+    .join("\n");
+  assert.match(text, /84%였어요\. 열한 명이요\./);
+  assert.doesNotMatch(text, /\*\*|\ufeff/);
+});
+
+test("Narrow paragraphs keep a citation with the preceding words", () => {
+  for (let width = 38; width <= 64; width++) {
+    const lines = show(
+      { title: "회상", text: "인출 연습 집단의 일주일 뒤 정답률은 84%였습니다. [1]" },
+      width,
+      palette(false, 0),
+      (k) => k,
+    );
+    assert.ok(
+      lines.some((line) => stripTerminalSequences(line).includes("84%였습니다. [1]")),
+      String(width),
+    );
+  }
+});
+
 test("A real PTY opens Korean notes, follows a citation, resizes, handles the command palette and restores the terminal", async (t) => {
   const f = await fixture(t);
   await writeFile(
@@ -129,11 +156,11 @@ test("A real PTY opens Korean notes, follows a citation, resizes, handles the co
     join(f.ws.vault, "05 - 회상.md"),
     "# 다시 읽기보다 먼저 떠올리기\n\n다시 읽기를 시작하기 전에 책을 덮는다.",
   );
-  const term = await launch(t, f, ["--lang", "ko"]);
+  const term = await launch(t, f, ["--local", "--lang", "ko"]);
   const welcome = await term.see(/Ataraxia[\s\S]*무엇을 찾을까요/);
   assert.match(welcome, /Ataraxia/);
   assert.doesNotMatch(welcome, /최근 노트|\/capture|Fieldnotes|DEMO|\.md/);
-  const row = (frame: string) => frame.split("\n").findIndex((l) => l.trimStart().startsWith("›"));
+  const row = (frame: string) => frame.split("\n").findIndex((l) => l.trimStart().startsWith("│ ›"));
   const anchor = row(welcome);
   assert.ok(anchor > 15);
   await term.enter("일주일 뒤 정답률은?");
@@ -144,7 +171,7 @@ test("A real PTY opens Korean notes, follows a citation, resizes, handles the co
   const expanded = await term.see(/06 - 실험\.md:3[\s\S]*sha256/);
   assert.match(expanded, /sha256/);
   term.send("\x0f");
-  await term.see(/1 ↵.*Ctrl\+O/);
+  await term.see(/1 ↵.*\^O/);
 
   await term.enter("1");
   const source = await term.see(/다음 질문/);
@@ -158,15 +185,15 @@ test("A real PTY opens Korean notes, follows a citation, resizes, handles the co
   const narrow = await term.see(/Ataraxia[\s\S]*무엇을 찾을까요/);
   term.send("/");
   const slash = await term.see(/Tab 완성/);
-  assert.match(slash, /› \/search[\s\S]*\/research[\s\S]*\/aside/);
+  assert.match(slash, /\/ask[\s\S]*\/search[\s\S]*\/research/);
   assert.equal(
-    slash.split("\n").findIndex((l) => l.includes("›  /")),
+    slash.split("\n").findIndex((l) => l.includes("│ › /")),
     row(narrow),
   );
-  term.send("as");
-  await term.see(/› \/aside[\s\S]*› {2}\/as\s/);
+  term.send("asi");
+  await term.see(/› \/aside[\s\S]*│ › \/asi\s/);
   term.send("\t");
-  await term.see(/› {2}\/aside\s/);
+  await term.see(/│ › \/aside\s/);
   term.send("\x1b");
   await term.see(/무엇을 찾을까요/);
   await term.enter("다시 읽기");
@@ -182,7 +209,7 @@ test("A real PTY opens Korean notes, follows a citation, resizes, handles the co
 test("Interview only changes explicit preferences after reviewing them in the terminal", async (t) => {
   const f = await fixture(t);
   const term = await launch(t, f, ["--lang", "ko"]);
-  await term.see(/무엇을 찾을까요/);
+  await term.see(/메시지를 입력하세요/);
   const path = join(f.ws.home, "USER.md");
   const before = await readFile(path, "utf8");
   await term.enter("/interview");
@@ -207,11 +234,11 @@ test("Esc cancels a live model request and /resume completes with usage visible"
   const path = join(f.ws.home, "config.yaml");
   await writeFile(path, `${await readFile(path, "utf8")}\nmodel: fixture/fixture\n`);
   const term = await launch(t, f, ["--lang", "en"], 105, 30);
-  await term.see(/Ask a question/);
+  await term.see(/Type your message/);
   f.behavior.mode = "stall";
   const started = Promise.withResolvers<void>();
   f.behavior.onStart = started.resolve;
-  await term.enter("retrieval");
+  await term.enter("/ask retrieval");
   await Promise.race([started.promise, term.pty.waitExit()]);
   term.send("\x1b");
   await term.see(/Cancelled/);
@@ -242,7 +269,7 @@ else {console.error("PRIVATE_DIAGNOSTIC"); console.log(JSON.stringify({outcome:"
     { mode: 0o700 },
   );
   const term = await launch(t, f, ["--lang", "en"]);
-  await term.see(/Ask a question/);
+  await term.see(/Type your message/);
   await term.enter("/recent");
   await term.see(/Recent notes/);
   await term.enter("/search retrieval");
@@ -259,7 +286,7 @@ else {console.error("PRIVATE_DIAGNOSTIC"); console.log(JSON.stringify({outcome:"
   await term.see(/--session ses_42/);
   await term.enter("/capture");
   await term.see(/Open \/research URL first/);
-  await term.enter("retrieval");
+  await term.enter("/ask retrieval");
   await term.see(/Retrieved evidence/);
   await term.enter("/history");
   const history = await term.see(/Recent tasks/);
@@ -289,11 +316,11 @@ test("One masked login in a PTY authenticates two later turns in a fresh termina
   assert.equal(result.exitCode, 0);
   assert.match(login.bytes(), /Signed in to fixture/);
   const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "en"]);
-  await term.see(/Ask a question/);
-  await term.enter("retrieval");
+  await term.see(/Type your message/);
+  await term.enter("/ask retrieval");
   await term.see(/Retrieved evidence[\s\S]*1 ↵/);
   f.behavior.answer = "Second answer [1]";
-  await term.enter("spaced intervals");
+  await term.enter("/ask spaced intervals");
   await term.see(/Second answer[\s\S]*1 ↵/);
   assert.deepEqual(f.authorized, [true, true]);
   assert.ok(!term.bytes().includes(f.secret));
@@ -303,12 +330,12 @@ test("One masked login in a PTY authenticates two later turns in a fresh termina
 test("Verification opens with evidence. An uncited model answer leaves the source usable without retrying", async (t) => {
   const f = await provider(t);
   const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "ko"]);
-  await term.see(/무엇을 찾을까요/);
+  await term.see(/메시지를 입력하세요/);
   await term.enter("/verify retrieval");
   const verified = await term.see(/Retrieved evidence[\s\S]*PRIVATE_PASSAGE[\s\S]*1 ↵/);
   assert.doesNotMatch(verified, /Evidence\.md/);
   f.behavior.answer = "UNSUPPORTED_CLAIM [39]";
-  await term.enter("spaced intervals");
+  await term.enter("/ask spaced intervals");
   const safe = await term.see(/PRIVATE_PASSAGE[\s\S]*인용 번호[\s\S]*1 ↵/);
   assert.doesNotMatch(safe, /UNSUPPORTED_CLAIM|Retrieved evidence/);
   await term.enter("1");
@@ -325,20 +352,23 @@ test("Bare launch opens ordinary Markdown with English controls and a Korean que
   const before = await readdir(root, { recursive: true });
   const env = { ...f.env, ATA_HOME: join(f.root, "blank") };
   const term = await launch(t, { ...f, env, root }, [], 92, 28);
-  const home = await term.see(/Ataraxia[\s\S]*Ask a question[\s\S]*Reading Room/);
+  const home = await term.see(/Ataraxia[\s\S]*Reading Room[\s\S]*Type your message/);
   assert.doesNotMatch(home, /demo|Tab 예시|\.md|기억 실험/i);
   term.send("/");
-  await term.see(/\/search +Search notes[\s\S]*\/aside[\s\S]*Tab complete/);
+  await term.see(/\/login +Sign in[\s\S]*\/model[\s\S]*Tab complete/);
   term.send("\x1b");
-  await term.see(/Ask a question/);
-  await term.enter("인출 연습 후 정답률은 얼마였지?");
-  const answer = await term.see(/Source excerpt[\s\S]*87%[\s\S]*1 ↵/);
+  await term.see(/Type your message/);
+  await term.enter("안녕");
+  const welcome = await term.see(/안녕하세요[\s\S]*\/login/);
+  assert.doesNotMatch(welcome, /테스트|87%|results|skipped/);
+  await term.enter("/search 인출 연습 후 정답률은 얼마였지?");
+  const answer = await term.see(/1 notes[\s\S]*87%[\s\S]*1 ↵/);
   assert.doesNotMatch(answer, /84%|demo|\.md|sha256/i);
   await term.enter("1");
   await term.see(/테스트\.md:3/);
   await term.close();
   assert.deepEqual(await readdir(root, { recursive: true }), before);
-  assert.ok(!(await readdir(env.ATA_HOME)).includes("config.yaml"));
+  await assert.rejects(readFile(join(env.ATA_HOME, "config.yaml")), { code: "ENOENT" });
 });
 
 test("The home directory opens a quiet start screen and never an implicit vault or demo", async (t) => {
@@ -351,7 +381,7 @@ test("The home directory opens a quiet start screen and never an implicit vault 
   await term.see(/Choose a folder/);
   assert.ok(!(await readdir(f.root)).includes("first-run"));
   await term.enter("/init ./new notes");
-  await term.see(/Ask a question[\s\S]*new notes/);
+  await term.see(/new notes[\s\S]*Type your message/);
   await term.close();
   assert.deepEqual(await readdir(join(f.root, "new notes")), []);
 });
@@ -366,8 +396,8 @@ test("ata . opens the current folder for one session without inheriting a differ
   await writeFile(join(root, ".obsidian", "private.md"), "DO_NOT_READ hidden note");
   await writeFile(join(root, "Reading.md"), "# Other notes\n\nReview the first chapter.");
   const term = await launch(t, { ...f, root }, ["."], 49, 20);
-  await term.see(/Ataraxia[\s\S]*Ask a question[\s\S]*Other/);
-  await term.enter("Review");
+  await term.see(/Ataraxia[\s\S]*Other[\s\S]*Type your message/);
+  await term.enter("/ask Review");
   await term.see(/Source excerpt[\s\S]*first chapter/);
   await term.close();
   assert.equal(f.requests.length, 0);
@@ -385,10 +415,10 @@ test("Continue, picker and ID reopen editable questions with no automatic model 
   });
   const options = ["--model", "fixture/fixture"];
   const last = await launch(t, f, ["-c", ...options]);
-  await last.see(/› {2}\/ask \/note Hidden/);
+  await last.see(/› \/ask \/note Hidden/);
   assert.equal(f.requests.length, 0);
   last.send("\x1b");
-  await last.see(/Ask a question/);
+  await last.see(/Type your message/);
   await last.close();
 
   const picker = await launch(t, f, ["--resume", ...options], 52, 22);
@@ -399,14 +429,14 @@ test("Continue, picker and ID reopen editable questions with no automatic model 
   picker.send("\x0f");
   await picker.see(/completed/);
   picker.send("\r");
-  await picker.see(/Ataraxia[\s\S]*› {2}retrieval first/);
+  await picker.see(/Ataraxia[\s\S]*› \/ask retrieval first/);
   assert.equal(f.requests.length, 0);
   picker.send("\r");
   await picker.see(/Retrieved evidence/);
   assert.equal(f.requests.length, 1);
   await picker.close();
   const id = await launch(t, f, ["-r", first.job.id.slice(0, 18), ...options]);
-  await id.see(/Ataraxia[\s\S]*› {2}retrieval first/);
+  await id.see(/Ataraxia[\s\S]*› \/ask retrieval first/);
   await id.close();
   assert.equal(f.requests.length, 1);
   assert.equal((await history(f.ws)).length, 3);
@@ -423,4 +453,203 @@ test("An empty task picker and a missing ID stay in the current folder", async (
   const unknown = await launch(t, f, ["--resume=absent"]);
   await unknown.see(/No matching task in this folder/);
   await unknown.close();
+});
+
+test("Slash login, model selection, chat, citations and reopening the same session in another process", async (t) => {
+  const f = await provider(t);
+  const unlinked = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  await unlink(unlinked);
+  const before = await readdir(f.ws.vault);
+  const term = await launch(t, f, [], 77, 28);
+  await term.see(/Type your message/);
+  await term.enter("안녕");
+  const setup = await term.see(/\/login[\s\S]*\/model/);
+  assert.doesNotMatch(setup, /PRIVATE_PASSAGE|Learning|results|\.md/);
+  assert.equal(f.requests.length, 0);
+  await term.enter("/login");
+  await term.see(/Sign in[\s\S]*ChatGPT/);
+  term.send("fixture");
+  await term.see(/fixture[\s\S]*API key/);
+  term.send("\r");
+  await term.see(/Hidden input/);
+  await term.enter(f.secret);
+  await term.see(/Choose a model[\s\S]*fixture/);
+  term.send("\x13");
+  await term.see(/Default folder and model saved[\s\S]*│ › 안녕/);
+  assert.ok(!term.bytes().includes(f.secret));
+  assert.equal(f.requests.length, 0);
+  f.behavior.answer = "만나서 반가워요.";
+  term.send("\r");
+  const hello = await term.see(/만나서 반가워요[\s\S]*Type your message/);
+  assert.doesNotMatch(hello, /PRIVATE_PASSAGE|\.md|search_notes|results/);
+  term.send("\x0c");
+  await term.see(/Choose a model[\s\S]*fixture/);
+  term.send("nothingmatches");
+  await term.see(/No matches/);
+  term.send("\x1b");
+  await term.see(/Type your message/);
+  term.send("\x1b[Z");
+  await term.see(/no adjustable reasoning/);
+  f.behavior.mode = "search-read";
+  f.behavior.answer = "**Retrieval** uses spaced intervals [1].";
+  await term.enter("내 노트에서 retrieval 찾아줘.");
+  const grounded = await term.see(/uses spaced intervals[\s\S]*Learning[\s\S]*\/open 1/);
+  assert.doesNotMatch(grounded, /Evidence\.md|PRIVATE_PASSAGE|search_notes|read_passage|cache /);
+  term.send("\x0f");
+  await term.see(/Evidence\.md:3[\s\S]*cache 96 read/);
+  term.send("\x0f");
+  await term.enter("/read 1");
+  await term.see(/Nearby paragraph/);
+  term.send("\x1b");
+  await term.see(/만나서 반가워요/);
+  assert.equal(f.requests.length, 4);
+  await term.enter("/new");
+  const fresh = await term.see(/Ataraxia[\s\S]*Type your message/);
+  assert.doesNotMatch(fresh, /Learning|만나서/);
+  term.send("\x12");
+  await term.see(/Resume session[\s\S]*안녕/);
+  term.send("\r");
+  await term.see(/uses spaced intervals/);
+  assert.equal(f.requests.length, 4);
+  await term.close();
+  const next = await launch(t, f, ["-c"], 52, 22);
+  const previous = await next.see(/uses spaced intervals[\s\S]*Type your message/);
+  assert.doesNotMatch(previous, /PRIVATE_PASSAGE|Evidence\.md/);
+  f.behavior.answer = "첫 인사는 안녕이었어요.";
+  await next.enter("내가 처음에 한 말은?");
+  await next.see(/첫 인사는 안녕이었어요/);
+  assert.equal(f.requests.length, 5);
+  const request = JSON.stringify(f.requests.at(-1));
+  assert.match(request, /만나서 반가워요/);
+  assert.doesNotMatch(request, /PRIVATE_PASSAGE|Nearby paragraph/);
+  assert.ok(f.authorized.every(Boolean));
+  assert.ok(!next.bytes().includes(f.secret));
+  await next.close();
+  assert.deepEqual(await readdir(f.ws.vault), before);
+});
+
+test("A live main turn can be sidelined, resumed and cancelled without leaking /btw into the transcript", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, ["--model", "fixture/fixture"], 91, 27);
+  await term.see(/Type your message/);
+  f.behavior.answer = "Known answer";
+  await term.enter("Question one");
+  await term.see(/Known answer[\s\S]*Type your message/);
+  const started = Promise.withResolvers<void>();
+  f.behavior.onStart = started.resolve;
+  f.behavior.mode = "stall";
+  await term.enter("Question two");
+  await Promise.race([started.promise, term.pty.waitExit()]);
+  await term.see(/Thinking/);
+  f.behavior.mode = "answer";
+  f.behavior.answer = "Side reply";
+  await term.enter("/btw Side question");
+  const answer = await term.see(/Side reply[\s\S]*main working/);
+  assert.doesNotMatch(answer, /Question two/);
+  assert.match(JSON.stringify(f.requests[2]), /Known answer/);
+  assert.doesNotMatch(JSON.stringify(f.requests[2]), /Question two/);
+  assert.equal(f.requests[2]?.tools?.length ?? 0, 0);
+  f.behavior.answer = "Second aside";
+  await term.enter("Side followup");
+  await term.see(/Second aside[\s\S]*Ask on the side/);
+  assert.match(JSON.stringify(f.requests[3]), /Side reply/);
+  term.send("\x1b");
+  const back = await term.see(/Question two[\s\S]*Thinking/);
+  assert.doesNotMatch(back, /Side |Second aside/);
+  term.send("\x1b");
+  await term.see(/Cancelled/);
+  f.behavior.answer = "Retry worked";
+  await term.enter("/resume");
+  await term.see(/Retry worked[\s\S]*Type your message/);
+  assert.equal(f.requests.length, 5);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /Side |Second aside/);
+  await term.enter("/resume");
+  await term.see(/Resume session[\s\S]*Question one/);
+  term.send("\x1b");
+  await term.see(/Type your message/);
+  await term.close();
+  const { sessions } = await import("../src/chat.ts");
+  const rows = await sessions(f.ws, AbortSignal.timeout(5000));
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0]);
+  assert.doesNotMatch(await readFile(rows[0].path, "utf8"), /Side |Second aside/);
+  const restart = await launch(t, f, ["-r", rows[0].id.slice(0, 16)]);
+  await restart.see(/Known answer[\s\S]*Retry worked[\s\S]*fixture/);
+  assert.equal(f.requests.length, 5);
+  await restart.close();
+});
+
+test("Switching conversations preserves unsent text and separates editor histories", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, ["--model", "fixture/fixture"], 76, 24);
+  await term.see(/Type your message/);
+  f.behavior.answer = "Main ready";
+  await term.enter("Main history");
+  await term.see(/Main ready[\s\S]*Type your/);
+  term.send("Draft for the main conversation");
+  await term.see(/Draft for the main/);
+  term.send("\x0c");
+  await term.see(/Choose a model/);
+  term.send("\x1b");
+  await term.see(/Draft for the main/);
+  term.send("\x1f");
+  const side = await term.see(/Ask on the side/);
+  assert.doesNotMatch(side, /Draft for the main|Main history/);
+  term.send("\x1b[A");
+  await wait(150);
+  term.send("Side draft");
+  const typed = await term.see(/Side draft/);
+  assert.doesNotMatch(typed, /Main history/);
+  term.send("\x1f");
+  const main = await term.see(/Draft for the main/);
+  assert.doesNotMatch(main, /Side draft/);
+  term.send("\x1f");
+  await term.see(/Side draft/);
+  term.send("\x1f");
+  await term.see(/Draft for the main/);
+  assert.equal(f.requests.length, 1);
+  await term.close();
+});
+
+test("Model picker changes the next request and lets Senpi choose the available reasoning levels", async (t) => {
+  const f = await provider(t);
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "models.json");
+  const config = JSON.parse(await readFile(file, "utf8"));
+  config.providers.fixture.models.push({
+    id: "reasoner",
+    reasoning: true,
+    contextWindow: 64000,
+    maxTokens: 2048,
+    compat: { supportsReasoningEffort: true },
+  });
+  await writeFile(file, JSON.stringify(config));
+  const term = await launch(t, f, ["--model", "fixture/fixture"], 76, 24);
+  await term.see(/Type your message/);
+  term.send("\x0c");
+  await term.see(/Choose a model[\s\S]*fixture[\s\S]*reasoner/);
+  term.send("\x1b[B");
+  await term.see(/→ reasoner/);
+  term.send("\r");
+  await term.see(/◢ reasoner/);
+  term.send("\x1b[Z");
+  await term.see(/Reasoning effort[\s\S]*medium/);
+  term.send("medium");
+  await term.see(/→ medium/);
+  term.send("\r");
+  await term.see(/◢ reasoner +· +medium/);
+  assert.equal(f.requests.length, 0);
+  f.behavior.answer = "Reasoned answer";
+  await term.enter("Question");
+  await term.see(/Reasoned answer[\s\S]*Type your/);
+  assert.equal(f.requests[0]?.model, "reasoner");
+  assert.equal(Reflect.get(f.requests[0] ?? {}, "reasoning_effort"), "medium");
+  await term.enter("/model fixture/fixture");
+  await term.see(/◢ fixture/);
+  f.behavior.answer = "Normal reply";
+  await term.enter("A follow-up");
+  await term.see(/Normal reply[\s\S]*Type your/);
+  assert.equal(f.requests[1]?.model, "fixture");
+  assert.match(JSON.stringify(f.requests[1]), /Reasoned answer/);
+  assert.doesNotMatch(await readFile(join(f.ws.home, "config.yaml"), "utf8"), /reasoner/);
+  await term.close();
 });

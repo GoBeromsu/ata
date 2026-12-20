@@ -185,7 +185,6 @@ function* sections(note: Note) {
   }
 }
 
-// Keep the original word. Add a form without one common Korean particle for natural questions.
 export function forms(word: string) {
   const term = word.normalize("NFC").toLowerCase();
   const stem = term.replace(
@@ -260,7 +259,7 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal) {
       skipped++;
       continue;
     }
-    if (notes >= 5000 || bytes + note.bytes > 48 * 1024 * 1024 || rows.length > 80_000) {
+    if (bytes + note.bytes > 48 * 1024 * 1024 || rows.length >= 80_000) {
       limited = true;
       break;
     }

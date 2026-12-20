@@ -1,67 +1,37 @@
 # Ataraxia
 
-Ask your Markdown notes a question. Jump straight to the passage that answers it.
+Chat with a research agent in your terminal. Ask about your notes, follow a citation back to the original Markdown, and keep writing in your own editor.
 
-[Install](#install) · [Guide](docs/english.md) · [한국어](docs/guide.md) · [Releases](https://github.com/GoBeromsu/ata/releases/latest) · [How we test](docs/evaluation.md)
+![A Korean conversation with a local model about a sample study. Both answers cite the original note.](docs/images/chat.png)
 
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="docs/images/day.png">
-  <img src="docs/images/ata.png" alt="Ataraxia in a terminal. A small red sail above a quiet line of waves. The prompt is ready in the Notes folder." width="100%">
-</picture>
+## Start
 
-## Install
-
-On macOS or Linux with [Node.js](https://nodejs.org/) 24.15+ and npm, install the latest stable GitHub release.
+Install with Node.js 24.15+ and npm on macOS or Linux. Run `ata` or `ataraxia` in a folder of Markdown files.
 
 ```sh
 npm install --global --ignore-scripts https://github.com/GoBeromsu/ata/releases/latest/download/ata.tgz
-```
-
-Open a terminal in any folder of Markdown files and run **`ata`**. The full command is `ataraxia`. Local search works without an account, editor plug-in or indexing service.
-
-```sh
 ata
 ```
 
-## Find the reason behind a decision
+Use `/login` to connect a provider through Senpi, then choose a model. **Enter** selects it for this session. **Ctrl+S** saves the folder and model as your defaults. `ata .` explicitly opens the current folder. For account-free search, use `/search` or start with `ata --local`.
 
-You remember that the launch moved. Did anyone write down why? Ask in your own words, in English or Korean. Here is a local lookup in a folder of fictional meeting notes.
+## In a conversation
 
-![An actual terminal session. A reader asks why a launch was delayed. The first passage says the screen reader skipped citations.](docs/images/answer.png)
-
-Press **1** then **Enter** to [read the source](docs/images/source.png). **Esc** takes you back. **Ctrl+O** reveals paths, line numbers, other excerpts and available usage. **/** opens [commands](docs/images/commands.png). **Ctrl+D** exits.
-
-### From the shell
-
-```sh
-ata -p "Why did we delay the launch?"
-ata -c
-ata -r
-```
-
-`-p` prints one result and exits. `-c` brings back the last question as a draft. `-r` opens a [picker](docs/images/history.png). Nothing is resubmitted until you press Enter. Use `--json` for structured output.
-
-| In the terminal | What happens |
+| Action | Keys |
 | --- | --- |
-| `/search launch review` | Find matching passages locally, even with a model enabled. |
-| `/research retrieval practice` | Look for public references, then open a numbered source. |
-| `/capture` | Save the open article, its URL and the original bytes. Repeating the same capture reuses the note. |
-| `/compose` or `/verify` followed by a request | Draft or check a claim using the selected model. With no model, inspect the matching evidence. |
-| `/aside` | Check the optional local Aside CLI. Add a prompt to deliberately use your browser. |
-| `/interview` | Personalize answers and review changes before saving. |
+| Switch model or reasoning effort | **Ctrl+L** or `/model` · **Shift+Tab** or `/thinking` |
+| Ask a side question while the main reply runs | `/btw …` · **Esc** returns |
+| Inspect citations and usage | **Ctrl+O** · `/read 1` previews · `/open 1` opens in the system editor |
+| Start fresh or return to a chat | `/new` · **Ctrl+R** or `/sessions` |
+| Stop a reply or retry it | **Esc** · `/resume` |
+| See commands or exit | `/` · **Ctrl+D** |
 
-## What stays local
+`ata -c` continues the latest conversation. `ata -r` opens the picker. `ata -p "Why was the launch postponed?"` asks once. With a model, `ata -c` can continue that answer. Add `--json` for scripts.
 
-- **Your folder.** Ataraxia searches visible `.md` and `.markdown` files on demand. Opening a folder leaves it unchanged. `ata init .` optionally remembers a default folder. `ata .` chooses the current folder for one session.
-- **Your questions.** Task history stores questions, source references, status and usage in `~/.ata`, separately for each folder. It excludes answer text and excerpts. Each question uses current evidence. Search is lexical, so a paraphrase with no shared terms can miss.
-- **Your connections.** [Model synthesis](docs/english.md#optional-synthesis) is optional. The selected provider receives your question, profile instructions and relevant excerpts and may charge for usage. Public research uses the web and never saves a note by itself. Only an explicit `/aside` request can use your browser session.
+## Your data
 
-## Updates
+- Chat and citations stay in `~/.ata` by folder. The selected provider receives messages, profile instructions and relevant excerpts, and may charge for use. Side conversations use a snapshot of the chat and are never saved to it. `/interview` updates preferences after review.
+- Search reads visible `.md` and `.markdown` files on demand. `/research` uses public sources. `/capture` saves an open article with its original bytes and URL. Only `/aside` invokes the optional local Aside CLI, which can use signed-in browser accounts.
+- `ata update` installs a verified GitHub release. `ata update --enable` opts into daily checks on launch. Use `--disable` to stop them.
 
-`ata update` installs the latest stable release. `ata update --check` only checks. To opt into a check and automatic installation on startup at most once a day, run `ata update --enable`. Turn it off with `ata update --disable`. [Verification and rollback](docs/adr/0004-releases.md)
-
-## Inside Ataraxia
-
-[Architecture](docs/architecture.md) · [Senpi and Pi](docs/adr/0003-runtime-ownership.md) · [Bun experiments](docs/adr/0010-bun-recheck.md) · [Terminal study](docs/research/terminal-study.md) · [Prior art](docs/research/prior-art.md)
-
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT license](LICENSE)
+[Releases](https://github.com/GoBeromsu/ata/releases) · [Report a security issue privately](https://github.com/GoBeromsu/ata/security/advisories/new) · [MIT](LICENSE)

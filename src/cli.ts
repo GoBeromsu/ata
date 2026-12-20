@@ -6,7 +6,9 @@ import { addAbortSignal } from "node:stream";
 import chalk from "chalk";
 import { Command, CommanderError } from "commander";
 import { capture, provenance, type Source, textSource } from "./capture.ts";
+import type { Chat } from "./chat.ts";
 import {
+  conversationOnly,
   homePath,
   initialize,
   type Location,
@@ -26,10 +28,10 @@ const command = new Command()
   .name(basename(process.argv[1] ?? "") === "ataraxia" ? "ataraxia" : "ata")
   .version(version, "-V")
   .version(version, "-v, --version")
-  .description("Ataraxia · Ask questions about Markdown. Run ata in your notes folder.")
+  .description("Ataraxia · Talk, research and revisit your Markdown notes.")
   .option("-p, --print [question]", "ask once from text or stdin")
-  .option("-c, --continue", "edit the last question in this folder")
-  .option("-r, --resume [id]", "pick a recent question or edit one by ID")
+  .option("-c, --continue", "continue the latest conversation in this folder")
+  .option("-r, --resume [id]", "choose a conversation or resume one by ID")
   .option("--home <dir>", "profile and task directory (ATA_HOME)")
   .option("--vault <dir>", "Markdown folder for this command (ATA_VAULT)")
   .option("--model <provider/id>", "use this Senpi model for one session")
@@ -308,6 +310,18 @@ command
 
 command
   .commandsGroup("Past work")
+  .command("sessions")
+  .description("List conversations for ata -r")
+  .option("-n, --limit <n>", "entries, up to 100")
+  .action(async (opts: { limit?: string }) => {
+    const { sessions } = await import("./chat.ts");
+    const scope = (await resolveWorkspace(flags(), process.cwd())) ?? (await conversationOnly(flags()));
+    const rows = (await sessions(scope, signal))
+      .slice(0, integer(opts.limit, 20, 100))
+      .map(({ id, name, modified }) => ({ id, title: redact(name ?? "Untitled"), modified }));
+    print(rows, rows.length ? rows.map((r) => `${r.id}  ${r.title}`) : "No conversations yet.");
+  });
+command
   .command("history")
   .description("Inspect recent work and provider metrics")
   .option("-n, --limit <n>", "entries, up to 100")
@@ -496,7 +510,7 @@ command
 Examples
   ata .                        Open the current folder
   ata -p "Why did we pause?"   Ask once from the shell
-  ata -r                       Pick an earlier question
+  ata -r                       Pick a conversation
 
 Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
   )
@@ -513,12 +527,30 @@ Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
         }
       }
       if (!query) throw new UserError('Use ata -p "your question" or pipe a question to ata -p.');
+      const scope = (await resolveWorkspace(f, process.cwd())) ?? (await conversationOnly(f));
+      if (!f.local && scope.config.model) {
+        const { converse } = await import("./chat.ts");
+        const { replyText } = await import("./senpi.ts");
+        const chat: Chat = { turns: [] };
+        const { reply, sources, usage, partial } = await converse(scope, chat, query, { signal });
+        const summary = replyText(reply);
+        const refs = sources.flatMap((ref, i) =>
+          summary.includes(`[${i + 1}]`) ? [`[${i + 1}] ${redact(ref.title)}`] : [],
+        );
+        return print({ id: chat.id, model: chat.model, summary, sources, usage, partial }, [
+          summary,
+          ...refs,
+          ...(partial ? ["Search covered only part of this folder."] : []),
+        ]);
+      }
+      if (!scope.vault) throw new UserError("Choose a folder or use --model for a conversation.");
       const { runTask } = await import("./tasks.ts");
-      return answer(await runTask(await selected(), "ask", query, { signal }));
+      if (f.local) delete scope.config.model;
+      return answer(await runTask(scope, "ask", query, { signal }));
     }
     if (parts.length > 1 || (parts.length && f.vault))
       throw new UserError("Choose one folder. Use ata -p to ask from the shell.");
-    if (f.resume === "") throw new UserError("Provide an ID or use ata -r to pick a question.");
+    if (f.resume === "") throw new UserError("Provide an ID or use ata -r to pick a session.");
     if (
       !parts.length &&
       !f.continue &&

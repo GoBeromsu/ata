@@ -49,7 +49,6 @@ async function executable(home: string) {
     )
       return file;
   }
-  // execFile resolves PATH. Exclude empty and relative entries, including the current directory.
   return "aside";
 }
 
@@ -58,7 +57,6 @@ export type AsideResult =
   | { kind: "answer"; text: string; id: string }
   | { kind: "unfinished"; id: string };
 
-// Called only from the user's composer. There is no workspace, model or MCP capability here.
 export async function aside(input: string, signal: AbortSignal, seconds: number): Promise<AsideResult> {
   const job = request(input.trim());
   const home = homedir();

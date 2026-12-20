@@ -182,3 +182,42 @@ test("Whole-task deadline interrupts an unresponsive provider. A one-turn budget
   await assert.rejects(runTask(ws, "ask", "retrieval", { signal: AbortSignal.timeout(8000) }), /budget/);
   assert.equal(requests.length, 2);
 });
+
+test("The native ChatGPT OAuth prompt receives a persistent Senpi installation ID before user sign-in", async (t) => {
+  const f = await fixture(t);
+  const { login } = await import("../src/senpi.ts");
+  const network = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("No network during this test");
+  });
+  const hosts: string[] = [];
+  for (let n = 0; n < 2; n++) {
+    const controller = new AbortController();
+    await assert.rejects(
+      login(
+        "chatgpt-subscription",
+        false,
+        AbortSignal.any([controller.signal, AbortSignal.timeout(6500)]),
+        {
+          async prompt(question) {
+            if (question.type === "select") return "siwc";
+            controller.abort();
+            throw controller.signal.reason;
+          },
+          notify(event) {
+            if (event.type !== "auth_url") return;
+            const url = new URL(event.url);
+            assert.equal(url.hostname, "auth.openai.com");
+            assert.equal(url.searchParams.get("agent_name_hint"), "Ataraxia");
+            hosts.push(url.searchParams.get("ext_agent_host_id") ?? "");
+          },
+        },
+      ),
+      { name: "AbortError" },
+    );
+  }
+  assert.equal(network.mock.callCount(), 0);
+  assert.equal(hosts.length, 2);
+  assert.match(hosts[0] ?? "", /^urn:uuid:/);
+  assert.equal(hosts[0], hosts[1]);
+  assert.deepEqual(await readdir(f.ws.vault), []);
+});

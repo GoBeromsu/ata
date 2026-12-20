@@ -1,7 +1,7 @@
 {
   "name": "@goberomsu/ata",
-  "version": "0.2.0",
-  "description": "Ataraxia · Find, cite and deliberately capture knowledge in local Markdown folders.",
+  "version": "0.3.0",
+  "description": "Ataraxia · A conversational research agent for local Markdown folders.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -20,6 +20,7 @@
   "files": [
     "dist",
     "defaults",
+    "docs/images/chat.png",
     "README.md",
     "LICENSE",
     "npm-shrinkwrap.json"
@@ -35,6 +36,7 @@
   },
   "dependencies": {
     "@code-yeongyu/senpi": "2026.12.20-2",
+    "@earendil-works/pi-ai": "npm:@code-yeongyu/senpi-ai@2026.12.20-2",
     "@earendil-works/pi-tui": "npm:@code-yeongyu/senpi-tui@2026.12.20-2",
     "@inquirer/prompts": "10.0.1",
     "@modelcontextprotocol/sdk": "1.32.3",

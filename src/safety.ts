@@ -15,7 +15,6 @@ export function clean(value: string): string {
     .replace(/[\p{Cc}\p{Cf}]/gu, (c) => (c === "\n" || c === "\t" || c === "\u200d" ? c : ""));
 }
 
-// Apply only at disclosure boundaries. Never change archived bytes or credential files.
 export function redact(value: string): string {
   return clean(value)
     .replace(
@@ -113,7 +112,6 @@ export async function directory(path: string): Promise<string> {
   return realpath(path);
 }
 
-// Resolve one component at a time before creating the next one.
 export async function subdirectory(root: string, relativePath: string): Promise<string> {
   const base = await realpath(root);
   let current = base;

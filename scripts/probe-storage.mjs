@@ -1,4 +1,3 @@
-// Disposable SDK login with a synthetic key, without a provider request.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";

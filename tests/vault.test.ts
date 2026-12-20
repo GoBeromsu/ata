@@ -272,3 +272,27 @@ test("Calendar questions find the date rather than the filename or a leading que
   assert.equal(index.search("accessibility review")[0]?.path, "Research.markdown");
   assert.equal(index.search("when")[0]?.path, "Launch.md");
 });
+
+test("A source beyond the first 5,000 files stays searchable and can appear in recent notes", async (t) => {
+  const { ws } = await fixture(t);
+  for (let i = 0; i < 5100; i += 50) {
+    await Promise.all(
+      Array.from({ length: 50 }, (_, j) => writeFile(join(ws.vault, `${i + j}.md`), "A brief entry.")),
+    );
+  }
+  const names: string[] = [];
+  for await (const path of markdownPaths(ws)) names.push(path);
+  assert.equal(names.length, 5100);
+  const last = names.at(-1);
+  assert.ok(last);
+  await writeFile(join(ws.vault, last), "# 물결\n\n물수제비 기록은 일곱 번이다.");
+  const { utimes } = await import("node:fs/promises");
+  const stamp = new Date(Date.now() + 10_000);
+  await utimes(join(ws.vault, last), stamp, stamp);
+  const index = await buildIndex(ws);
+  assert.equal(index.notes, 5100);
+  assert.equal(index.limited, false);
+  assert.equal(index.search("물수제비")[0]?.path, last);
+  const { shelf } = await import("../src/terminal/library.ts");
+  assert.equal((await shelf(ws, AbortSignal.timeout(20000)))[0]?.path, last);
+});

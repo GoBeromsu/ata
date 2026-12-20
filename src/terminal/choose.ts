@@ -1,0 +1,172 @@
+import {
+  fuzzyFilter,
+  Input,
+  Key,
+  matchesKey,
+  SelectList,
+  type SelectListTheme,
+  wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
+import { clean, redact, UserError } from "../safety.ts";
+import type { Interaction } from "../senpi.ts";
+import { type Colors, clipped, type Translate } from "./design.ts";
+
+type Choice = { value: string; label: string; description?: string };
+type Question = { title: string; choices?: Choice[]; filter?: string; hint?: string; save?: boolean };
+export type Select = (q: Question, signal: AbortSignal) => Promise<{ value: string; save: boolean }>;
+export type Panel = {
+  render(w: number, p: Colors, rows: number): string[];
+  handleInput(data: string): void;
+};
+
+export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Panel) => void): Select {
+  return async ({ title, choices, filter, hint, save }, signal) => {
+    signal.throwIfAborted();
+    const { promise, resolve, reject } = Promise.withResolvers<{ value: string; save: boolean }>();
+    const input = new Input({
+      secret: !choices,
+      prompt: "› ",
+      placeholder: choices ? t("검색", "Filter") : undefined,
+    });
+    input.focused = true;
+    if (choices && filter) input.setValue(filter);
+    const cancel = () => reject(new DOMException("Cancelled", "AbortError"));
+    let list: SelectList | undefined;
+    let current = 0;
+    function update() {
+      if (!choices) return;
+      const results = fuzzyFilter(
+        choices,
+        input.getValue(),
+        (c) => `${c.label} ${c.description ?? ""} ${c.value}`,
+      );
+      list = new SelectList(results, current, theme, {
+        minPrimaryColumnWidth: 12,
+        maxPrimaryColumnWidth: 60,
+      });
+    }
+    signal.addEventListener("abort", cancel, { once: true });
+    input.onSubmit = (value) => {
+      if (value.trim()) resolve({ value, save: false });
+    };
+    input.onEscape = cancel;
+    mount({
+      render(w, p, rows) {
+        const height = Math.max(1, Math.min(8, rows - 9));
+        if (height !== current) {
+          current = height;
+          update();
+        }
+        const info = hint ?? t("↑↓ 이동   Enter 선택   Esc 취소", "↑↓ move   Enter select   Esc cancel");
+        const tips = save
+          ? t("Ctrl+S 기본 폴더와 모델로 저장", "Ctrl+S set default folder and model")
+          : "";
+        return [
+          ...wrapTextWithAnsi(p.ink.bold(redact(title)), w),
+          ...input.render(w),
+          "",
+          ...(choices && !list?.getSelectedItem()
+            ? [p.quiet(t("일치하는 항목이 없습니다.", "No matches"))]
+            : (list?.render(w) ?? [])),
+          "",
+          p.quiet(clipped(info, w)),
+          ...(tips ? [p.quiet(clipped(tips, w))] : []),
+        ];
+      },
+      handleInput(data) {
+        if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) return cancel();
+        if (list && choices) {
+          const pin = Boolean(save && matchesKey(data, Key.ctrl("s")));
+          if (pin || matchesKey(data, Key.enter)) {
+            const item = list.getSelectedItem();
+            if (item) resolve({ value: item.value, save: pin });
+            return;
+          }
+          if ([Key.up, Key.down, Key.pageUp, Key.pageDown].some((key) => matchesKey(data, key)))
+            return list.handleInput(data);
+        }
+        input.handleInput(data);
+        update();
+      },
+    });
+    try {
+      return await promise;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      input.dispose();
+      mount(undefined);
+    }
+  };
+}
+
+export async function signIn(
+  raw: string,
+  choose: Select,
+  notify: (text: string, link?: URL) => void,
+  t: Translate,
+  signal: AbortSignal,
+) {
+  if (raw && !/^[a-z0-9_-]+(?: --api-key)?$/i.test(raw))
+    throw new UserError("Use /login or /login provider. Enter secrets only in the masked prompt.");
+  const { loginOptions, login } = await import("../senpi.ts");
+  const [filter, flag] = raw.split(" ");
+  const options = (await loginOptions(signal)).filter(
+    (o) => (!flag || o.apiKey) && (!filter || o.provider === filter),
+  );
+  if (!options.length) throw new UserError("Unknown provider. Use /login to choose one.");
+  const choice =
+    options.length === 1
+      ? options[0]
+      : options[
+          Number(
+            (
+              await choose(
+                {
+                  title: t("로그인", "Sign in"),
+                  choices: options.map((row, i) => ({
+                    value: String(i),
+                    label: row.label,
+                    description: row.apiKey ? "API key" : "OAuth",
+                  })),
+                },
+                signal,
+              )
+            ).value,
+          )
+        ];
+  if (!choice) throw new UserError("Choose a provider.");
+  const interaction: Interaction = {
+    async prompt(p) {
+      const child = p.signal ? AbortSignal.any([signal, p.signal]) : signal;
+      const q: Question = { title: p.message };
+      if (p.type === "select")
+        q.choices = p.options.map((o) => ({
+          value: o.id,
+          label: redact(o.label),
+          description: o.description ? redact(o.description) : undefined,
+        }));
+      else q.hint = t("가려진 입력   Enter 확인   Esc 취소", "Hidden input   Enter submit   Esc cancel");
+      return (await choose(q, child)).value;
+    },
+    notify(event) {
+      if (event.type === "auth_url" || event.type === "device_code") {
+        const link = new URL(event.type === "auth_url" ? event.url : event.verificationUri);
+        if (link.protocol !== "https:" || link.username || link.password)
+          throw new UserError("Unexpected sign-in address.");
+        const message =
+          event.type === "device_code"
+            ? clean(`${link.hostname}   ${event.userCode}`)
+            : clean(link.hostname);
+        notify(message, link);
+      } else if (event.type === "info" || event.type === "progress") {
+        notify(redact(event.message));
+      }
+    },
+  };
+  try {
+    await login(choice.provider, choice.apiKey, signal, interaction);
+  } finally {
+    notify("");
+  }
+  return choice.provider;
+}

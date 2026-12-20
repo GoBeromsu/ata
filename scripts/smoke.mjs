@@ -1,4 +1,3 @@
-// Exercise the packed artifact outside the checkout without changing the user's npm prefix.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -83,7 +82,6 @@ try {
   assert.equal(cli("provenance", receipt.path).history[0].valid, true);
   assert.equal(readFileSync(join(vault, receipt.snapshot), "utf8"), "Recall at seven days");
   assert.equal(cli("doctor").notes, 1);
-  // Load the public research worker, with no external network.
   const { extractHtml } = await import(join(prefix, "lib/node_modules/@goberomsu/ata/dist/research.js"));
   const article = await extractHtml(
     {

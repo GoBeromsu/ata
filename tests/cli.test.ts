@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
@@ -215,4 +215,47 @@ test("Saving a new default folder clears the previous model, a temporary overrid
     invoke({ ...env, ATA_HOME: join(root, "empty") }, "model", "fixture/fixture"),
     /ata init/,
   );
+});
+
+test("ata sessions lists usable IDs and titles without excerpts, paths or replies", async (t) => {
+  const f = await provider(t);
+  const { converse } = await import("../src/chat.ts");
+  f.behavior.answer = "Hidden reply";
+  await converse(f.ws, { turns: [] }, "First question", { signal: AbortSignal.timeout(9000) });
+  const rows = await invoke(f.env, "sessions", "-n", "1");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].title, "First question");
+  assert.ok(rows[0].id);
+  assert.doesNotMatch(JSON.stringify(rows), /Hidden reply|\.jsonl|PRIVATE_PASSAGE/);
+});
+
+test("Print mode uses the selected agent for natural messages and never treats input as a command", async (t) => {
+  const f = await provider(t);
+  await invoke(f.env, "model", "fixture/fixture");
+  f.behavior.answer = "Hello!";
+  const link = join(f.root, "shortcut");
+  await symlink(f.root, link, "dir");
+  const alias = { ...f.env, ATA_HOME: join(link, "ata-home") };
+  const first = await invoke(alias, "-p", "안녕");
+  assert.equal(first.summary, "Hello!");
+  assert.equal((await invoke(f.env, "sessions"))[0].id, first.id);
+  assert.deepEqual(first.sources, []);
+  assert.doesNotMatch(JSON.stringify(f.requests[0]), /PRIVATE_PASSAGE/);
+  f.behavior.mode = "search";
+  f.behavior.answer = "Answer from the notes [1]";
+  const second = await invoke(f.env, "-p", "Find retrieval in my notes");
+  assert.equal(second.sources[0].path, "Evidence.md");
+  assert.equal(second.usage.tools, 1);
+  assert.equal((await invoke(alias, "sessions"))[0].id, second.id);
+  assert.doesNotMatch(JSON.stringify(second), /PRIVATE_PASSAGE/);
+  const notes = await readdir(f.ws.vault);
+  f.behavior.answer = "Literal input";
+  await invoke(f.env, "-p", "/note Unwanted | never capture this");
+  assert.deepEqual(await readdir(f.ws.vault), notes);
+  assert.match(JSON.stringify(f.requests.at(-1)), /never capture this/);
+  const n = f.requests.length;
+  const local = await invoke(f.env, "--local", "-p", "retrieval");
+  assert.equal(f.requests.length, n);
+  assert.equal(local.items[0].path, "Evidence.md");
+  assert.equal((await invoke(alias, "history"))[0].id, local.job.id);
 });

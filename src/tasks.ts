@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { realpath } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { SessionManager } from "@code-yeongyu/senpi";
 import lockfile from "proper-lockfile";
 import { z } from "zod";
@@ -64,7 +65,7 @@ async function latest(manager: SessionManager) {
 async function recent(ws: Workspace, limit: number, signal?: AbortSignal, id?: string) {
   const dir = pathToSessions(ws);
   if (!(await statIfPresent(dir))) return [];
-  const sessions = await SessionManager.list(ws.state, dir, undefined, signal);
+  const sessions = await SessionManager.list(await realpath(ws.state), dir, undefined, signal);
   const result: { file: string; job: Job }[] = [];
   for (const s of sessions.sort((a, b) => Number(b.modified) - Number(a.modified))) {
     signal?.throwIfAborted();
@@ -154,7 +155,7 @@ async function execute(ws: Workspace, manager: SessionManager, run: Run, hooks: 
     run.status = interrupted ? "interrupted" : "failed";
     if (interrupted)
       throw new UserError(
-        `${signal.aborted ? "Cancelled" : "Time limit reached"}. Retry explicitly with ata resume ${id.slice(0, 18)}.`,
+        `${signal.aborted && combined.reason?.name !== "TimeoutError" ? "Cancelled" : "Time limit reached"}. Retry explicitly with ata resume ${id.slice(0, 18)}.`,
       );
     if (evidence?.items.length && run.model) {
       run.ended = new Date().toISOString();
@@ -170,7 +171,7 @@ async function execute(ws: Workspace, manager: SessionManager, run: Run, hooks: 
 export async function runTask(ws: Workspace, mode: Mode, query: string, hooks: Hooks) {
   const request = checked(mode, query);
   const dir = await directory(pathToSessions(ws));
-  const manager = SessionManager.create(ws.state, dir);
+  const manager = SessionManager.create(dirname(dir), dir);
   const file = manager.getSessionFile();
   if (!file) throw new UserError("No persistent work session available.");
   return exclusive(
@@ -196,7 +197,6 @@ export async function runTask(ws: Workspace, mode: Mode, query: string, hooks: H
   );
 }
 
-// Resume the same explicit request, using fresh evidence. Capture is deliberately absent from this union.
 export async function resume(ws: Workspace, id: string | undefined, hooks: Hooks) {
   const rows = await recent(ws, id ? 2 : 100, hooks.signal, id);
   const entry = id ? rows[0] : rows.find(({ job }) => job.status === "interrupted");
