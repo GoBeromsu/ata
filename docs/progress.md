@@ -42,3 +42,8 @@
 
 - Cold global-prefix installation and the automated package smoke test passed on macOS arm64. [Release decision](adr/0004-releases.md) and a pinned read-only verification matrix are ready. Only the isolated tag publisher has write rights.
 - Next inspect the first Actions run, finish and test the opt-in update path, publish user documentation and release a verified tag.
+
+## 2026-12-20 · Update policy
+
+- All three [hosted verification jobs](https://github.com/GoBeromsu/ata/actions/runs/50592890716) passed. Implemented consent, daily startup check, release asset validation and guarded npm install. All 29 local tests and lint passed.
+- Next run a comparative terminal evaluation, refine reading and explicit browser access, update the guide, then publish and test a release. A live upgrade requires a published package.

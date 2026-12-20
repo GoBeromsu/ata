@@ -67,3 +67,7 @@ Manual PTY captures at 52×22, 80×24, 102×29 and 120×35 informed the compact 
 ## Pre-release install · 2026-12-20
 
 A clean npm prefix on macOS arm64 with Node 24.24.0 and disabled lifecycle scripts installed the archived CLI in approximately 681 MiB here including transitive runtime dependencies. Directly ran `ata init`, `capture`, `ask` and live `research https://example.org` from that prefix. [The offline package smoke test](../scripts/smoke.mjs) separately verified version, fresh setup, deduplication, task history, original bytes, hashes, doctor and a packaged Defuddle worker. Local actionlint, lint and the production dependency audit passed. Release CI results are tracked separately.
+
+## Distribution checks · 2026-12-20
+
+[Run 50592890716](https://github.com/GoBeromsu/ata/actions/runs/50592890716) passed verification on macOS 15 with Node 24, and Ubuntu 24.04 with Node 24 and 26. It ran on the main branch. Publication was skipped as intended. After this checkpoint, `npm run verify` passed 29 local tests including [release checks](../tests/update.test.ts) for URL, tag, size, digest, prefix, disabled defaults, malformed policy recovery and refusal to install over source. Lint passed. Neither test simulates success of the actual release API.

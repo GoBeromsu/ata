@@ -5,6 +5,7 @@ import chalk from "chalk";
 import { Command, CommanderError } from "commander";
 import { capture, provenance, type Source, textSource } from "./capture.ts";
 import {
+  homePath,
   initialize,
   type Location,
   settings,
@@ -394,8 +395,35 @@ command
     await serveMcp(await selected(), opts, signal);
   });
 
+command
+  .command("update")
+  .description("Install the latest verified stable release into this global npm prefix")
+  .option("--check", "check for a stable release without installing")
+  .option("--status", "show the local automatic update preference")
+  .option("--enable", "opt into automatic stable updates on terminal launch")
+  .option("--disable", "disable automatic updates")
+  .action(async (opts: Record<string, boolean>) => {
+    const { update } = await import("./update.ts");
+    const modes = (["enable", "disable", "check", "status"] as const).filter((k) => opts[k]);
+    if (modes.length > 1) throw new UserError("Choose one update option.");
+    const result = await update(homePath(flags()), modes[0] ?? "install", signal, (v) => {
+      if (!flags().json) process.stderr.write(`Installing Ata ${v} with npm…\n`);
+    });
+    print(result, result.message);
+  });
+
 async function openTerminal(demo = false) {
   interactive();
+  if (!demo && !flags().local) {
+    const { automaticUpdate } = await import("./update.ts");
+    try {
+      const message = await automaticUpdate(homePath(flags()), signal);
+      if (message) return print({ message }, message);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      process.stderr.write(`Update skipped · ${explain(error)}\n`);
+    }
+  }
   const { terminal } = await import("./terminal/app.ts");
   await terminal({ ...flags(), demo }, signal);
 }
