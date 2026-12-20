@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { type TestContext, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { TerminalScreen, TerminalSession } from "@earendil-works/pi-pty";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
-import { cover, header, palette } from "../src/terminal/design.ts";
+import { cover, palette } from "../src/terminal/design.ts";
 import { show } from "../src/terminal/views.ts";
 import { fixture } from "./fixture.ts";
 import { provider } from "./provider.ts";
@@ -78,22 +78,18 @@ async function launch(t: TestContext, { root, env }: Environment, args: string[]
 }
 
 test("CJK, narrow terminals, color modes and long references keep bounded rows", () => {
-  const info = {
-    count: 120,
-    limited: false,
-    latest: [{ title: "처음 읽는 한국어 원문編".repeat(12), path: "sample.md" }],
-  };
   for (const w of [24, 36, 52, 68, 80, 100, 132, 220]) {
     for (const light of [true, false]) {
       for (const level of [0, 2, 3] as const) {
         const t = (ko: string) => ko;
         const p = palette(light, level);
         const lines = [
-          ...header(w, 25, "Archive", info, "provider/model", true, p, t),
-          ...cover(w, 25, info, true, p, t),
+          ...cover(w, 25, p),
+          ...cover(w, 15, p),
           ...show(
             {
               title: "질문",
+              expanded: true,
               items: [
                 {
                   title: "Note",
@@ -123,29 +119,47 @@ test("CJK, narrow terminals, color modes and long references keep bounded rows",
 test("A real PTY opens the Korean demo, follows a citation, resizes, handles the command palette and restores the terminal", async (t) => {
   const f = await fixture(t);
   const term = await launch(t, f, ["demo"]);
-  const welcome = await term.see(/최근 노트/);
-  assert.match(welcome, /█████/);
-  assert.match(welcome, /Tab 예시/);
+  const welcome = await term.see(/Tab 예시/);
+  assert.match(welcome, /a t a/);
+  assert.doesNotMatch(welcome, /최근 노트|\/capture|Fieldnotes|DEMO|\.md/);
+  const row = (frame: string) => frame.split("\n").findIndex((l) => l.trimStart().startsWith("›"));
+  const anchor = row(welcome);
+  assert.ok(anchor > 15);
   term.send("\t");
   await wait(100);
   term.send("\r");
-  await term.see(/06 - 실험\.md:8/);
+  const found = await term.see(/84%[\s\S]*번호 ↵/);
+  assert.doesNotMatch(found, /\.md|sha256|cache|a t a/);
+  assert.equal(row(found), anchor);
+  term.send("\x0f");
+  const expanded = await term.see(/06 - 실험\.md:8[\s\S]*sha256/);
+  assert.match(expanded, /sha256/);
+  term.send("\x0f");
+  await term.see(/번호 ↵ +· +Ctrl\+O/);
+
   await term.enter("1");
-  await term.see(/다음 질문/);
+  const source = await term.see(/다음 질문/);
+  assert.equal(source.split("일주일 뒤에도 기억에 남는 것").length, 2);
   await term.screen.resize(49, 20);
   assert.ok(term.pty.resize(49, 20).ok);
   await term.see(/정답률/);
   term.send("\x1b");
   await term.see(/\[1\]/);
   term.send("\x1b");
-  await term.see(/최근 노트/);
+  const narrow = await term.see(/Tab 예시/);
   term.send("/");
-  await term.see(/Tab 완성/);
+  const slash = await term.see(/Tab 완성/);
+  assert.equal(
+    slash.split("\n").findIndex((l) => l.includes("›  /")),
+    row(narrow),
+  );
   term.send("\x1b");
   await wait(180);
   term.send("\x1b");
   await wait(180);
   await term.enter("인출 연습");
+  await term.see(/다시 읽기보다/);
+  await term.enter("/details");
   await term.see(/05 - 회상\.md:8/);
   await term.close();
   assert.ok(!(await readdir(f.root)).some((name) => name.startsWith("ata-demo-")));
@@ -154,7 +168,7 @@ test("A real PTY opens the Korean demo, follows a citation, resizes, handles the
 test("Interview only changes explicit preferences after reviewing them in the terminal", async (t) => {
   const f = await fixture(t);
   const term = await launch(t, f, []);
-  await term.see(/첫 노트/);
+  await term.see(/무엇을 찾을까요/);
   const path = join(f.ws.home, "USER.md");
   const before = await readFile(path, "utf8");
   await term.enter("/interview");
@@ -179,7 +193,7 @@ test("Esc cancels a live model request and /resume completes with usage visible"
   const path = join(f.ws.home, "config.yaml");
   await writeFile(path, `${await readFile(path, "utf8")}\nmodel: fixture/fixture\n`);
   const term = await launch(t, f, ["--lang", "en"], 105, 30);
-  await term.see(/Recent notes/);
+  await term.see(/Ask a question/);
   f.behavior.mode = "stall";
   const started = Promise.withResolvers<void>();
   f.behavior.onStart = started.resolve;
@@ -189,7 +203,61 @@ test("Esc cancels a live model request and /resume completes with usage visible"
   await term.see(/Cancelled/);
   f.behavior.mode = "answer";
   await term.enter("/resume");
-  await term.see(/Retrieved evidence/);
+  const result = await term.see(/Retrieved evidence[\s\S]*No\. ↵/);
+  assert.doesNotMatch(result, /cache 32 read|\.md/);
+  term.send("\x0f");
   await term.see(/cache 32 read/);
+  await term.close();
+});
+
+test("Aside stays separate from vault search, research, history, model prompts and capture", async (t) => {
+  const f = await provider(t);
+  const config = join(f.ws.home, "config.yaml");
+  await writeFile(config, `${await readFile(config, "utf8")}\nmodel: fixture/fixture\n`);
+  const bin = join(f.root, ".local/bin");
+  await mkdir(bin, { recursive: true });
+  const log = join(f.root, "cli-log");
+  await writeFile(
+    join(bin, "aside"),
+    `#!${process.execPath}
+const args=process.argv.slice(2);
+require("node:fs").appendFileSync(process.env.HOME+"/cli-log",JSON.stringify(args)+"\\n");
+if(args[0]==="--version")console.log("2.26.0");
+else {console.error("PRIVATE_DIAGNOSTIC"); console.log(JSON.stringify({outcome:"completed",session:{id:"ses_42"},answer:"PRIVATE_BROWSER_RESULT"}));}
+`,
+    { mode: 0o700 },
+  );
+  const term = await launch(t, f, ["--lang", "en"]);
+  await term.see(/Ask a question/);
+  await term.enter("/recent");
+  await term.see(/Recent notes/);
+  await term.enter("/search retrieval");
+  await term.see(/PRIVATE_PASSAGE/);
+  await term.enter("/research http://127.0.0.1/");
+  await term.see(/public|network|address/i);
+  await assert.rejects(readFile(log), { code: "ENOENT" });
+  await term.enter("/aside");
+  await term.see(/CLI {2}2\.26\.0/);
+  await term.enter("/aside 이 페이지 요약");
+  const response = await term.see(/PRIVATE_BROWSER_RESULT/);
+  assert.doesNotMatch(response, /PRIVATE_DIAGNOSTIC|ses_42/);
+  term.send("\x0f");
+  await term.see(/--session ses_42/);
+  await term.enter("/capture");
+  await term.see(/Open \/research URL first/);
+  await term.enter("retrieval");
+  await term.see(/Retrieved evidence/);
+  await term.enter("/history");
+  const history = await term.see(/Recent tasks/);
+  assert.doesNotMatch(history, /PRIVATE_BROWSER_RESULT|이 페이지|ses_42/);
+  assert.equal(f.requests.length, 1);
+  assert.doesNotMatch(JSON.stringify(f.requests), /PRIVATE_BROWSER_RESULT|이 페이지|ses_42/);
+  const calls = (await readFile(log, "utf8"))
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0], ["--version"]);
+  assert.equal(calls[1].at(-1), "이 페이지 요약");
   await term.close();
 });

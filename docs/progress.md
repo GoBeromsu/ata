@@ -47,3 +47,8 @@
 
 - All three [hosted verification jobs](https://github.com/GoBeromsu/ata/actions/runs/50592890716) passed. Implemented consent, daily startup check, release asset validation and guarded npm install. All 29 local tests and lint passed.
 - Next run a comparative terminal evaluation, refine reading and explicit browser access, update the guide, then publish and test a release. A live upgrade requires a published package.
+
+## 2026-12-20 · Reading and browser controls
+
+- Compared GJC, OmO and two Ata builds on an isolated loopback fixture at two widths. [Study and outcomes](research/terminal-study.md), [terminal decisions](adr/0005-terminal-and-aside.md). Home art, stable input, citations, optional details, Korean wrapping and user-initiated Aside shipped in this checkpoint. Thirty-three local tests passed. Fixed a race from an earlier macOS CI run.
+- Next check hosted tests on this revision, finish the public installation and usage guides, and verify the release, attestation and automatic upgrade using disposable prefixes. No personal account checks.

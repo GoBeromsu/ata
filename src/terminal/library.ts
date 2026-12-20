@@ -1,4 +1,4 @@
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initialize, type Workspace } from "../config.ts";
@@ -18,7 +18,7 @@ export async function shelf(ws: Workspace, signal: AbortSignal): Promise<Shelf> 
       limited = true;
       break;
     }
-    const info = await stat(join(ws.vault, path)).catch(() => undefined);
+    const info = await lstat(join(ws.vault, path)).catch(() => undefined);
     if (info?.isFile() && info.nlink === 1) paths.push({ path, time: info.mtimeMs });
   }
   const latest = [];

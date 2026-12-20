@@ -34,4 +34,10 @@ The official MCP SDK runs over stdio for one vault, with at most two calls activ
 
 ## Interactive surface
 
-The paired Senpi TUI library owns raw mode, alternate-screen rendering, keyboard events, editing, scroll and Markdown. Ata selects a small command vocabulary. The initial view shows recently modified note titles and a composer. A query yields evidence. A number selects the note or deliberately follows a public reference. Escape cancels one operation or steps back. A new workspace opens in a disposable demo until the user explicitly connects a vault. The demo keeps its state under a fresh temporary directory and cleans up on normal exit.
+The paired Senpi TUI library owns raw mode, alternate-screen rendering, keyboard events, editing, scroll and Markdown. Ata selects a small command vocabulary. Home displays a static original illustration and composer. `/recent` requests recent titles. A query yields cited evidence. Ctrl+O toggles excerpts, paths and available metrics. A number opens the note or deliberately follows a public reference. Escape cancels one operation or steps back. A new workspace opens in a disposable demo until the user explicitly connects a vault. The demo keeps its state under a fresh temporary directory and cleans up on normal exit.
+
+Only a user-entered `/aside` command can invoke the optional local Aside CLI. It receives the explicit request in a temporary directory, with selected environment variables. Its output has its own screen and does not enter the next model prompt, task history or capture input. Cancelling a CLI wait cannot guarantee that the browser worker stopped. [Terminal decisions and limits](adr/0005-terminal-and-aside.md).
+
+## Releases
+
+GitHub Actions verifies the npm archive on Linux and macOS. A stable tag publishes the tested artifact, checksum and provenance. Opting into startup checks allows a global npm install to fetch and apply stable upgrades. The CLI owns no background service. [Update policy and trust](adr/0004-releases.md).

@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import {
   CombinedAutocompleteProvider,
   type Component,
@@ -12,6 +12,8 @@ import {
   stripTerminalSequences,
   TuiAltScreen,
   VStack,
+  visibleWidth,
+  wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { capture, textSource } from "../capture.ts";
 import { initialize, type Location, modelName, settings, type Workspace, workspace } from "../config.ts";
@@ -19,9 +21,9 @@ import { decide, interview, interviewText, pending, profileText, propose, revise
 import { explain, redact, UserError } from "../safety.ts";
 import type { Answer } from "../tasks.ts";
 import { buildIndex, passage, readNote } from "../vault.ts";
-import { clipped, cover, ends, header, inset, palette, type Translate } from "./design.ts";
-import { demo, type Shelf, shelf } from "./library.ts";
-import { commands, help, interviewPage, type Page, show } from "./views.ts";
+import { clipped, cover, ends, inset, palette, type Translate } from "./design.ts";
+import { demo, shelf } from "./library.ts";
+import { browserPage, commands, help, interviewPage, type Page, show } from "./views.ts";
 
 type Options = Location & { lang?: string; local?: boolean; demo?: boolean };
 const box = (render: (w: number) => string[]): Component => ({ render, invalidate() {} });
@@ -33,23 +35,23 @@ const questions = [
 function view(answer: Answer, t: Translate): Page {
   const { job, items, source, summary, notices } = answer;
   const research = job.mode === "research";
-  const notes = notices.map((s) =>
-    s.startsWith("Source excerpts")
-      ? t("원문 발췌 · 모델 선택은 /model", "Excerpts only · Choose a model with /model")
-      : s.startsWith("No matching")
-        ? t("검색 결과가 없습니다. 더 짧은 표현으로 시도해 보세요.", s)
-        : s,
-  );
+  const notes = notices
+    .filter((s) => !s.startsWith("Source excerpts"))
+    .map((s) =>
+      s.startsWith("No matching") ? t("근거를 찾지 못했습니다. 검색어를 조금 줄여 보세요.", s) : s,
+    );
   return {
     title: source?.title ?? job.query,
     caption: research
       ? t("웹 조사 · 저장하지 않음", "Public research · Unsaved")
-      : `${job.mode}  /  ${job.model ?? t("내 보관함", "Local vault")}`,
+      : summary || !items.length
+        ? undefined
+        : t("원문 발췌", "Source excerpt"),
     text: summary,
     items,
     source,
     notes,
-    usage: job.usage,
+    job,
   };
 }
 
@@ -71,16 +73,27 @@ export async function terminal(options: Options, signal: AbortSignal) {
     {
       borderColor: (s) => color.line(s),
       selectList: {
-        selectedPrefix: (s) => color.apricot(s),
-        selectedText: (s) => color.violet.bold(s),
+        selectedPrefix: (s) => color.accent(s),
+        selectedText: (s) => color.ink.bold(s),
         description: (s) => color.quiet(s),
-        scrollInfo: (s) => color.mint(s),
+        scrollInfo: (s) => color.mist(s),
         noMatch: (s) => color.quiet(s),
+        renderRow: ({ primary, description, isSelected }) => {
+          const label = `/${primary.replace(/^\//, "")}`;
+          return (
+            (isSelected ? color.accent("› ") + color.ink.bold(label) : color.quiet(`  ${label}`)) +
+            color.quiet(description ?? "")
+          );
+        },
       },
     },
     { paddingX: 0, autocompleteMaxVisible: 5 },
   );
-  const provider = new CombinedAutocompleteProvider(commands(t), ws.state, null);
+  const provider = new CombinedAutocompleteProvider(
+    commands(t).map((c) => ({ ...c, argumentHint: undefined })),
+    ws.state,
+    null,
+  );
   // Only let the built-in command branch run. No path, @-mention, shell or project discovery.
   editor.setAutocompleteProvider({
     triggerCharacters: ["/"],
@@ -91,7 +104,6 @@ export async function terminal(options: Options, signal: AbortSignal) {
     applyCompletion: (...args) => provider.applyCompletion(...args),
   });
 
-  let info: Shelf = { count: 0, latest: [], limited: false };
   let page: Page | undefined;
   let back: Page | undefined;
   let answers: string[] | undefined;
@@ -99,22 +111,29 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let busy: AbortController | undefined;
   let stage = "";
   let started = 0;
+  let pendingQuestion = "";
   let current: Promise<void> | undefined;
   const done = Promise.withResolvers<void>();
   let exiting = false;
   const refresh = () => ui.requestRender();
-  const main = box((w) =>
-    page ? show(page, w, color, t) : cover(w, device.rows, info, isDemo, color, t),
-  );
+  const main = box((w) => {
+    if (pendingQuestion) return show({ title: pendingQuestion }, w, color, t);
+    if (page) return show(page, w, color, t);
+    if (editor.isShowingAutocomplete() || busy) return [];
+    return cover(w, device.rows, color);
+  });
   const scroll = new ScrollView(main, {
     primary: true,
     follow: "none",
     scrollbar: "auto",
-    scrollbarThumbStyle: (s) => color.violet(s),
+    scrollbarThumbStyle: (s) => color.line(s),
   });
-  const bar = box((w) =>
-    header(w, device.rows, basename(ws.vault), info, ws.config.model, isDemo, color, t),
-  );
+  function details() {
+    if (!page || !(page.job || page.items?.length || page.details || page.recent?.length)) return;
+    page.expanded = !page.expanded;
+    scroll.scrollToStart();
+    refresh();
+  }
 
   function navigate(next?: Page, remember = true) {
     back = remember ? page : undefined;
@@ -132,18 +151,26 @@ export async function terminal(options: Options, signal: AbortSignal) {
     busy?.abort();
     done.resolve();
   }
-  async function loadShelf(s: AbortSignal) {
-    info = await shelf(ws, s);
-    refresh();
+  function activity() {
+    const labels: Record<string, string> = {
+      "Public sources": t("공개 자료를 찾고 있습니다", "Looking up public sources"),
+      "Searching Markdown": t("노트를 찾고 있습니다", "Searching notes"),
+      "Reading evidence": t("근거를 읽고 있습니다", "Reading sources"),
+      "Retrying provider · 1/1": t("한 번 더 연결하고 있습니다", "Reconnecting once"),
+    };
+    if (busy?.signal.aborted) return t("중단 중", "Stopping");
+    if (stage.startsWith("Model ·"))
+      return t("근거를 바탕으로 답변을 쓰고 있습니다", "Drafting an answer from the sources");
+    return labels[stage] ?? stage;
   }
-  const placeholder = () =>
-    answers
-      ? t("답변을 입력하세요", "Type your answer")
-      : isDemo && !page
-        ? (questions[ko ? 0 : 1] ?? "")
-        : page?.source
-          ? t("이 원문을 저장하려면 /capture", "Type /capture to save this article")
-          : t("노트에 질문하거나 / 로 명령어 찾기", "Ask your notes or type / for commands");
+
+  function hint(w: number) {
+    if (answers) return t("답변 입력", "Your answer");
+    if (isDemo && !page)
+      return w < 50 ? t("일주일 뒤 정답률은?", "What was the score?") : (questions[ko ? 0 : 1] ?? "");
+    if (page?.source) return t("/capture 로 원문 저장", "/capture to save this source");
+    return t("무엇을 찾을까요?", "Ask a question");
+  }
 
   const composer: Component = {
     invalidate() {
@@ -153,47 +180,69 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return inset(width, (w) => {
         const p = color;
         const rows: string[] = [];
-        if (busy) {
-          const elapsed = (performance.now() - started) / 1000;
-          const frame =
-            process.env.ATA_REDUCED_MOTION === "1"
-              ? "◆"
-              : (Array.from("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[Math.floor(elapsed * 8) % 10] ?? "•");
+        const editing = editor.render(Math.max(2, w - 3));
+        // The library puts completions after the lower border. Keep the caret at the bottom.
+        const end = editor.isShowingAutocomplete()
+          ? editing.findLastIndex((s) => /^─+$/.test(stripTerminalSequences(s)))
+          : editing.length - 1;
+        const divider = Math.max(2, end);
+        const menu = editing.slice(divider + 1);
+        if (menu.length) rows.push(...menu.map((s) => ` ${s}`), "");
+        if (message)
           rows.push(
-            p.mint(`${frame}  ${stage}`) +
-              p.quiet(`  ${elapsed.toFixed(1)}s  /  ${ws.config.limits.seconds}s`),
+            ...wrapTextWithAnsi(redact(message), w)
+              .slice(0, 4)
+              .map((s) => p.accent(s)),
           );
-        } else if (message) rows.push(p.rose(redact(message)));
-        const draft = editor.render(Math.max(2, w - 3));
-        const blank = !editor.getText();
-        for (const [i, line] of draft.entries()) {
-          if (i === 1) {
-            const hint = blank && !busy ? CURSOR_MARKER + p.quiet(clipped(placeholder(), w - 4)) : line;
-            rows.push((busy ? p.line("·  ") : p.apricot.bold("❯  ")) + hint);
-          } else if (i === 0 || (i > 1 && /^─+$/.test(stripTerminalSequences(line))))
-            rows.push(p.line("─".repeat(w)));
-          else rows.push(`   ${line}`);
-        }
+        const elapsed = (performance.now() - started) / 1000;
+        const right = isDemo ? "" : ws.config.model && !page ? redact(ws.config.model) : "";
         if (device.rows >= 10) {
-          const left = busy
-            ? t("Esc  중단", "Esc  cancel")
-            : editor.isShowingAutocomplete()
-              ? t("↑↓ 선택   Tab 완성   Esc 닫기", "↑↓ pick   Tab complete   Esc close")
-              : page
-                ? t("Esc 뒤로   PgUp/Dn 스크롤", "Esc back   PgUp/Dn scroll")
-                : t("/ 명령어   ↑ 이전 질문", "/ commands   ↑ previous");
-          const right = editor.isShowingAutocomplete()
-            ? ""
-            : busy
-              ? t("종료 Ctrl+D", "Ctrl+D quit")
-              : isDemo && !page
-                ? t("Tab 예시   ↵ 질문", "Tab example   ↵ ask")
-                : page?.items?.length
-                  ? t("번호 ↵ 원문", "No. ↵ open")
-                  : t("Ctrl+C 종료", "Ctrl+C quit");
-          rows.push(ends(p.quiet(left), p.quiet(right), w));
+          if (busy) {
+            const frame =
+              process.env.ATA_REDUCED_MOTION === "1"
+                ? "·"
+                : ("⠂⠒⠲⠴⠤⠠"[Math.floor(elapsed * 5) % 6] ?? "·");
+            const label = activity();
+            const delay = elapsed >= 5 ? `   ${Math.floor(elapsed)}s` : "";
+            rows.push(
+              ends(`${p.accent(frame)}  ${p.quiet(clipped(label + delay, w - 11))}`, p.mist("Esc"), w),
+            );
+          } else rows.push(p.line("─".repeat(w)));
+          rows.push("");
         }
-        if (device.rows >= 23) rows.push("");
+        const empty = !editor.getText();
+        const current = editing[1] ?? "";
+        const action =
+          !page && isDemo
+            ? t("Tab 예시", "Tab demo")
+            : page?.items?.length || page?.recent?.length
+              ? page.expanded
+                ? t("번호 ↵", "No. ↵")
+                : t("번호 ↵  ·  Ctrl+O", "No. ↵  ·  Ctrl+O")
+              : !page
+                ? "/"
+                : "";
+        const cue = action && w > visibleWidth(action) + 18 ? p.quiet(action) : "";
+        const placeholder = ends(
+          CURSOR_MARKER + p.quiet(clipped(hint(w), w - visibleWidth(cue) - 6)),
+          cue,
+          w - 3,
+        );
+        rows.push(
+          (busy ? p.line("›  ") : p.accent("›  ")) + (empty ? (busy ? "" : placeholder) : current),
+        );
+        rows.push(...editing.slice(2, divider).map((s) => `   ${s}`));
+        if (device.rows >= 10) {
+          const context = menu.length
+            ? t("Tab 완성   Esc 닫기", "Tab complete   Esc close")
+            : page?.expanded
+              ? t("Ctrl+O 접기", "Ctrl+O collapse")
+              : page?.details
+                ? t("Ctrl+O 상세", "Ctrl+O details")
+                : "";
+          rows.push(ends(p.quiet(context), p.quiet(right), w));
+        }
+        if (device.rows >= 20) rows.push("");
         return rows;
       });
     },
@@ -211,10 +260,14 @@ export async function terminal(options: Options, signal: AbortSignal) {
         if (matchesKey(data, Key.escape)) busy.abort();
         return;
       }
+      if (!answers && matchesKey(data, Key.ctrl("o"))) return details();
       if (matchesKey(data, Key.escape)) {
-        if (editor.isShowingAutocomplete()) editor.handleInput(data);
-        else if (editor.getText()) editor.setText("");
+        if (editor.isShowingAutocomplete()) {
+          editor.handleInput(data);
+          editor.setText("");
+        } else if (editor.getText()) editor.setText("");
         else if (message) message = "";
+        else if (page?.expanded) return details();
         else if (answers) {
           answers = undefined;
           home();
@@ -237,7 +290,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         return refresh();
       }
       if (matchesKey(data, Key.tab) && !page && !editor.getText() && isDemo) {
-        editor.setText(questions[ko ? 0 : 1] ?? "");
+        editor.setText(hint(device.columns - 4));
         return refresh();
       }
       message = "";
@@ -249,7 +302,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   async function open(ref: string, s: AbortSignal) {
     const n = /^\d+$/.test(ref) ? Number(ref) - 1 : undefined;
     const item = n === undefined ? undefined : page?.items?.[n];
-    const path = n === undefined ? ref : (item?.path ?? (!page ? info.latest[n]?.path : undefined));
+    const path = n === undefined ? ref : (item?.path ?? page?.recent?.[n]?.path);
     if (!path)
       throw new UserError(t("목록에 있는 번호를 입력하세요.", "Enter a number from this list."));
     if (item && item.path === item.source) {
@@ -271,7 +324,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return;
     }
     const note = await readNote(ws, path);
-    const start = item ? Math.max(1, item.line - 4) : note.start + 1;
+    const start = Math.max(note.start + 1, item ? item.line - 4 : 1);
     const part = passage(note, Math.min(start, note.lines.length), 120);
     s.throwIfAborted();
     const match =
@@ -281,7 +334,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
     navigate({
       title: note.title,
       caption: `${note.path}:${item?.line ?? part.line}${note.source ? `  ·  ${note.source}` : ""}`,
-      text: part.text,
+      text: part.text.trimStart().startsWith(`# ${note.title}\n`)
+        ? part.text.trimStart().split("\n").slice(1).join("\n").trimStart()
+        : part.text,
+      details: `sha256  ${note.digest}`,
       notes: [
         match,
         part.end < note.lines.length ? t("일부 문단 표시 중", "Showing an excerpt") : "",
@@ -309,6 +365,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       } else home();
       return;
     }
+    text = text.trim();
     if (!text) return;
     if (/^\d{1,2}$/.test(text)) return open(text, s);
     const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text);
@@ -321,9 +378,23 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (cmd === "quit" || cmd === "exit") return exit();
     if (cmd === "help") return navigate(help(t));
-    if (cmd === "home") {
-      home();
-      return loadShelf(s);
+    if (cmd === "home") return home();
+    if (cmd === "details") return details();
+    if (cmd === "recent") {
+      stage = t("최근 노트 읽는 중", "Reading recent notes");
+      const info = await shelf(ws, s);
+      return navigate({
+        title: t("최근 노트", "Recent notes"),
+        recent: info.latest,
+        caption: info.latest.length ? undefined : t("노트가 아직 없습니다.", "No notes yet."),
+      });
+    }
+    if (cmd === "aside") {
+      stage = arg ? t("Aside의 응답을 기다리고 있습니다", "Waiting for Aside") : "Aside";
+      refresh();
+      const { aside } = await import("../aside.ts");
+      const reply = await aside(arg, s, ws.config.limits.seconds);
+      return navigate(browserPage(reply, t));
     }
     if (cmd === "init") {
       const folder = arg.startsWith("~/") ? join(homedir(), arg.slice(2)) : arg;
@@ -331,11 +402,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (options.local) delete ws.config.model;
       isDemo = false;
       home();
-      await loadShelf(s);
       return;
     }
     if (cmd === "read") return open(arg, s);
     if (cmd === "search") {
+      stage = "Searching Markdown";
+      pendingQuestion = arg;
       const index = await buildIndex(ws, s);
       const items = index.search(arg);
       const caption = `${index.notes} ${t("노트", "notes")}  /  ${items.length} ${t("결과", "results")}`;
@@ -367,6 +439,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (cmd === "model") {
       if (arg === "off") delete ws.config.model;
+      else if (options.local)
+        throw new UserError(
+          t("--local 실행 중에는 모델을 켤 수 없습니다.", "Model selection is disabled under --local."),
+        );
       else if (modelName.safeParse(arg).success) ws.config.model = arg;
       else
         throw new UserError(
@@ -426,7 +502,6 @@ export async function terminal(options: Options, signal: AbortSignal) {
         text: `${receipt.title}\n\n\x60SHA-256 ${receipt.sha256}\x60`,
         notes: [`/read ${receipt.path}`],
       });
-      await loadShelf(s);
       return;
     }
     if (
@@ -436,6 +511,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
       cmd === "research" ||
       cmd === "resume"
     ) {
+      pendingQuestion = cmd === "resume" ? t("이전 작업 이어가기", "Resuming the previous task") : arg;
+      scroll.scrollToStart();
       const { runTask, resume } = await import("../tasks.ts");
       const hooks = {
         signal: s,
@@ -456,7 +533,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   }
   editor.onSubmit = (text) => {
     if (busy || exiting) return;
-    if (text && !answers && !/^\/(note|remember|init|approve)\b/i.test(text))
+    if (text && !answers && !/^\/(aside|note|remember|init|approve)\b/i.test(text.trim()))
       editor.addToHistory(redact(text));
     message = "";
     busy = new AbortController();
@@ -471,9 +548,14 @@ export async function terminal(options: Options, signal: AbortSignal) {
     current = submit(text, run)
       .catch((error) => {
         message = explain(error);
+        if (ko && message.startsWith("Cancelled")) message = "중단했습니다. 다시 시도하려면 /resume";
+        if (ko && message.startsWith("Stopped waiting."))
+          message =
+            "대기를 중단했습니다. Aside 작업이 계속될 수 있습니다. 다시 요청하기 전에 Aside에서 확인하세요.";
       })
       .finally(() => {
         clearInterval(timer);
+        pendingQuestion = "";
         busy = undefined;
         current = undefined;
         if (!exiting) refresh();
@@ -481,7 +563,6 @@ export async function terminal(options: Options, signal: AbortSignal) {
   };
 
   const frame = new VStack([
-    { component: bar, shrink: 0, visible: (v) => v.height >= 9 },
     { component: scroll, basis: 0, grow: 1 },
     { component: composer, shrink: 0 },
   ]);
@@ -496,8 +577,19 @@ export async function terminal(options: Options, signal: AbortSignal) {
   });
   try {
     signal.throwIfAborted();
-    await loadShelf(signal);
     ui.start();
+    if (!process.env.ATA_THEME) {
+      ui.setTerminalColorSchemeNotifications(true);
+      const apply = ({ background: bg }: import("@earendil-works/pi-tui").TerminalColors) => {
+        if (!bg || exiting) return;
+        color = palette(bg.r * 0.2126 + bg.g * 0.7152 + bg.b * 0.0722 >= 150);
+        refresh();
+      };
+      void ui
+        .queryTerminalColors({ timeoutMs: 200, onLateReply: apply })
+        .then(apply)
+        .catch(() => {});
+    }
     await done.promise;
     await current;
   } finally {

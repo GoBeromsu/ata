@@ -71,3 +71,13 @@ A clean npm prefix on macOS arm64 with Node 24.24.0 and disabled lifecycle scrip
 ## Distribution checks · 2026-12-20
 
 [Run 50592890716](https://github.com/GoBeromsu/ata/actions/runs/50592890716) passed verification on macOS 15 with Node 24, and Ubuntu 24.04 with Node 24 and 26. It ran on the main branch. Publication was skipped as intended. After this checkpoint, `npm run verify` passed 29 local tests including [release checks](../tests/update.test.ts) for URL, tag, size, digest, prefix, disabled defaults, malformed policy recovery and refusal to install over source. Lint passed. Neither test simulates success of the actual release API.
+
+## Reading and Aside · 2026-12-20
+
+[Matching PTY experiments](research/terminal-study.md) compared GJC and OmO with the original and revised Ata. Both 92 × 28 and 52 × 22 runs kept the new one-line draft on the same row from home to menu, answer, details and cancellation. The reference commands ran real file tools with fixed model responses in temporary homes. No real credentials, global configuration or personal notes were used.
+
+[Run 50593692178](https://github.com/GoBeromsu/ata/actions/runs/50593692178) on the earlier terminal saw a macOS PTY frame halfway through a write. The home assertion found a title before the prompt arrived. Tests now wait for the relevant prompt or complete result instead of treating the first text as proof of a finished frame.
+
+The revised suite includes [Aside argv, failure, timeout and cancellation](../tests/aside.test.ts) and a terminal test that inspects the next model request, task history and capture boundary. A local copy of the real CLI supplied version and help only. Its authenticated execution and browser cancellation remain unverified. The fixture child was observed exiting.
+
+`npm run verify` passed 33 tests locally on Node 24.24.0 after the changes.

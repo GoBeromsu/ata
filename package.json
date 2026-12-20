@@ -49,6 +49,7 @@
     "request-filtering-agent": "3.3.1",
     "semver": "7.8.6",
     "typebox": "1.4.10",
+    "wrap-ansi": "11.0.0",
     "write-file-atomic": "8.0.0",
     "yaml": "2.9.1",
     "zod": "4.6.7"

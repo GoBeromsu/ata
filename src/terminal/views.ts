@@ -1,8 +1,9 @@
 import { Markdown, type SlashCommand, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { type AsideResult, asideDocs } from "../aside.ts";
 import type { Source } from "../capture.ts";
 import { interview } from "../profile.ts";
 import { redact } from "../safety.ts";
-import type { Usage } from "../senpi.ts";
+import type { Job } from "../tasks.ts";
 import type { Evidence } from "../vault.ts";
 import { type Colors, clipped, formatUsage, inset, resultLines, type Translate } from "./design.ts";
 
@@ -11,7 +12,10 @@ export type Page = {
   caption?: string;
   text?: string;
   items?: Evidence[];
-  usage?: Usage;
+  job?: Job;
+  details?: string;
+  recent?: { title: string; path: string }[];
+  expanded?: boolean;
   source?: Source;
   notes?: string[];
 };
@@ -20,11 +24,14 @@ export function commands(t: Translate): SlashCommand[] {
   const catalog = [
     ["search", "query", "노트에서 근거 찾기", "Find a local passage"],
     ["research", "topic or URL", "주제 조사 또는 웹 원문 읽기", "Look up a topic or URL"],
+    ["aside", "", "Aside에 직접 요청", "Ask Aside explicitly"],
+    ["recent", "", "최근 노트", "Recently changed notes"],
     ["capture", "", "열어 둔 웹 원문 저장", "Save the open article"],
     ["read", "number or path", "노트나 출처 열기", "Open a note or source"],
     ["compose", "request", "근거를 인용한 초안", "Draft from evidence"],
     ["verify", "claim", "주장을 원문과 대조", "Check a claim"],
     ["note", "title | text", "원문을 새 노트로 저장", "Save a text source"],
+    ["details", "", "출처와 사용량 펼치기", "Toggle source details"],
     ["history", "", "작업 기록과 사용량", "Review tasks and usage"],
     ["resume", "", "중단한 작업 다시 시도", "Retry the last interruption"],
     ["interview", "", "나에게 맞는 답변 설정", "Personalize answers"],
@@ -49,8 +56,8 @@ export function commands(t: Translate): SlashCommand[] {
 
 export function help(t: Translate): Page {
   const shortcuts = t(
-    "Esc 돌아가기 또는 중단 · Ctrl+C 종료 · PgUp/PgDn 스크롤",
-    "Esc back or cancel · Ctrl+C exit · PgUp/PgDn scroll",
+    "Esc 뒤로 또는 중단 · Ctrl+O 상세 · PgUp/PgDn 스크롤",
+    "Esc back or cancel · Ctrl+O details · PgUp/PgDn scroll",
   );
   return {
     title: t("명령어", "Commands"),
@@ -96,9 +103,41 @@ export function interviewPage(answers: string[], t: Translate): Page {
   };
 }
 
+export function browserPage(result: AsideResult, t: Translate): Page {
+  if (result.kind === "status")
+    return {
+      title: "Aside",
+      caption: result.version
+        ? `CLI  ${result.version}`
+        : t("Aside CLI를 찾을 수 없습니다.", "Aside CLI was not found."),
+      text: [
+        t(
+          "직접 입력한 요청만 이 기기의 Aside로 보냅니다. 브라우저의 계정과 권한이 적용되며 이용료가 발생할 수 있습니다.",
+          "Only your explicit request goes to local Aside. It may use signed-in accounts, perform actions and incur charges.",
+        ),
+        t(
+          "\x60/aside 현재 페이지의 제목과 출처를 정리해 줘\x60",
+          "\x60/aside Summarize the current page with sources\x60",
+        ),
+        "\x60/aside exec --session <id> <prompt>\x60",
+        asideDocs,
+      ].join("\n\n"),
+    };
+  if (result.kind === "unfinished")
+    return {
+      title: "Aside",
+      caption: t(
+        "대기가 끝났습니다. 브라우저 작업은 계속될 수 있습니다.",
+        "The wait ended. The browser task may still be running.",
+      ),
+      text: `${t("중단하려면 터미널에서 실행하세요.", "To stop it, run in a terminal.")}\n\n\x60aside session stop --host local ${result.id}\x60`,
+    };
+  return { title: "Aside", text: result.text, details: `/aside exec --session ${result.id} <prompt>` };
+}
+
 export function show(page: Page, width: number, p: Colors, t: Translate) {
   return inset(width, (w) => {
-    const rows = ["", ...wrapTextWithAnsi(redact(page.title), w).map((line) => p.apricot.bold(line))];
+    const rows = ["", "", ...wrapTextWithAnsi(redact(page.title), w).map((line) => p.ink.bold(line))];
     if (page.caption)
       rows.push(...wrapTextWithAnsi(redact(page.caption), w).map((line) => p.quiet(line)));
     rows.push("");
@@ -108,16 +147,16 @@ export function show(page: Page, width: number, p: Colors, t: Translate) {
         0,
         0,
         {
-          heading: p.violet.bold,
-          link: p.sky,
+          heading: p.ink.bold,
+          link: p.ink.underline,
           linkUrl: p.quiet,
-          code: p.mint,
+          code: p.ink,
           codeBlock: p.ink,
           codeBlockBorder: p.line,
           quote: p.quiet,
-          quoteBorder: p.violet,
+          quoteBorder: p.line,
           hr: p.line,
-          listBullet: p.apricot,
+          listBullet: p.quiet,
           bold: p.ink.bold,
           italic: p.paint.italic,
           strikethrough: p.paint.strikethrough,
@@ -127,15 +166,36 @@ export function show(page: Page, width: number, p: Colors, t: Translate) {
       );
       rows.push(...text.render(w), "");
     }
+    if (page.recent)
+      for (const [i, row] of page.recent.entries()) {
+        rows.push(p.quiet(`[${i + 1}]  `) + p.ink(clipped(row.title, w - 5)));
+        if (page.expanded) rows.push(`     ${p.quiet(clipped(redact(row.path), w - 5))}`);
+        rows.push("");
+      }
     if (page.items?.length) {
-      if (page.text) rows.push(p.violet.bold(t("출처", "Sources")), "");
-      rows.push(...resultLines(page.items, w, p));
+      if (page.text) rows.push(p.quiet(t("출처", "Sources")), "");
+      rows.push(...resultLines(page.items, w, p, !!page.expanded, !!page.text));
     }
-    if (page.source)
-      rows.push(p.mint("/capture") + p.quiet(t("  이 원문 저장", "  Save this article")), "");
+    if (page.expanded) {
+      const { job, details } = page;
+      const evidence = [
+        details,
+        job
+          ? `${job.mode}  ·  ${job.model ?? t("로컬", "local")}  ·  ${job.ended ?? job.started}`
+          : undefined,
+        job?.usage ? formatUsage(job.usage) : undefined,
+        job?.usage
+          ? t(
+              `모델 ${job.usage.calls}회  ·  도구 ${job.usage.tools}회`,
+              `Model calls ${job.usage.calls}  ·  Tool calls ${job.usage.tools}`,
+            )
+          : undefined,
+      ];
+      for (const value of evidence)
+        if (value) rows.push(...wrapTextWithAnsi(redact(value), w).map((line) => p.quiet(line)));
+    }
     for (const note of page.notes ?? [])
       rows.push(...wrapTextWithAnsi(redact(note), w).map((line) => p.quiet(line)));
-    if (page.usage) rows.push("", clipped(formatUsage(page.usage, p), w));
     return rows;
   });
 }
