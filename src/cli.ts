@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
+import { basename } from "node:path";
+import { addAbortSignal } from "node:stream";
 import chalk from "chalk";
 import { Command, CommanderError } from "commander";
 import { capture, provenance, type Source, textSource } from "./capture.ts";
@@ -8,7 +10,7 @@ import {
   homePath,
   initialize,
   type Location,
-  settings,
+  resolveWorkspace,
   updateSetting,
   type Workspace,
   workspace,
@@ -21,25 +23,44 @@ import { buildIndex, citation, type Evidence, MAX_NOTE, passage, readNote } from
 import { version } from "./version.ts";
 
 const command = new Command()
-  .name("ata")
-  .version(version)
-  .description("A personal research agent for Markdown. Run ata to open the terminal workspace.")
+  .name(basename(process.argv[1] ?? "") === "ataraxia" ? "ataraxia" : "ata")
+  .version(version, "-V")
+  .version(version, "-v, --version")
+  .description("Ataraxia · Ask questions about Markdown. Run ata in your notes folder.")
+  .option("-p, --print [question]", "ask once from text or stdin")
+  .option("-c, --continue", "edit the last question in this folder")
+  .option("-r, --resume [id]", "pick a recent question or edit one by ID")
   .option("--home <dir>", "profile and task directory (ATA_HOME)")
   .option("--vault <dir>", "Markdown folder for this command (ATA_VAULT)")
-  .option("--model <provider/id>", "synthesize with this Senpi model for one command")
+  .option("--model <provider/id>", "use this Senpi model for one session")
   .option("--local", "disable model synthesis for this command")
   .option("--json", "machine-readable output")
-  .option("--lang <locale>", "terminal interface language, ko or en")
+  .option("--lang <locale>", "interface language, en (default) or ko")
   .showSuggestionAfterError(false)
   .exitOverride()
   .configureOutput({ writeErr: () => {} });
-const flags = () => command.opts<Location & { json?: boolean; local?: boolean; lang?: string }>();
+command.options.find(({ short }) => short === "-V")?.hideHelp();
+type Flags = Location & {
+  json?: boolean;
+  local?: boolean;
+  lang?: string;
+  print?: string | boolean;
+  continue?: boolean;
+  resume?: string | boolean;
+};
+const flags = () => command.opts<Flags>();
+command.hook("preAction", (_, action) => {
+  const { print, continue: again, resume } = flags();
+  const count = [print, again, resume].filter((v) => v !== undefined).length;
+  if (count > 1 || (count && action !== command))
+    throw new UserError("Use -p, -c or -r on its own, without a subcommand.");
+});
 const controller = new AbortController();
 const { signal } = controller;
 const cancel = () => controller.abort();
 
 async function selected(): Promise<Workspace> {
-  const ws = await workspace(flags());
+  const ws = await workspace(flags(), process.cwd());
   if (flags().local) delete ws.config.model;
   return ws;
 }
@@ -68,6 +89,21 @@ function usage(u?: Usage) {
   );
 }
 function answer({ job, summary, items, notices }: Answer) {
+  if (flags().print !== undefined && !flags().json) {
+    const sources = (summary ? items : items.slice(0, 1)).map(
+      (item, i) => `[${i + 1}] ${redact(item.title)}`,
+    );
+    const excerpt = !summary && items[0] ? redact(items[0].text) : "";
+    return print(
+      undefined,
+      [
+        summary ? redact(summary) : "",
+        ...sources,
+        excerpt,
+        ...notices.filter((n) => !n.startsWith("Source excerpts")),
+      ].filter(Boolean),
+    );
+  }
   print(
     { job, summary, items, notices },
     [
@@ -95,8 +131,9 @@ function interactive() {
 }
 
 command
+  .commandsGroup("Workspace")
   .command("init <folder>")
-  .description("Choose or create a vault and install editable profile defaults")
+  .description("Save a default folder and editable profile")
   .action(async (folder: string) => {
     const ws = await initialize({ ...flags(), vault: folder });
     print({ vault: ws.vault, home: ws.home, state: ws.state }, [
@@ -109,7 +146,7 @@ command
 
 command
   .command("doctor")
-  .description("Check configuration and readable Markdown without a model request")
+  .description("Check the folder and profile locally")
   .action(async () => {
     const ws = await selected();
     const { notes, skipped, limited } = await buildIndex(ws, deadline(ws));
@@ -137,6 +174,7 @@ command
   });
 
 command
+  .commandsGroup("Find and use evidence")
   .command("search <query...>")
   .description("Rank local passages with line numbers")
   .option("-n, --limit <number>", "maximum notes, 1–12")
@@ -152,7 +190,7 @@ command
   });
 command
   .command("read <path>")
-  .description("Read a visible vault-relative Markdown path")
+  .description("Read a Markdown file by relative path")
   .option("--line <line>", "start at this line")
   .option("--count <number>", "up to 200 lines")
   .action(async (path: string, opts: { line?: string; count?: string }) => {
@@ -164,8 +202,8 @@ command
 for (const [mode, description] of [
   ["ask", "Answer from the selected Markdown folder"],
   ["compose", "Draft from matching passages"],
-  ["verify", "Check a claim against the vault"],
-  ["research", "Look up a public topic or URL without saving it"],
+  ["verify", "Check a claim against your notes"],
+  ["research", "Look up public sources without saving"],
 ] as const) {
   command
     .command(`${mode} <query...>`)
@@ -176,12 +214,15 @@ for (const [mode, description] of [
     });
 }
 
-async function fromStdin() {
+async function fromStdin(limit = MAX_NOTE) {
   const chunks: Buffer[] = [];
   let bytes = 0;
-  for await (const chunk of process.stdin) {
+  for await (const chunk of addAbortSignal(signal, process.stdin)) {
     bytes += chunk.length;
-    if (bytes > MAX_NOTE) throw new UserError("Keep the source under 2 MiB.");
+    if (bytes > limit)
+      throw new UserError(
+        limit === MAX_NOTE ? "Keep the source under 2 MiB." : "Keep the question under 4000 characters.",
+      );
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
@@ -197,8 +238,9 @@ type CaptureFlags = {
   fields?: string;
 };
 command
+  .commandsGroup("Save and inspect sources")
   .command("capture <title-or-url>")
-  .description("Archive an article or an explicitly supplied text source")
+  .description("Save a web article or supplied text")
   .option("--text <text>", "original Markdown or plain text")
   .option("--file <file>", "original UTF-8 file")
   .option("--stdin", "read original UTF-8 bytes from standard input")
@@ -250,7 +292,7 @@ command
 
 command
   .command("provenance <path>")
-  .description("Inspect original URLs and verify every archived version")
+  .description("Verify saved originals and their URLs")
   .action(async (path: string) => {
     const ws = await selected();
     const info = await provenance(ws, path, deadline(ws));
@@ -265,6 +307,7 @@ command
   });
 
 command
+  .commandsGroup("Past work")
   .command("history")
   .description("Inspect recent work and provider metrics")
   .option("-n, --limit <n>", "entries, up to 100")
@@ -282,15 +325,16 @@ command
   });
 command
   .command("resume [id]")
-  .description("Retry interrupted read-only work. A model request may incur cost.")
+  .description("Retry an interruption (may cost tokens)")
   .action(async (id?: string) => {
     const { resume } = await import("./tasks.ts");
     answer(await resume(await selected(), id, { signal }));
   });
 
 command
+  .commandsGroup("Models and preferences")
   .command("login [provider]")
-  .description("Sign in using Senpi's native credential store")
+  .description("Sign in through Senpi")
   .option("--api-key", "prompt for a masked API key instead of OAuth")
   .action(async (provider: string | undefined, opts: { apiKey?: boolean }) => {
     interactive();
@@ -317,29 +361,45 @@ command
   });
 command
   .command("model [id]")
-  .description("Show the selected model, choose provider/model, or disable with off")
+  .description("Show, select or turn off a saved model")
   .action(async (id?: string) => {
-    const { home, config } = await settings(flags());
-    if (id) await updateSetting(home, "model", id === "off" ? undefined : id);
-    const model = id ?? config.model ?? "off";
+    if (id)
+      await updateSetting(homePath(flags()), {
+        model: id === "off" ? undefined : id,
+        folder: flags().vault,
+      });
+    const model =
+      id ??
+      (flags().local
+        ? "off"
+        : ((await resolveWorkspace(flags(), process.cwd()))?.config.model ?? "off"));
     print({ model }, `Model · ${model}`);
   });
 
 command
   .command("interview")
-  .description("Review and approve changes to explicit preferences")
+  .description("Personalize answers")
   .action(async () => {
     interactive();
     const ws = await selected();
     const { input, confirm } = await import("@inquirer/prompts");
     const answers: string[] = [];
+    const ko = (flags().lang ?? process.env.ATA_LANG ?? "en").toLowerCase().startsWith("ko");
     for (const q of interview)
-      answers.push(await input({ message: `${q.question} (${q.hint})` }, { signal }));
+      answers.push(
+        await input(
+          { message: ko ? `${q.question} (${q.hint})` : `${q.en} (${q.example})` },
+          { signal },
+        ),
+      );
     if (!answers.some((a) => a.trim())) return print({ changed: false }, "No changes.");
     const addition = interviewText(answers);
     process.stdout.write(`\n${addition}\n\n`);
     const save = await confirm(
-      { message: "Append these preferences to USER.md?", default: false },
+      {
+        message: ko ? "위 내용을 USER.md에 추가할까요?" : "Append these preferences to USER.md?",
+        default: false,
+      },
       { signal },
     );
     if (save) await revise(ws, "USER.md", addition);
@@ -356,7 +416,7 @@ command
   });
 command
   .command("memory [action] [value...]")
-  .description("show, list, propose <text>, approve <id>, reject <id> or undo")
+  .description("Review, propose, approve or undo memory")
   .action(async (action = "show", parts: string[] = []) => {
     const ws = await selected();
     const value = parts.join(" ");
@@ -386,18 +446,19 @@ command
   });
 
 command
+  .commandsGroup("Tools")
   .command("mcp")
   .description("Serve read-only search and read on MCP stdio")
   .option("--allow-research", "allow explicit public lookups")
   .option("--allow-capture <draft.json>", "allow capture of one pre-approved draft")
   .action(async (opts: { allowResearch?: boolean; allowCapture?: string }) => {
     const { serveMcp } = await import("./mcp.ts");
-    await serveMcp(await selected(), opts, signal);
+    await serveMcp(await workspace(flags()), opts, signal);
   });
 
 command
   .command("update")
-  .description("Install the latest verified stable release into this global npm prefix")
+  .description("Check or install a stable release")
   .option("--check", "check for a stable release without installing")
   .option("--status", "show the local automatic update preference")
   .option("--enable", "opt into automatic stable updates on terminal launch")
@@ -407,14 +468,14 @@ command
     const modes = (["enable", "disable", "check", "status"] as const).filter((k) => opts[k]);
     if (modes.length > 1) throw new UserError("Choose one update option.");
     const result = await update(homePath(flags()), modes[0] ?? "install", signal, (v) => {
-      if (!flags().json) process.stderr.write(`Installing Ata ${v} with npm…\n`);
+      if (!flags().json) process.stderr.write(`Installing Ataraxia ${v} with npm…\n`);
     });
     print(result, result.message);
   });
 
-async function openTerminal(demo = false) {
+async function openTerminal(folder?: string) {
   interactive();
-  if (!demo && !flags().local) {
+  if (!flags().local) {
     const { automaticUpdate } = await import("./update.ts");
     try {
       const message = await automaticUpdate(homePath(flags()), signal);
@@ -425,16 +486,48 @@ async function openTerminal(demo = false) {
     }
   }
   const { terminal } = await import("./terminal/app.ts");
-  await terminal({ ...flags(), demo }, signal);
+  await terminal({ ...flags(), vault: folder ?? flags().vault }, signal);
 }
 command
-  .command("demo")
-  .description("Explore a disposable bilingual sample vault")
-  .action(() => openTerminal(true));
-command.action(async () => {
-  if (!process.stdin.isTTY || !process.stdout.isTTY || flags().json) return command.outputHelp();
-  await openTerminal();
-});
+  .argument("[input...]", "Markdown folder, or text after -p")
+  .addHelpText(
+    "after",
+    `
+Examples
+  ata .                        Open the current folder
+  ata -p "Why did we pause?"   Ask once from the shell
+  ata -r                       Pick an earlier question
+
+Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
+  )
+  .action(async (parts: string[]) => {
+    const f = flags();
+    if (f.print !== undefined) {
+      let query = [typeof f.print === "string" ? f.print : "", ...parts].join(" ").trim();
+      if (!query && f.print === true && !process.stdin.isTTY) {
+        const bytes = await fromStdin(16000);
+        try {
+          query = new TextDecoder("utf-8", { fatal: true }).decode(bytes).trim();
+        } catch {
+          throw new UserError("Pipe a UTF-8 question to ata -p.");
+        }
+      }
+      if (!query) throw new UserError('Use ata -p "your question" or pipe a question to ata -p.');
+      const { runTask } = await import("./tasks.ts");
+      return answer(await runTask(await selected(), "ask", query, { signal }));
+    }
+    if (parts.length > 1 || (parts.length && f.vault))
+      throw new UserError("Choose one folder. Use ata -p to ask from the shell.");
+    if (f.resume === "") throw new UserError("Provide an ID or use ata -r to pick a question.");
+    if (
+      !parts.length &&
+      !f.continue &&
+      !f.resume &&
+      (!process.stdin.isTTY || !process.stdout.isTTY || f.json)
+    )
+      return command.outputHelp();
+    await openTerminal(parts[0]);
+  });
 
 process.on("SIGINT", cancel);
 process.on("SIGTERM", cancel);
@@ -444,7 +537,7 @@ process.stdout.on("error", (error: NodeJS.ErrnoException) => {
 });
 try {
   if (process.versions.bun || Number(process.versions.node.split(".")[0]) < 24)
-    throw new UserError("Run Ata with Node.js 24.15+.");
+    throw new UserError("Run Ataraxia with Node.js 24.15+.");
   await command.parseAsync();
 } catch (error) {
   if (!(error instanceof CommanderError && !error.exitCode)) {

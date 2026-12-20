@@ -1,4 +1,4 @@
-# Contributing to Ata
+# Contributing to Ataraxia
 
 Start with [the mission](docs/vision.md), [the ownership boundary](docs/architecture.md) and [the latest checkpoint](docs/progress.md). For a proposed component, identify a maintained solution, reproduce its gap and record the smallest necessary change under [docs/adr](docs/adr/). Keep agent capabilities scoped and preserve source bytes. For security issues, use [private reporting](SECURITY.md).
 
@@ -10,11 +10,10 @@ Use Node.js 24.15+ with npm on macOS or Linux. This is a TypeScript project. Tes
 npm ci --ignore-scripts
 npm run lint
 npm run verify
-node dist/cli.js demo
 npm audit --omit=dev --audit-level=high
 ```
 
-For manual tests outside the demo, isolate both the profile and provider store. Use a shell dedicated to the exercise.
+For manual tests, isolate both the profile and provider store. Use a shell dedicated to the exercise.
 
 ```sh
 work="$(mktemp -d)"
@@ -36,6 +35,6 @@ The [workflow](.github/workflows/release.yml) tests pull requests, main and vers
 
 1. Choose a stable version and use `npm version X.Y.Z --no-git-tag-version`. Check the package and shrinkwrap. Review changes and release notes. Run the development checks and isolated install.
 2. Land the reviewed version on main. Verify the commit's complete CI matrix and a clean checkout.
-3. Tag that exact commit with `git tag -a vX.Y.Z -m "Ata X.Y.Z"` and push that tag. Inspect the tag workflow. It packages from verified sources, records a SHA-256 digest, attests the tested Linux/Node 24 artifact and publishes the archive and checksum together.
-4. In a new directory use `gh release download vX.Y.Z --repo GoBeromsu/ata`, `shasum -a 256 -c SHA256SUMS` and `gh attestation verify ata.tgz --repo GoBeromsu/ata`. Install the downloaded tarball under a temporary npm prefix, then exercise the demo, CLI, package worker and update checks. Record the results and link the workflow run.
+3. Tag that exact commit with `git tag -a vX.Y.Z -m "Ataraxia X.Y.Z"` and push that tag. Inspect the tag workflow. It packages from verified sources, records a SHA-256 digest, attests the tested Linux/Node 24 artifact and publishes the archive and checksum together.
+4. In a new directory use `gh release download vX.Y.Z --repo GoBeromsu/ata`, `shasum -a 256 -c SHA256SUMS` and `gh attestation verify ata.tgz --repo GoBeromsu/ata`. Install the downloaded tarball under a temporary npm prefix, then exercise the terminal, CLI, package worker and update checks. Record the results and link the workflow run.
 5. Correct a broken public build with a new patch version. Keep previously published version tags and files stable. Users can disable automatic updates and reinstall a specific verified tag.

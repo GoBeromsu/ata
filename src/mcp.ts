@@ -60,7 +60,7 @@ export async function serveMcp(ws: Workspace, grants: Grants, signal: AbortSigna
     if (active.size >= 2 || parent.aborted)
       return Promise.resolve({
         isError: true,
-        content: [{ type: "text", text: "Ata is busy. Retry when an operation finishes." }],
+        content: [{ type: "text", text: "Ataraxia is busy. Retry when an operation finishes." }],
       });
     const id = randomUUID();
     const scoped = AbortSignal.any([

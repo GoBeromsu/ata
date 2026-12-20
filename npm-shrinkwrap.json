@@ -1,12 +1,12 @@
 {
   "name": "@goberomsu/ata",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "@goberomsu/ata",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "license": "MIT",
       "dependencies": {
         "@code-yeongyu/senpi": "2026.12.20-2",
@@ -31,7 +31,8 @@
         "zod": "4.6.7"
       },
       "bin": {
-        "ata": "dist/cli.js"
+        "ata": "dist/cli.js",
+        "ataraxia": "dist/cli.js"
       },
       "devDependencies": {
         "@biomejs/biome": "2.6.11",

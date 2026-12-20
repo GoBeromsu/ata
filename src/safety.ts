@@ -41,7 +41,7 @@ export function explain(error: unknown): string {
   switch ((error as NodeJS.ErrnoException)?.code) {
     case "EACCES":
     case "EPERM":
-      return "Permission denied. Check the vault and Ata home permissions.";
+      return "Permission denied. Check the vault and Ataraxia home permissions.";
     case "ENOENT":
       return "Path not found. Check your vault and file name.";
     case "ELOCKED":

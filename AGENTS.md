@@ -1,4 +1,4 @@
-# Working on Ata
+# Working on Ataraxia
 
 Read README.md, docs/vision.md, docs/architecture.md, docs/research/prior-art.md, docs/adr/, docs/evaluation.md and docs/progress.md first. Resume at the most recent verified checkpoint.
 

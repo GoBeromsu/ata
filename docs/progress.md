@@ -61,7 +61,7 @@
 ## 2026-12-20 · Release candidate 0.1.0
 
 - [Korean guide](guide.md), [English guide](english.md), security reporting and contribution instructions prepared. Private vulnerability reporting is enabled for this public repository. Kept only original Ata screens from disposable data in the repository.
-- Retested Korean, English, writing, verification and web lookups with an offline model. Improved the default profile, topic filtering, direct URL prompts, evidence on synthesis failures and the demo disposal notice. [Decision](adr/0007-topic-evidence.md). The offline model server is stopped.
+- Retested Korean, English, writing, verification and web lookups with an offline model. Improved the default profile, topic filtering, direct URL prompts, evidence on synthesis failures and the 0.1 example disposal notice. [Decision](adr/0007-topic-evidence.md). The offline model server is stopped.
 - 37 tests passed locally. Lint, production audit, internal documentation targets and a clean packed smoke install passed. Next verify the exact main revision, push tag `v0.1.0`, verify the hosted archive and exercise installation, the daily check and an actual upgrade in temp prefixes.
 
 ## 2026-12-20 · Published 0.1.0
@@ -79,3 +79,9 @@
 - [Public release](https://github.com/GoBeromsu/ata/releases/tag/v0.1.1) from `465a092` passed the [tag matrix and publication](https://github.com/GoBeromsu/ata/actions/runs/50597906562). Verified the attested bytes, public clean install, Korean and English PTYs, MCP client and real manual and automatic upgrades from 0.1.0. [Results and limits](evaluation.md).
 - Added a regression test for profile edits and approved memory in fresh CLI requests. All 39 tests, Biome, build and production audit passed locally. The tagged package and main have the same application code. The public release is ready to use.
 - To resume development, follow [CONTRIBUTING](../CONTRIBUTING.md). Keep the Senpi SDK, TUI and PTY pinned together and repeat the policy probes before changing them. Live paid accounts, browser sessions and personal notes were deliberately excluded. No further release is pending.
+
+## 2026-12-20 · Ataraxia 0.2.0 candidate
+
+- Updated the public name, added the long executable name and removed the temporary sample workflow. Start in an ordinary folder with English controls and multilingual questions. [Folder and model scope](adr/0009-folder-and-interface.md), [Bun recheck](adr/0010-bun-recheck.md), [shell](adr/0011-cli-conventions.md) and [search](adr/0012-question-terms.md).
+- [49 tests, package and PTY results](evaluation.md#ataraxia-020-candidate--2026-12-20) passed locally. Updated the English and Korean guides and replaced the screenshots with local fixture runs.
+- Next verify the main and tag matrices, check the public release attestation and file contents, install from the public URL and exercise upgrade paths from 0.1.1. Keep original notes and provider credentials out of all experiments.

@@ -1,7 +1,15 @@
 // Exercise the packed artifact outside the checkout without changing the user's npm prefix.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -44,6 +52,19 @@ try {
     300000,
   );
   assert.equal(run(bin, ["--version"]).trim(), pkg.version);
+  assert.equal(run(join(prefix, "bin", "ataraxia"), ["--version"]).trim(), pkg.version);
+  const folder = join(root, "plain");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "Friday.markdown"), "# Schedule\n\nThe launch review is on Friday.");
+  const one = execFileSync(join(prefix, "bin", "ataraxia"), ["-p"], {
+    cwd: folder,
+    env,
+    input: "When is the launch review?",
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  assert.match(one, /\[1\] Schedule[\s\S]*Friday/);
+  assert.equal(existsSync(join(env.ATA_HOME, "config.yaml")), false);
   const { vault } = cli("init", join(root, "notes"));
   const args = [
     "capture",
@@ -57,6 +78,7 @@ try {
   assert.ok(receipt.created);
   assert.equal(cli(...args).created, false);
   assert.equal(cli("ask", "recall").items[0].path, receipt.path);
+  assert.match(run(join(prefix, "bin", "ataraxia"), ["-p", "recall"]), /Recall at seven days/);
   assert.equal(cli("history")[0].status, "completed");
   assert.equal(cli("provenance", receipt.path).history[0].valid, true);
   assert.equal(readFileSync(join(vault, receipt.snapshot), "utf8"), "Recall at seven days");

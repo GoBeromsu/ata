@@ -1,32 +1,48 @@
-# Ata
+# Ataraxia guide
 
-Ask a question about local Markdown, read the original passage and decide what belongs in your notes. Ata works with ordinary folders and Obsidian vaults. You can search without an account.
+[Home](../README.md) · [한국어](guide.md) · [Releases](https://github.com/GoBeromsu/ata/releases/latest) · [Architecture](architecture.md) · [Evaluation](evaluation.md)
 
-[한국어](../README.md) · [Release](https://github.com/GoBeromsu/ata/releases/latest) · [Architecture](architecture.md) · [Evaluation](evaluation.md)
+## Ask from a folder
 
-![A small red sail in the light terminal theme](images/day.png)
-
-## Try it
-
-Use Node.js 24.15 or newer and npm on macOS or Linux.
+Use Node.js 24.15+ and npm on macOS or Linux. Install once, then run the second command from a directory that contains Markdown.
 
 ```sh
 npm install --global --ignore-scripts https://github.com/GoBeromsu/ata/releases/latest/download/ata.tgz
-ata demo --lang en
-```
-
-Press **Tab** then **Enter** to look up a sample recall experiment. Type **1** and press **Enter** to open the cited note. **Esc** takes you back. **Ctrl+O** reveals more excerpts, paths, line numbers and any usage reported by a provider. **Ctrl+D** exits. The demo uses fictional notes in a temporary folder. Its changes disappear on normal exit.
-
-## Work with your notes
-
-```sh
-export ATA_LANG=en
-ata init "$HOME/Notes"
-ata doctor
 ata
 ```
 
-Replace the path with a Markdown folder. Ata creates it if missing. It keeps your profile outside the vault. Use `ata --vault "/path/to/another/folder"` for a one-off selection. For separate profiles use `ATA_HOME` or `--home`. The interface defaults to Korean. Questions can be in either language.
+`ata` and `ataraxia` start the same program. Type a question in English or Korean. **1** then **Enter** opens the first source. **Esc** takes you back. **Ctrl+O** reveals more passages, file locations, line numbers and usage if available. **Ctrl+D** exits. The interface starts in English. Choose Korean with `ata --lang ko` or `ATA_LANG=ko`. The question determines the language of a model response unless you request a different one.
+
+![Ataraxia with a light terminal background](images/day.png)
+
+## Work from the shell
+
+```sh
+ata -p "Why did we delay the launch?"
+printf '%s\n' 'When is the launch review?' | ata -p
+ata --json -p "Who will retest the build?"
+ata -c
+ata -r
+```
+
+- `-p` or `--print` asks once from a quoted argument or UTF-8 stdin. A local lookup prints the best matching passage. `ata ask "question"` includes the other matches, paths and usage. `--json` includes structured source references.
+- `-c` or `--continue` loads the most recent question in this folder into the editor. `-r` or `--resume` opens [recent work](images/history.png). Use the arrows and Enter, or type a number and press Enter. `ata -r ID` accepts a unique task ID prefix. Ctrl+O shows details.
+- The draft is editable. Press Enter to ask a new question with the current model selection. Esc clears the draft. To retry a specific interrupted job under the same ID, use `ata resume` or `/resume`. A retry may cost tokens.
+
+## Select a folder
+
+On first use, start in the folder you want to read. Visible `.md` and `.markdown` files are enough. Ataraxia ignores hidden folders and never searches parent folders for settings. The home directory and filesystem root are excluded from automatic selection. Your notes and your profile must be separate.
+
+| Command | Scope |
+| --- | --- |
+| `ata .` or `ata ./Notes` | Select a folder for this launch, even with another saved default. |
+| `ata --vault ./Notes search "decision"` | Select a folder for one operation. |
+| `ata init .` | Remember this folder and install editable profile files. A new path is created if missing. |
+| `ata doctor` | Check the location, readable notes, limits and active model. Output can contain private paths. |
+
+The order is the explicit folder, `ATA_VAULT`, the saved default, then the current directory. A different folder has separate history and approved memory. A temporary switch leaves the saved model behind. Changing the default with `ata init` clears the old model selection. Use a separate `ATA_HOME` or `--home` to isolate preferences, too. MCP requires an explicit or saved folder.
+
+## Inside the terminal
 
 | Input | Result |
 | --- | --- |
@@ -47,6 +63,7 @@ Enter `/` for command completion. Use **Esc** to cancel a running query. Each qu
 ## Optional synthesis
 
 ```sh
+ata init .
 ata login
 ata models chatgpt-subscription
 ata model chatgpt-subscription/gpt-5.5
@@ -54,7 +71,7 @@ ata ask "What did we measure after one week?"
 ata model off
 ```
 
-Use a model listed for your provider and plan. `ata login` invokes Senpi's subscription OAuth flow. For API keys use e.g. `ata login openai --api-key` and enter the key at the masked prompt. The SDK uses `~/.senpi/agent` or a trusted absolute `SENPI_CODING_AGENT_DIR`, independently of `ATA_HOME`. [Local model example](guide.md#모델을-쓰고-싶을-때). A model selection persists across vault changes within a profile. `/model` inside the terminal applies to this session only.
+Use a model listed for your provider and plan. `ata login` invokes Senpi's subscription OAuth flow. For API keys use e.g. `ata login openai --api-key` and enter the key at the masked prompt. The SDK uses `~/.senpi/agent` or a trusted absolute `SENPI_CODING_AGENT_DIR`, independently of `ATA_HOME`. [Local model example](guide.md#모델을-쓰고-싶을-때). Save a model only after choosing a default folder. For one launch use `ata --model provider/id`. `/model` inside the terminal applies to this session only.
 
 A configured model receives the question, your instructions and relevant excerpts. It may incur charges. Local synthesis can request nearby lines of numbered evidence. Public research synthesis gets no file tools or vault memory. Citation checks verify the numbers. Open the original to assess the claim. `--local` disables model synthesis. Public research, an explicit Aside request or a manual update can still use the network.
 

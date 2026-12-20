@@ -61,7 +61,7 @@ async function latest(manager: SessionManager) {
   if (data.success) return data.data;
 }
 
-async function recent(ws: Workspace, limit: number, signal?: AbortSignal) {
+async function recent(ws: Workspace, limit: number, signal?: AbortSignal, id?: string) {
   const dir = pathToSessions(ws);
   if (!(await statIfPresent(dir))) return [];
   const sessions = await SessionManager.list(ws.state, dir, undefined, signal);
@@ -69,6 +69,7 @@ async function recent(ws: Workspace, limit: number, signal?: AbortSignal) {
   for (const s of sessions.sort((a, b) => Number(b.modified) - Number(a.modified))) {
     signal?.throwIfAborted();
     if (result.length >= limit) break;
+    if (id && !s.id.startsWith(id)) continue;
     if (!(await statIfPresent(s.path))?.isFile()) continue;
     const data = await latest(SessionManager.open(s.path, dir));
     if (!data) continue;
@@ -77,13 +78,14 @@ async function recent(ws: Workspace, limit: number, signal?: AbortSignal) {
       !(await lockfile.check(`${s.path}.run`, { realpath: false, stale: 30000 }))
     )
       data.status = "interrupted";
+    if (id && result.length) throw new UserError("Use more characters of the run ID.");
     result.push({ file: s.path, job: { ...data, id: s.id } });
   }
   return result;
 }
 
-export async function history(ws: Workspace, limit = 20, signal?: AbortSignal) {
-  return (await recent(ws, limit, signal)).map((entry) => entry.job);
+export async function history(ws: Workspace, limit = 20, signal?: AbortSignal, id?: string) {
+  return (await recent(ws, id ? 2 : limit, signal, id)).map((entry) => entry.job);
 }
 
 function checked(mode: Mode, raw: string) {
@@ -196,12 +198,8 @@ export async function runTask(ws: Workspace, mode: Mode, query: string, hooks: H
 
 // Resume the same explicit request, using fresh evidence. Capture is deliberately absent from this union.
 export async function resume(ws: Workspace, id: string | undefined, hooks: Hooks) {
-  const rows = await recent(ws, id ? Number.MAX_SAFE_INTEGER : 100, hooks.signal);
-  const candidates = rows.filter(({ job }) =>
-    id ? job.id.startsWith(id) : job.status === "interrupted",
-  );
-  const entry = candidates[0];
-  if (id && candidates.length > 1) throw new UserError("Use more characters of the run ID.");
+  const rows = await recent(ws, id ? 2 : 100, hooks.signal, id);
+  const entry = id ? rows[0] : rows.find(({ job }) => job.status === "interrupted");
   if (!entry) throw new UserError("No interrupted work found. See ata history for run IDs.");
   return exclusive(
     `${entry.file}.run`,

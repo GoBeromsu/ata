@@ -37,17 +37,33 @@ export async function instructions(ws: Workspace, mode: Mode) {
 }
 
 export const interview = [
-  { key: "style", question: "답변의 길이와 말투는 어떻게 할까요?", hint: "결론부터 간결하게" },
-  { key: "evidence", question: "어떤 자료를 우선할까요?", hint: "원문과 1차 자료 우선" },
+  {
+    key: "style",
+    question: "답변의 길이와 말투는 어떻게 할까요?",
+    hint: "결론부터 간결하게",
+    en: "What length and tone work best for you?",
+    example: "Start with a concise conclusion",
+  },
+  {
+    key: "evidence",
+    question: "어떤 자료를 우선할까요?",
+    hint: "원문과 1차 자료 우선",
+    en: "Which sources do you prefer?",
+    example: "Prioritize primary sources",
+  },
   {
     key: "critique",
     question: "근거가 부족한 가정은 어떻게 다룰까요?",
     hint: "가정과 사실을 구분하고 반론 제시",
+    en: "How should I handle unsupported assumptions?",
+    example: "Separate facts from assumptions, then offer a counterpoint",
   },
   {
     key: "reuse",
     question: "지식을 다시 찾을 때 중요한 기준이 있나요?",
     hint: "선택 사항 · 예: 프로젝트, 결정, 질문",
+    en: "Which cues help you find knowledge again?",
+    example: "Optional · project, decision or question",
   },
 ] as const;
 

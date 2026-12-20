@@ -227,3 +227,48 @@ test("An exact title does not promote a duplicate heading above the paragraph co
   assert.equal(personal?.text, reflection);
   assert.equal(personal.heading, "인출 연습");
 });
+
+test("Ordinary Markdown extensions use the same reader, index and original locations", async (t) => {
+  const { ws } = await fixture(t);
+  await writeFile(
+    join(ws.vault, "Archive.MARKDOWN"),
+    "# Earlier work\n\nThe green notebook went to Bristol.",
+  );
+  await writeFile(join(ws.vault, "Archive.markdown.txt"), "Bristol is here");
+  await writeFile(join(ws.vault, "Private.mdx"), "Bristol");
+  const index = await buildIndex(ws);
+  assert.equal(index.notes, 1);
+  const first = index.search("Bristol")[0];
+  assert.equal(first?.path, "Archive.MARKDOWN");
+  assert.equal(first?.line, 3);
+  assert.equal((await readNote(ws, "Archive.MARKDOWN")).title, "Earlier work");
+  await assert.rejects(readNote(ws, "Private.mdx"));
+});
+
+test("Calendar questions find the date rather than the filename or a leading question word", async (t) => {
+  const { ws } = await fixture(t);
+  const notes = {
+    "Launch.md":
+      "# Release decision · 12 June\n\nWe delayed the launch by two weeks because the screen reader skipped citations. We agreed to ship when every source could be reached from the keyboard.\n\n## Follow-up\nMina will retest the new build on Friday.",
+    "Research.markdown":
+      "# Accessibility review\n\nA reader wanted to open the original source without leaving the keyboard. We added numbered citations to the reading view.",
+    "Schedule.md":
+      "# July planning\n\nThe next launch review is scheduled for Friday morning. Ask Mina for the test results.",
+  };
+  for (const [file, body] of Object.entries(notes)) await writeFile(join(ws.vault, file), body);
+  const index = await buildIndex(ws);
+  for (const query of [
+    "When is the launch review?",
+    "When did we schedule the launch review?",
+    "What will we review next?",
+    "When do we review the launch?",
+  ]) {
+    const top = index.search(query)[0];
+    assert.equal(top?.path, "Schedule.md", query);
+    assert.match(top.text, /Friday morning/);
+  }
+  assert.equal(index.search("Why did we delay the launch?")[0]?.path, "Launch.md");
+  assert.equal(index.search("Who will retest the build?")[0]?.line, 6);
+  assert.equal(index.search("accessibility review")[0]?.path, "Research.markdown");
+  assert.equal(index.search("when")[0]?.path, "Launch.md");
+});

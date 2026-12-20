@@ -1,6 +1,6 @@
 import { readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import Mustache from "mustache";
 import { parse, parseDocument } from "yaml";
 import { z } from "zod";
@@ -145,7 +145,7 @@ export async function configText(home: string) {
   return (await optionalText(join(home, "config.yaml"))) ?? (await defaultFile("config.yaml"));
 }
 
-export async function settings(options: Location = {}) {
+async function settings(options: Location) {
   const home = homePath(options);
   const config = parseConfig(await configText(home));
   if (options.model) {
@@ -156,33 +156,80 @@ export async function settings(options: Location = {}) {
   return { home, config };
 }
 
-export async function workspace(options: Location = {}): Promise<Workspace> {
+// Only a foreground CLI or TUI can infer the current folder. A client launching
+// an MCP process must not be able to widen its grant by changing the cwd.
+export async function resolveWorkspace(
+  options: Location,
+  currentFolder?: string,
+): Promise<Workspace | undefined> {
   const { home, config } = await settings(options);
-  const chosen = options.vault ?? process.env.ATA_VAULT;
-  const requested = chosen ? resolve(chosen) : config.vault && resolve(home, config.vault);
-  if (!requested)
-    throw new UserError(
-      "Choose a folder with ata init <folder> or --vault <folder>. Try ata demo first.",
-    );
+  const chosen = options.vault || process.env.ATA_VAULT;
+  const saved = config.vault && resolve(home, config.vault);
+  const requested = chosen ? resolve(chosen) : saved || currentFolder;
+  if (!requested) return;
   const vault = await realpath(requested).catch(() => undefined);
   if (!vault || !(await stat(vault)).isDirectory())
-    throw new UserError("Vault not found. Check --vault or use ata init <folder>.");
+    throw new UserError("Folder not found. Check --vault or use ata init <folder>.");
   const root = await realpath(home).catch(() => home);
-  if (vault === root || vault.startsWith(root + sep) || root.startsWith(vault + sep))
-    throw new UserError("Keep your Ata profile outside your vault.");
+  const inferred = !chosen && !saved;
+  if (
+    inferred &&
+    (vault === dirname(vault) || vault === (await realpath(homedir()).catch(() => homedir())))
+  )
+    return;
+  if (vault === root || vault.startsWith(root + sep) || root.startsWith(vault + sep)) {
+    if (inferred) return;
+    throw new UserError("Keep your Ataraxia profile outside your vault.");
+  }
+  // A model configured for one default folder is not consent to transmit another.
+  if (
+    config.model &&
+    !options.model &&
+    (!saved || (chosen && vault !== (await realpath(saved).catch(() => undefined))))
+  )
+    delete config.model;
   const state = join(home, "workspaces", hash(vault).slice(0, 24));
   return { home, config, vault, state };
 }
 
-export async function updateSetting(home: string, key: "vault" | "model", value?: string) {
+export async function workspace(options: Location = {}, currentFolder?: string): Promise<Workspace> {
+  const ws = await resolveWorkspace(options, currentFolder);
+  if (!ws) throw new UserError("Choose a folder with --vault <folder> or ata init <folder>.");
+  return ws;
+}
+
+export async function updateSetting(
+  home: string,
+  change: { vault: string } | { model: string | undefined; folder?: string },
+) {
   await directory(home);
   const file = join(home, "config.yaml");
   await exclusive(file, async () => {
     const original = await configText(home);
-    parseConfig(original);
+    const previous = parseConfig(original);
     const doc = parseDocument(original);
-    if (value) doc.set(key, value);
-    else doc.delete(key);
+    const saved = previous.vault
+      ? await realpath(resolve(home, previous.vault)).catch(() => undefined)
+      : undefined;
+    if ("vault" in change) {
+      if (previous.model && saved !== change.vault) doc.delete("model");
+      doc.set("vault", change.vault);
+    } else {
+      const folder = change.folder || process.env.ATA_VAULT;
+      if (folder && (!saved || saved !== (await realpath(folder).catch(() => undefined))))
+        throw new UserError(
+          "Select the default folder with ata init first, or use --model for one session.",
+        );
+      if (change.model) {
+        if (!saved)
+          throw new UserError(
+            "Choose a default folder with ata init . first, or use --model for one session.",
+          );
+        if (!modelName.safeParse(change.model).success)
+          throw new UserError("Use ata model provider/id or ata model off.");
+        doc.set("model", change.model);
+      } else doc.delete("model");
+    }
     const next = doc.toString();
     parseConfig(next);
     await replaceOwned(file, next);
@@ -194,7 +241,7 @@ export async function initialize(options: Location & { vault: string }) {
   const vault = await directory(resolve(options.vault));
   const root = await realpath(home).catch(() => home);
   if (vault === root || vault.startsWith(root + sep) || root.startsWith(vault + sep))
-    throw new UserError("Keep your Ata profile separate from your vault.");
+    throw new UserError("Keep your Ataraxia profile separate from your vault.");
   await directory(home);
   await subdirectory(home, "skills");
   for (const name of [
@@ -207,8 +254,7 @@ export async function initialize(options: Location & { vault: string }) {
   ]) {
     await publish(join(home, name), await defaultFile(name));
   }
-  await updateSetting(home, "vault", vault);
-  if (options.model) await updateSetting(home, "model", options.model);
+  await updateSetting(home, { vault });
   const ws = await workspace({ ...options, vault });
   await directory(ws.state);
   await publish(join(ws.state, "MEMORY.md"), await defaultFile("MEMORY.md"));

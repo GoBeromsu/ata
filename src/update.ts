@@ -36,7 +36,7 @@ const preferences = z.strictObject({
 type Preferences = z.infer<typeof preferences>;
 const preferenceFile = (home: string) => join(home, "updates.json");
 const unmanaged =
-  "Automatic installation requires a global npm install of Ata on macOS or Linux. No checkout or linked installation will be changed.";
+  "Automatic installation requires a global npm install of Ataraxia on macOS or Linux. No checkout or linked installation will be changed.";
 
 export function parseRelease(data: unknown, current = version) {
   const result = metadata.safeParse(data);
@@ -132,7 +132,9 @@ async function install(release: Release, prefix: string, signal: AbortSignal) {
     join(prefix, ".ata-update"),
     async () => {
       if ((await managedPrefix()) !== prefix || (await packageVersion(prefix)) !== version)
-        throw new UserError("The installed version or prefix changed. Restart Ata before trying again.");
+        throw new UserError(
+          "The installed version or prefix changed. Restart Ataraxia before trying again.",
+        );
       const temp = await mkdtemp(join(tmpdir(), "ata-update-"));
       try {
         const file = join(temp, "ata.tgz");
@@ -216,8 +218,8 @@ export async function update(
       ...release,
       installed: false,
       message: release.available
-        ? `Ata ${release.latest} available. Run ata update.`
-        : `Ata ${version} is current.`,
+        ? `Ataraxia ${release.latest} available. Run ata update.`
+        : `Ataraxia ${version} is current.`,
     };
   }
   if (!prefix) throw new UserError(unmanaged);
@@ -227,7 +229,7 @@ export async function update(
     ...pref,
     ...release,
     installed: true,
-    message: `Updated Ata ${version} → ${release.latest}. Run ata to open the new version.`,
+    message: `Updated Ataraxia ${version} → ${release.latest}. Run ata to open the new version.`,
   };
 }
 
@@ -250,7 +252,7 @@ export async function automaticUpdate(home: string, signal: AbortSignal) {
     home,
     "install",
     signal,
-    (v) => process.stderr.write(`Installing Ata ${v} with npm…\n`),
+    (v) => process.stderr.write(`Installing Ataraxia ${v} with npm…\n`),
     true,
   );
   if ("installed" in result && result.installed) return result.message;

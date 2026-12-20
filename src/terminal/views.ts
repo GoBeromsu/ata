@@ -1,4 +1,4 @@
-import { Markdown, type SlashCommand, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { Markdown, type SelectList, type SlashCommand, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { type AsideResult, asideDocs } from "../aside.ts";
 import type { Source } from "../capture.ts";
 import { interview } from "../profile.ts";
@@ -13,6 +13,7 @@ export type Page = {
   text?: string;
   items?: Evidence[];
   job?: Job;
+  tasks?: { list: SelectList; rows: Job[] };
   details?: string;
   recent?: { title: string; path: string }[];
   expanded?: boolean;
@@ -22,17 +23,17 @@ export type Page = {
 
 export function commands(t: Translate): SlashCommand[] {
   const catalog = [
-    ["search", "query", "노트에서 근거 찾기", "Find a local passage"],
-    ["research", "topic or URL", "주제 조사 또는 웹 원문 읽기", "Look up a topic or URL"],
-    ["aside", "", "Aside에 직접 요청", "Ask Aside explicitly"],
-    ["recent", "", "최근 노트", "Recently changed notes"],
+    ["search", "query", "노트에서 근거 찾기", "Search notes"],
+    ["research", "topic or URL", "주제 조사 또는 웹 원문 읽기", "Research a topic or URL"],
+    ["aside", "", "Aside에 직접 요청", "Ask Aside"],
+    ["recent", "", "최근 노트", "Recent notes"],
     ["capture", "", "열어 둔 웹 원문 저장", "Save the open article"],
     ["read", "number or path", "노트나 출처 열기", "Open a note or source"],
     ["compose", "request", "근거를 인용한 초안", "Draft from evidence"],
     ["verify", "claim", "주장을 원문과 대조", "Check a claim"],
     ["note", "title | text", "원문을 새 노트로 저장", "Save a text source"],
     ["details", "", "출처와 사용량 펼치기", "Toggle source details"],
-    ["history", "", "작업 기록과 사용량", "Review tasks and usage"],
+    ["history", "", "이전 질문과 사용량", "Reopen questions and review usage"],
     ["resume", "", "중단한 작업 다시 시도", "Retry the last interruption"],
     ["interview", "", "나에게 맞는 답변 설정", "Personalize answers"],
     ["remember", "preference", "검토할 기억 제안", "Propose a preference"],
@@ -41,10 +42,10 @@ export function commands(t: Translate): SlashCommand[] {
     ["reject", "id", "제안한 기억 거절", "Reject one proposal"],
     ["undo", "", "마지막 기억 승인 취소", "Undo an approval"],
     ["model", "provider/id or off", "이번 실행의 모델 선택", "Choose a model for this session"],
-    ["init", "folder", "내 보관함 연결", "Connect a vault"],
+    ["init", "folder", "기본 폴더 선택", "Choose a default folder"],
     ["home", "", "처음 화면으로", "Return home"],
     ["help", "", "명령어와 단축키", "Commands and shortcuts"],
-    ["quit", "", "종료", "Exit Ata"],
+    ["quit", "", "종료", "Exit Ataraxia"],
   ] as const;
   return catalog.map(([name, hint, ko, en]) => ({
     name,
@@ -79,15 +80,6 @@ export function help(t: Translate): Page {
   };
 }
 
-const onboarding = [
-  ["What length and tone work best for you?", "Start with a concise conclusion"],
-  ["Which sources do you prefer?", "Prioritize primary sources"],
-  [
-    "How should I handle unsupported assumptions?",
-    "Separate fact and assumption, then offer a counterpoint",
-  ],
-  ["Which cues help you find knowledge again?", "Optional · project, decision or question"],
-];
 export function interviewPage(answers: string[], t: Translate): Page {
   const i = answers.length;
   const row = interview[i];
@@ -95,7 +87,7 @@ export function interviewPage(answers: string[], t: Translate): Page {
     title: t("답변 취향 설정", "Personalize answers"),
     caption: row ? `${i + 1} / ${interview.length}` : "USER.md",
     text: row
-      ? `### ${t(row.question, onboarding[i]?.[0] ?? "")}\n\n${t("예시", "Example")}  ·  ${t(row.hint, onboarding[i]?.[1] ?? "")}\n\n${t("Enter로 건너뛰기 · Esc로 취소", "Enter to skip · Esc to cancel")}`
+      ? `### ${t(row.question, row.en)}\n\n${t("예시", "Example")}  ·  ${t(row.hint, row.example)}\n\n${t("Enter로 건너뛰기 · Esc로 취소", "Enter to skip · Esc to cancel")}`
       : `### ${t("이 내용을 USER.md에 추가할까요?", "Append these choices to USER.md?")}\n\n${answers
           .map((a, n) => (a ? `- ${interview[n]?.key} · ${a}` : ""))
           .filter(Boolean)
@@ -166,6 +158,7 @@ export function show(page: Page, width: number, p: Colors, t: Translate) {
       );
       rows.push(...text.render(w), "");
     }
+    if (page.tasks) rows.push(...page.tasks.list.render(w), "");
     if (page.recent)
       for (const [i, row] of page.recent.entries()) {
         rows.push(p.quiet(`[${i + 1}]  `) + p.ink(clipped(row.title, w - 5)));
@@ -179,7 +172,10 @@ export function show(page: Page, width: number, p: Colors, t: Translate) {
       );
     }
     if (page.expanded) {
-      const { job, details } = page;
+      const job = page.tasks
+        ? page.tasks.rows[Number(page.tasks.list.getSelectedItem()?.value)]
+        : page.job;
+      const details = page.tasks && job ? `${job.status}  ·  ${job.id}` : page.details;
       const evidence = [
         details,
         job

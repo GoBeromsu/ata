@@ -74,7 +74,7 @@ function tide(p: Colors) {
 export function cover(width: number, rows: number, p: Colors) {
   return inset(width, (w) => {
     const height = Math.max(1, rows - 5);
-    const mark = centered(p.ink.bold("a t a"), w);
+    const mark = centered(p.ink.bold("Ataraxia"), w);
     if (height < 9 || w < 20) return ["", mark];
     const view = tide(p);
     const art = height >= 15 ? view : view.slice(2, 10);

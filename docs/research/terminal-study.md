@@ -42,3 +42,13 @@ With the fixture model enabled, the first answer showed 84% with [1] and two sou
 ## Browser boundary
 
 GJC's `/aside` recognized an isolated copy of the local CLI. Also checked its missing-CLI path. Inspected `aside exec --help` and `aside session resume --help` under the same isolation. Ata checks the executable version only on `/aside`. Tested the request and follow-up paths with a fixture executable. Captured calls confirmed that ordinary research and retrieval did not invoke it, and that the next model question did not contain the browser response. No account, real browser session, live OAuth or paid task was used. This does not verify authenticated browser execution.
+
+## Ataraxia 0.2 shell and first use
+
+Ran `gjc --help` and `omo --help` from independent scratch folders with private homes and network access denied. Both list `-p` for a single message. GJC documents `-c` and `-r` for previous work and OmO exposes a session file. [ADR 0011](../adr/0011-cli-conventions.md) describes how those shortcuts fit a source reader that deliberately keeps no answer transcript.
+
+Replaced the initial example workflow with a normal launch in the user's Markdown folder. The English prompt, command hint and folder now share one line. The long command is `ataraxia`. The original short command and package identity still work. The current images in this document show the new build.
+
+- Compact [52 × 22 picker](../images/commands.png) and [result](../images/narrow.png). A native PTY test resizes an 80 × 24 terminal to 49 × 20, follows a Korean citation, enters `/as`, completes it with Tab and backs out. The output reader uses a streaming decoder. One test caught a Hangul character split across two reads at a resize.
+- The [90 × 21 history picker](../images/history.png) uses Senpi's selection component. Pressing Enter once reopens an editable question. A second Enter runs it. Ctrl+O on the picker exposes details for the highlighted row. In a separate loopback test, opening the latest question, moving between rows and selecting one made zero model calls. Submitting the chosen question made one.
+- The [English lookup](../images/answer.png) led back to [line 3](../images/source.png) of the meeting note with one number and Enter. The source was already local. No model was selected. All the pictured notes are fictional.

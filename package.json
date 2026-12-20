@@ -1,7 +1,7 @@
 {
   "name": "@goberomsu/ata",
-  "version": "0.1.1",
-  "description": "Find, cite and deliberately capture knowledge in local Markdown vaults.",
+  "version": "0.2.0",
+  "description": "Ataraxia · Find, cite and deliberately capture knowledge in local Markdown folders.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -14,7 +14,8 @@
     "node": ">=24.15.0"
   },
   "bin": {
-    "ata": "dist/cli.js"
+    "ata": "dist/cli.js",
+    "ataraxia": "dist/cli.js"
   },
   "files": [
     "dist",

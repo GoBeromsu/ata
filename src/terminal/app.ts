@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   CombinedAutocompleteProvider,
   type Component,
@@ -9,6 +9,8 @@ import {
   matchesKey,
   ProcessTerminal,
   ScrollView,
+  SelectList,
+  type SelectListTheme,
   stripTerminalSequences,
   TuiAltScreen,
   VStack,
@@ -16,22 +18,29 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { capture, textSource } from "../capture.ts";
-import { initialize, type Location, modelName, settings, type Workspace, workspace } from "../config.ts";
+import {
+  homePath,
+  initialize,
+  type Location,
+  modelName,
+  resolveWorkspace,
+  type Workspace,
+} from "../config.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "../profile.ts";
 import { explain, redact, UserError } from "../safety.ts";
-import type { Answer } from "../tasks.ts";
+import type { Answer, Job } from "../tasks.ts";
 import { buildIndex, passage, readNote } from "../vault.ts";
 import { clipped, cover, ends, inset, palette, type Translate } from "./design.ts";
-import { demo, shelf } from "./library.ts";
+import { shelf } from "./library.ts";
 import { browserPage, commands, help, interviewPage, type Page, show } from "./views.ts";
 
-type Options = Location & { lang?: string; local?: boolean; demo?: boolean };
+type Options = Location & {
+  lang?: string;
+  local?: boolean;
+  continue?: boolean;
+  resume?: boolean | string;
+};
 const box = (render: (w: number) => string[]): Component => ({ render, invalidate() {} });
-const questions = [
-  "인출 연습 일주일 뒤 평균 정답률은 얼마였지?",
-  "What was the average recall score after one week?",
-];
-
 function view(answer: Answer, t: Translate): Page {
   const { job, items, source, summary, notices } = answer;
   const research = job.mode === "research";
@@ -60,28 +69,27 @@ function view(answer: Answer, t: Translate): Page {
 }
 
 export async function terminal(options: Options, signal: AbortSignal) {
-  const ko = options.lang ? options.lang === "ko" : (process.env.ATA_LANG ?? "ko").startsWith("ko");
+  const ko = (options.lang ?? process.env.ATA_LANG ?? "en").toLowerCase().startsWith("ko");
   const t: Translate = (k, e) => (ko ? k : e);
-  const configured = options.demo
-    ? false
-    : options.vault || process.env.ATA_VAULT || (await settings(options)).config.vault;
-  const sample = configured ? undefined : await demo(ko);
-  let isDemo = !!sample;
-  let ws: Workspace = sample?.ws ?? (await workspace(options));
-  if (options.local) delete ws.config.model;
+  let ws = await resolveWorkspace(options, process.cwd());
+  if (ws && options.local) delete ws.config.model;
+  const state = ws?.state ?? homePath(options);
   const device = new ProcessTerminal({ onExternalStdoutWrite() {} });
-  const ui = new TuiAltScreen(device, true, ws.state, { mouse: false, copyOnSelect: false });
+  const ui = new TuiAltScreen(device, true, state, { mouse: false, copyOnSelect: false });
   let color = palette(process.env.ATA_THEME === "light");
+  const listTheme: SelectListTheme = {
+    selectedPrefix: (s) => color.accent(s),
+    selectedText: (s) => color.ink.bold(s),
+    description: (s) => color.quiet(s),
+    scrollInfo: (s) => color.mist(s),
+    noMatch: (s) => color.quiet(s),
+  };
   const editor = new Editor(
     ui,
     {
       borderColor: (s) => color.line(s),
       selectList: {
-        selectedPrefix: (s) => color.accent(s),
-        selectedText: (s) => color.ink.bold(s),
-        description: (s) => color.quiet(s),
-        scrollInfo: (s) => color.mist(s),
-        noMatch: (s) => color.quiet(s),
+        ...listTheme,
         renderRow: ({ primary, description, isSelected }) => {
           const label = `/${primary.replace(/^\//, "")}`;
           return (
@@ -97,7 +105,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   const order = new Map(catalog.map(({ name }, i) => [name, i]));
   const provider = new CombinedAutocompleteProvider(
     catalog.map((c) => ({ ...c, argumentHint: undefined })),
-    ws.state,
+    state,
     null,
   );
   // Only let the built-in command branch run. No path, @-mention, shell or project discovery.
@@ -107,6 +115,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (line !== 0 || !/^\/[a-z]*$/i.test(lines[0] ?? "")) return null;
       const result = await provider.getSuggestions(lines, line, col, { ...opts, force: false });
       // A bare slash opens the catalog. Keep fuzzy ranking for typed commands.
+      if (result && !ws)
+        result.items = result.items.filter(({ value }) =>
+          ["init", "help", "quit", "home"].includes(value),
+        );
       if (result?.prefix === "/") {
         result.items.sort(
           (a, b) => (order.get(a.value) ?? catalog.length) - (order.get(b.value) ?? catalog.length),
@@ -142,7 +154,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     scrollbarThumbStyle: (s) => color.line(s),
   });
   function details() {
-    if (!page || !(page.job || page.items?.length || page.details || page.recent?.length)) return;
+    if (!page || !(page.job || page.items?.length || page.details || page.recent?.length || page.tasks))
+      return;
     page.expanded = !page.expanded;
     scroll.scrollToStart();
     refresh();
@@ -153,12 +166,6 @@ export async function terminal(options: Options, signal: AbortSignal) {
     page = next;
     scroll.scrollToStart();
     refresh();
-  }
-  function temporary() {
-    return t(
-      "예시 보관함은 종료하면 삭제됩니다. 계속 쓸 노트는 /init 폴더 경로로 연결한 뒤 저장하세요.",
-      "Demo changes disappear on exit. Use /init <folder> before saving anything you want to keep.",
-    );
   }
   function home() {
     answers = undefined;
@@ -183,10 +190,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
     return labels[stage] ?? stage;
   }
 
-  function hint(w: number) {
+  function hint() {
+    if (!ws) return t("/init ~/Notes   폴더 선택", "/init ~/Notes   Choose a folder");
     if (answers) return t("답변 입력", "Your answer");
-    if (isDemo && !page)
-      return w < 50 ? t("일주일 뒤 정답률은?", "What was the score?") : (questions[ko ? 0 : 1] ?? "");
+    if (page?.tasks) return t("↑↓ 선택   Enter 편집", "↑↓ choose   Enter edit");
     if (page?.source) return t("/capture 로 원문 저장", "/capture to save this source");
     return t("무엇을 찾을까요?", "Ask a question");
   }
@@ -214,12 +221,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
               .map((s) => p.accent(s)),
           );
         const elapsed = (performance.now() - started) / 1000;
-        const right = isDemo
-          ? page && !menu.length
-            ? t("예시 · 종료 시 삭제", "Demo · discarded on exit")
-            : ""
-          : ws.config.model && !page
-            ? redact(ws.config.model)
+        const folder =
+          ws && !page && !menu.length && !busy
+            ? clipped(
+                redact(basename(ws.vault).normalize("NFC")).replace(/\s+/g, " "),
+                Math.max(4, w - 24),
+              )
             : "";
         if (device.rows >= 10) {
           if (busy) {
@@ -237,19 +244,21 @@ export async function terminal(options: Options, signal: AbortSignal) {
         }
         const empty = !editor.getText();
         const current = editing[1] ?? "";
-        const action =
-          !page && isDemo
-            ? t("Tab 예시", "Tab demo")
-            : page?.items?.length || page?.recent?.length
-              ? page.expanded
-                ? t("번호 ↵", "No. ↵")
-                : t("번호 ↵  ·  Ctrl+O", "No. ↵  ·  Ctrl+O")
-              : !page
-                ? "/"
-                : "";
+        const action = page?.tasks
+          ? t("Ctrl+O 상세", "Ctrl+O details")
+          : page?.items?.length || page?.recent?.length
+            ? page.expanded
+              ? t("1 ↵ 열기", "1 ↵ open")
+              : t("1 ↵ 열기   Ctrl+O 상세", "1 ↵ open   Ctrl+O details")
+            : folder;
         const cue = action && w > visibleWidth(action) + 18 ? p.quiet(action) : "";
+        const available = w - visibleWidth(cue) - 6;
+        const hintText = hint();
+        const shortcuts = t("   / 명령어", "   / commands");
         const placeholder = ends(
-          CURSOR_MARKER + p.quiet(clipped(hint(w), w - visibleWidth(cue) - 6)),
+          CURSOR_MARKER +
+            p.quiet(clipped(hintText, available)) +
+            (folder && visibleWidth(hintText + shortcuts) <= available ? p.mist(shortcuts) : ""),
           cue,
           w - 3,
         );
@@ -258,13 +267,16 @@ export async function terminal(options: Options, signal: AbortSignal) {
         );
         rows.push(...editing.slice(2, divider).map((s) => `   ${s}`));
         if (device.rows >= 10) {
+          const right = !empty || !cue ? folder : "";
           const context = menu.length
             ? t("Tab 완성   Esc 닫기", "Tab complete   Esc close")
-            : page?.expanded
-              ? t("Ctrl+O 접기", "Ctrl+O collapse")
-              : page?.details
-                ? t("Ctrl+O 상세", "Ctrl+O details")
-                : "";
+            : ws?.config.model && !page
+              ? clipped(redact(ws.config.model), Math.max(0, w - visibleWidth(right) - 3))
+              : page?.expanded
+                ? t("Ctrl+O 접기", "Ctrl+O collapse")
+                : page?.details
+                  ? t("Ctrl+O 상세", "Ctrl+O details")
+                  : "";
           rows.push(ends(p.quiet(context), p.quiet(right), w));
         }
         if (device.rows >= 20) rows.push("");
@@ -284,6 +296,14 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (busy) {
         if (matchesKey(data, Key.escape)) busy.abort();
         return;
+      }
+      if (
+        page?.tasks &&
+        !editor.getText() &&
+        [Key.up, Key.down, Key.enter].some((key) => matchesKey(data, key))
+      ) {
+        page.tasks.list.handleInput(data);
+        return refresh();
       }
       if (!answers && matchesKey(data, Key.ctrl("o"))) return details();
       if (matchesKey(data, Key.escape)) {
@@ -314,18 +334,63 @@ export async function terminal(options: Options, signal: AbortSignal) {
         editor.openAutocomplete();
         return refresh();
       }
-      if (matchesKey(data, Key.tab) && !page && !editor.getText() && isDemo) {
-        editor.setText(hint(device.columns - 4));
-        return refresh();
-      }
       message = "";
       editor.handleInput(data);
       refresh();
     },
   };
 
-  async function open(ref: string, s: AbortSignal) {
+  function editQuestion(job: Job) {
+    // A literal /note, /aside or number from a shell question stays an ask.
+    const guard = job.mode !== "ask" || /^(?:\/|\d{1,2}$)/.test(job.query.trim());
+    home();
+    editor.setText((guard ? `/${job.mode} ` : "") + redact(job.query));
+  }
+
+  async function previous(ws: Workspace, s: AbortSignal, which: boolean | string = true) {
+    const { history } = await import("../tasks.ts");
+    const id = typeof which === "string" ? which : undefined;
+    const rows = await history(ws, which === false ? 1 : 20, s, id);
+    s.throwIfAborted();
+    const title = t("최근 작업", "Recent tasks");
+    if (!rows[0])
+      return navigate({
+        title,
+        caption: id
+          ? t("이 폴더에는 해당 작업이 없습니다.", "No matching task in this folder.")
+          : t("아직 작업이 없습니다.", "No tasks yet."),
+      });
+    if (which !== true) return editQuestion(rows[0]);
+    const list = new SelectList(
+      rows.map((r, i) => ({
+        value: String(i),
+        label: `[${i + 1}]  ${redact(r.query).replace(/\s+/g, " ")}`,
+        description: r.status !== "completed" ? r.status : r.mode === "ask" ? undefined : r.mode,
+      })),
+      Math.max(2, Math.min(9, device.rows - 14)),
+      {
+        ...listTheme,
+        renderRow: ({ primary, description, isSelected }) =>
+          (isSelected ? color.accent("› ") + color.ink.bold(primary) : color.quiet(`  ${primary}`)) +
+          color.mist(description ?? ""),
+      },
+      { minPrimaryColumnWidth: 18, maxPrimaryColumnWidth: 56 },
+    );
+    list.onSelect = ({ value }) => {
+      const row = rows[Number(value)];
+      if (row) editQuestion(row);
+    };
+    navigate({ title, tasks: { list, rows } });
+  }
+
+  async function open(ws: Workspace, ref: string, s: AbortSignal) {
     const n = /^\d+$/.test(ref) ? Number(ref) - 1 : undefined;
+    if (page?.tasks && n !== undefined) {
+      const row = page.tasks.rows[n];
+      if (!row)
+        throw new UserError(t("목록에 있는 번호를 입력하세요.", "Enter a number from this list."));
+      return editQuestion(row);
+    }
     const item = n === undefined ? undefined : page?.items?.[n];
     const path = n === undefined ? ref : (item?.path ?? page?.recent?.[n]?.path);
     if (!path)
@@ -371,7 +436,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   }
 
   async function submit(text: string, s: AbortSignal) {
-    if (answers) {
+    if (answers && ws) {
       if (answers.length < interview.length) {
         if (text) interviewText([text]);
         answers.push(text);
@@ -383,7 +448,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         navigate(
           {
             title: t("답변 취향을 저장했습니다.", "Preferences saved"),
-            caption: isDemo ? temporary() : "USER.md · ata preferences --undo",
+            caption: "USER.md · ata preferences --undo",
           },
           false,
         );
@@ -392,7 +457,6 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     text = text.trim();
     if (!text) return;
-    if (/^\d{1,2}$/.test(text)) return open(text, s);
     const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text);
     const cmd = match?.[1]?.toLowerCase() ?? "ask";
     const arg = match ? (match[2] ?? "").trim() : text;
@@ -405,6 +469,18 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (cmd === "help") return navigate(help(t));
     if (cmd === "home") return home();
     if (cmd === "details") return details();
+    if (cmd === "init") {
+      const folder = arg.startsWith("~/") ? join(homedir(), arg.slice(2)) : arg;
+      ws = await initialize({ home: options.home, vault: folder });
+      if (options.local) delete ws.config.model;
+      home();
+      return;
+    }
+    if (!ws)
+      throw new UserError(
+        t("먼저 /init 폴더경로로 노트를 연결하세요.", "Choose a folder with /init <folder>."),
+      );
+    if (/^\d{1,2}$/.test(text)) return open(ws, text, s);
     if (cmd === "recent") {
       stage = t("최근 노트 읽는 중", "Reading recent notes");
       const info = await shelf(ws, s);
@@ -421,15 +497,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const reply = await aside(arg, s, ws.config.limits.seconds);
       return navigate(browserPage(reply, t));
     }
-    if (cmd === "init") {
-      const folder = arg.startsWith("~/") ? join(homedir(), arg.slice(2)) : arg;
-      ws = await initialize({ home: options.home, vault: folder });
-      if (options.local) delete ws.config.model;
-      isDemo = false;
-      home();
-      return;
-    }
-    if (cmd === "read") return open(arg, s);
+    if (cmd === "read") return open(ws, arg, s);
     if (cmd === "search") {
       stage = "Searching Markdown";
       pendingQuestion = arg;
@@ -447,21 +515,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (!items.length) notes.push(t("검색어를 짧게 줄여 보세요.", "Try a shorter search term."));
       return navigate({ title: arg, items, caption, notes });
     }
-    if (cmd === "history") {
-      const { history } = await import("../tasks.ts");
-      const rows = await history(ws, 20, s);
-      const body = rows
-        .map(
-          (r) =>
-            `- **${r.status}** · ${r.mode} · \x60${r.id.slice(0, 18)}\x60\n  ${r.query}${r.usage ? `  ·  ${r.usage.total} tokens  ·  cache ${r.usage.cacheRead}` : ""}`,
-        )
-        .join("\n\n");
-      return navigate({
-        title: t("최근 작업", "Recent tasks"),
-        caption: "/resume <id>",
-        text: body || t("아직 작업이 없습니다.", "No tasks yet."),
-      });
-    }
+    if (cmd === "history") return previous(ws, s);
     if (cmd === "model") {
       if (arg === "off") delete ws.config.model;
       else if (options.local)
@@ -499,7 +553,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         text: [await profileText(ws, "MEMORY.md"), `## ${t("검토 대기", "Pending")}`, body || "—"].join(
           "\n\n",
         ),
-        notes: ["/approve <id>  ·  /reject <id>  ·  /undo", ...(isDemo ? [temporary()] : [])],
+        notes: ["/approve <id>  ·  /reject <id>  ·  /undo"],
       });
     }
     if (cmd === "capture" || cmd === "note") {
@@ -523,7 +577,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         title: receipt.created
           ? t("원문을 보관했습니다.", "Source saved")
           : t("이미 보관한 원문입니다.", "Source already saved"),
-        caption: isDemo ? temporary() : receipt.path,
+        caption: receipt.path,
         text: `${receipt.title}\n\n\x60SHA-256 ${receipt.sha256}\x60`,
         notes: [`/read ${receipt.path}`],
       });
@@ -557,7 +611,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       t("알 수 없는 명령입니다. /help 로 목록을 확인하세요.", "Unknown command. Try /help."),
     );
   }
-  editor.onSubmit = (text) => {
+  function run(text: string, restore?: string | boolean) {
     if (busy || exiting) return;
     if (text && !answers && !/^\/(aside|note|remember|init|approve)\b/i.test(text.trim()))
       editor.addToHistory(redact(text));
@@ -566,12 +620,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
     stage = t("준비 중", "Preparing");
     started = performance.now();
     const timer = setInterval(refresh, process.env.ATA_REDUCED_MOTION === "1" ? 1000 : 125);
-    const run = AbortSignal.any([
+    const request = AbortSignal.any([
       signal,
       busy.signal,
-      AbortSignal.timeout(ws.config.limits.seconds * 1000),
+      AbortSignal.timeout((ws?.config.limits.seconds ?? 90) * 1000),
     ]);
-    current = submit(text, run)
+    current = (ws && restore !== undefined ? previous(ws, request, restore) : submit(text, request))
       .catch((error) => {
         message = explain(error);
         if (ko && message.startsWith("The model returned missing or unknown citations"))
@@ -588,8 +642,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
         current = undefined;
         if (!exiting) refresh();
       });
-  };
+  }
 
+  editor.onSubmit = (text) => run(text);
   const frame = new VStack([
     { component: scroll, basis: 0, grow: 1 },
     { component: composer, shrink: 0 },
@@ -618,11 +673,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
         .then(apply)
         .catch(() => {});
     }
+    if (ws && (options.continue || options.resume)) run("", options.continue ? false : options.resume);
     await done.promise;
     await current;
   } finally {
     signal.removeEventListener("abort", exit);
     ui.stop();
-    await sample?.dispose();
   }
 }

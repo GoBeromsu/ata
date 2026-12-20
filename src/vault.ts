@@ -85,9 +85,11 @@ export function markdown(path: string, bytes: Buffer): Note {
   };
 }
 
+const isMarkdown = (path: string) => /\.(?:md|markdown)$/i.test(path);
+
 export async function readNote(ws: Workspace, path: string): Promise<Note> {
-  if (!relativeName(path) || !/\.md$/i.test(path))
-    throw new UserError("Choose a visible .md file inside the vault.");
+  if (!relativeName(path) || !isMarkdown(path))
+    throw new UserError("Choose a visible .md or .markdown file in this folder.");
   const absolute = resolve(ws.vault, path);
   const canonical = await realpath(absolute).catch(() => undefined);
   if (
@@ -137,10 +139,10 @@ export async function* markdownPaths(ws: Workspace, signal?: AbortSignal) {
   const exclude = (name: string) =>
     name.split(sep).some((part) => part.startsWith(".") || part === "node_modules") ||
     join(ws.vault, name) === ws.home;
-  for await (const name of glob("**/*.[mM][dD]", { cwd: ws.vault, exclude })) {
+  for await (const name of glob("**/*.[mM]*", { cwd: ws.vault, exclude })) {
     signal?.throwIfAborted();
     const path = name.split(sep).join("/");
-    if (relativeName(path)) yield path;
+    if (isMarkdown(path) && relativeName(path)) yield path;
   }
 }
 
@@ -226,13 +228,17 @@ const filler = new Set([
   "했지",
 ]);
 
-export function searchTerms(query: string) {
+export function searchTerms(query: string, context: "topic" | "notes" = "topic") {
   const terms = clean(query)
     .trim()
     .split(/[\p{P}\p{Z}\s]+/u)
     .filter(Boolean)
     .slice(0, 40);
-  const useful = terms.filter((term) => !filler.has(term.toLowerCase()));
+  const useful = terms.filter((term) => {
+    const key = term.toLowerCase();
+    if (context === "notes" && (key === "when" || key === "we")) return false;
+    return !filler.has(key);
+  });
   return (useful.length ? useful : terms).join(" ");
 }
 
@@ -300,7 +306,7 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal) {
     skipped,
     limited,
     search(query: string, limit = ws.config.limits.results): Evidence[] {
-      const terms = searchTerms(query);
+      const terms = searchTerms(query, "notes");
       if (!terms) return [];
       const results = index.search(terms, {
         prefix: (term) => term.length >= 2,
