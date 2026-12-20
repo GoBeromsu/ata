@@ -1,0 +1,74 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { promisify } from "node:util";
+import { fixture } from "./fixture.ts";
+import { provider } from "./provider.ts";
+
+const cli = resolve("src/cli.ts");
+async function invoke(env: NodeJS.ProcessEnv, ...args: string[]) {
+  const result = await promisify(execFile)(process.execPath, [cli, "--json", ...args], {
+    env,
+    timeout: 18000,
+  });
+  assert.equal(result.stderr, "");
+  return JSON.parse(result.stdout);
+}
+
+test("CLI handles a fresh vault, captures, search, answers, custom fields, memory and history", async (t) => {
+  const { env, root } = await fixture(t);
+  env.ATA_HOME = join(root, "fresh");
+  const ws = await invoke(env, "init", join(root, "fresh-vault"));
+  const args = [
+    "capture",
+    "Notes",
+    "--text",
+    "Spacing beats rereading.",
+    "--source",
+    "https://example.org/paper",
+    "--fields",
+    '{"year":2025}',
+  ];
+  const saved = await invoke(env, ...args);
+  assert.ok(saved.created);
+  assert.match(await readFile(join(ws.vault, saved.path), "utf8"), /year: 2025/);
+  assert.equal((await invoke(env, ...args)).created, false);
+  assert.equal((await invoke(env, "provenance", saved.path)).history[0].valid, true);
+  assert.equal((await invoke(env, "search", "spacing")).items[0].path, saved.path);
+  const answer = await invoke(env, "ask", "What beats rereading?");
+  assert.equal(answer.items[0].source, "https://example.org/paper");
+  assert.ok((await invoke(env, "read", saved.path)).text.includes("Spacing beats rereading."));
+  assert.equal((await invoke(env, "history"))[0].id, answer.job.id);
+  const memory = await invoke(env, "memory", "propose", "No filler");
+  await invoke(env, "memory", "approve", memory.id);
+  assert.match((await invoke(env, "memory")).content, /No filler/);
+  assert.doesNotMatch((await invoke(env, "memory", "undo")).content, /No filler/);
+});
+
+test("SIGINT during streaming exits cleanly, then a new process resumes the interrupted job", async (t) => {
+  const { env, ws, behavior, requests } = await provider(t);
+  await invoke(env, "model", ws.config.model ?? "");
+  const started = Promise.withResolvers<void>();
+  behavior.mode = "stall";
+  behavior.onStart = started.resolve;
+  const child = spawn(process.execPath, [cli, "--json", "ask", "retrieval"], { env, timeout: 15000 });
+  let errors = "";
+  child.stderr.on("data", (b) => {
+    errors += b.toString();
+  });
+  const closed = new Promise<number | null>((done) => child.on("close", done));
+  await Promise.race([started.promise, closed]);
+  assert.ok(child.kill("SIGINT"));
+  assert.equal(await closed, 130);
+  assert.match(errors, /Cancelled/);
+  const [interrupted] = await invoke(env, "history");
+  assert.equal(interrupted.status, "interrupted");
+  behavior.mode = "answer";
+  const next = await invoke(env, "resume", interrupted.id);
+  assert.equal(next.job.id, interrupted.id);
+  assert.equal(next.job.attempt, 2);
+  assert.equal(next.job.status, "completed");
+  assert.equal(requests.length, 2);
+});

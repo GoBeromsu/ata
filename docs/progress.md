@@ -27,3 +27,8 @@
 
 - Eighteen tests passed plus two real offline-model questions. Native auth, isolated in-memory synthesis, durable references, abort, same-ID retry, budgets and cache counters exercised. See [evaluation](evaluation.md). Native OAuth with a live account remains untested.
 - Next provide the scoped MCP server, shell and terminal experiences, packaged installation and update pipeline. Keep all subsequent auth and network tests isolated.
+
+## 2026-12-20 · CLI and MCP
+
+- CLI workflows and SDK stdio tools implemented. `npm run verify` passed all 22 tests, including interruption and recovery in separate CLI processes and external MCP tools. The packed artifact still needs testing.
+- Next build the terminal workspace and its demonstration, inspect actual PTY frames, then finish installation, automatic updates and public release.
