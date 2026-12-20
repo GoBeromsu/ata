@@ -60,8 +60,15 @@ test("A live task can be cancelled, cannot be resumed twice, and restarts with i
   controller.abort();
   await rejection;
   assert.equal((await history(ws))[0]?.status, "interrupted");
+  const original = ws.config.model;
   delete ws.config.model;
   behavior.mode = "answer";
+  await assert.rejects(resume(ws, current.id, { signal: AbortSignal.timeout(4000) }), /original model/);
+  ws.config.model = "other/provider";
+  await assert.rejects(resume(ws, current.id, { signal: AbortSignal.timeout(4000) }), /original model/);
+  assert.equal(requests.length, 1);
+  assert.equal((await history(ws))[0]?.attempt, 1);
+  ws.config.model = original;
   const result = await resume(ws, undefined, { signal: AbortSignal.timeout(8000) });
   assert.equal(result.job.id, current.id);
   assert.equal(result.job.attempt, 2);

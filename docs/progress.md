@@ -52,3 +52,8 @@
 
 - Compared GJC, OmO and two Ata builds on an isolated loopback fixture at two widths. [Study and outcomes](research/terminal-study.md), [terminal decisions](adr/0005-terminal-and-aside.md). Home art, stable input, citations, optional details, Korean wrapping and user-initiated Aside shipped in this checkpoint. Thirty-three local tests passed. Fixed a race from an earlier macOS CI run.
 - Next check hosted tests on this revision, finish the public installation and usage guides, and verify the release, attestation and automatic upgrade using disposable prefixes. No personal account checks.
+
+## 2026-12-20 · Provider boundaries
+
+- Hosted verification passed for the reading and Aside changes. A new PTY authenticated a fixture once and reused the grant for two requests. Reproduced and fixed project runtime discovery and a model-free resume calling a previously selected model. [Decision](adr/0006-provider-scope.md). All 35 local tests passed, audit clean.
+- Remaining release gate is the public user guide, then a main run, tag run, independent download and fresh install, followed by an opt-in upgrade from a disposable older version.

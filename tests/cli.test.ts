@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, rename } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
@@ -66,9 +66,35 @@ test("SIGINT during streaming exits cleanly, then a new process resumes the inte
   const [interrupted] = await invoke(env, "history");
   assert.equal(interrupted.status, "interrupted");
   behavior.mode = "answer";
+  await assert.rejects(invoke(env, "--local", "resume", interrupted.id), /original model/);
+  assert.equal(requests.length, 1);
   const next = await invoke(env, "resume", interrupted.id);
   assert.equal(next.job.id, interrupted.id);
   assert.equal(next.job.attempt, 2);
   assert.equal(next.job.status, "completed");
   assert.equal(requests.length, 2);
+});
+
+test("Running inside a vault never selects the vault's Senpi provider or credential store", async (t) => {
+  const { env, ws } = await provider(t);
+  const project = join(ws.vault, ".senpi");
+  await mkdir(project);
+  await rename(env.SENPI_CODING_AGENT_DIR, join(project, "agent"));
+  const { SENPI_CODING_AGENT_DIR: _, PI_CODING_AGENT_DIR: __, ...plain } = env;
+  const list = async () =>
+    JSON.parse(
+      (
+        await promisify(execFile)(process.execPath, [cli, "--json", "models", "fixture"], {
+          cwd: ws.vault,
+          env: plain,
+          timeout: 18000,
+        })
+      ).stdout,
+    );
+  assert.deepEqual(await list(), []);
+  const shared = join(env.HOME, ".senpi", "agent");
+  await mkdir(shared, { recursive: true });
+  for (const name of ["models.json", "auth.json"])
+    await rename(join(project, "agent", name), join(shared, name));
+  assert.deepEqual(await list(), ["fixture/fixture"]);
 });

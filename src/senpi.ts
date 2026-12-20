@@ -1,9 +1,9 @@
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import {
   type AgentSession,
   createAgentSession,
   DefaultResourceLoader,
-  getAgentDir,
   ModelRuntime,
   SessionManager,
   SettingsManager,
@@ -28,7 +28,10 @@ export type Usage = {
 
 type Interaction = Parameters<ModelRuntime["login"]>[2];
 function runtime(signal: AbortSignal, settingsManager?: SettingsManager) {
-  const agentDir = getAgentDir();
+  // Senpi's automatic selector can choose a project-local provider store inside a vault.
+  const agentDir = process.env.SENPI_CODING_AGENT_DIR || join(homedir(), ".senpi", "agent");
+  if (!isAbsolute(agentDir))
+    throw new UserError("Set SENPI_CODING_AGENT_DIR to a trusted absolute path.");
   return ModelRuntime.create({
     authPath: join(agentDir, "auth.json"),
     modelsPath: join(agentDir, "models.json"),

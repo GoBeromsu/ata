@@ -1,0 +1,7 @@
+# 0006 · Require an explicit provider scope
+
+Accepted 2026-12-20 before changing provider selection. The [Senpi selector](https://github.com/code-yeongyu/senpi/blob/0a10ec38/packages/coding-agent/docs/agent-directory-selection.md) intentionally supports project-local configuration. A disposable working directory with a `.senpi/agent` changed `getAgentDir()` from the user store to that project. With a synthetic authenticated provider placed there, `ata models fixture` resolved the project's model. A Markdown vault must not choose the credential store or endpoint.
+
+Use the public `ModelRuntime.create` parameters for agent directory, auth and models. Supply an absolute `SENPI_CODING_AGENT_DIR` if set or Senpi's standard `~/.senpi/agent`. Leave login, refresh, credential storage and model registration in the SDK. Do not discover project stores or implement a second account system.
+
+An interrupted model run on loopback also issued another request when retried with `--local`. The persisted session remembers which model made the request. It cannot infer the operator's current choice. Recheck the original model against the active selection inside the existing attempt lock, before discovery or a new attempt. Refuse a mismatch. Never select another provider automatically or override a model-free launch. An originally model-free job stays model-free. This check covers the identifier, not changes by an operator to credentials or the configured endpoint behind that identifier.

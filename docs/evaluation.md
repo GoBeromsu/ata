@@ -81,3 +81,9 @@ A clean npm prefix on macOS arm64 with Node 24.24.0 and disabled lifecycle scrip
 The revised suite includes [Aside argv, failure, timeout and cancellation](../tests/aside.test.ts) and a terminal test that inspects the next model request, task history and capture boundary. A local copy of the real CLI supplied version and help only. Its authenticated execution and browser cancellation remain unverified. The fixture child was observed exiting.
 
 `npm run verify` passed 33 tests locally on Node 24.24.0 after the changes.
+
+## Sign-in, working directory and resume · 2026-12-20
+
+[Run 50595526222](https://github.com/GoBeromsu/ata/actions/runs/50595526222) passed all three matrix jobs after the terminal changes. Two new regression tests then reproduced an implicit project provider and a model call despite `--local` on resume. After [the scope changes](adr/0006-provider-scope.md), the CLI ignored the project provider and detected the user provider from the same working directory. Model-off and changed-model retries made **zero** further requests. Restoring the selection allowed one retry. The original version of this test had intentionally deleted the selection to check durability, overlooking current consent.
+
+A new [native PTY test](../tests/terminal.test.ts) used the CLI's masked API-key prompt with a freshly generated string, verified it did not appear on screen and authenticated two questions from a second terminal without signing in again. Provider responses were local fixtures. All 35 tests, lint and the production dependency audit passed locally.

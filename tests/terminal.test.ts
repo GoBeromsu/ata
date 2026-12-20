@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { type TestContext, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -259,5 +259,29 @@ else {console.error("PRIVATE_DIAGNOSTIC"); console.log(JSON.stringify({outcome:"
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[0], ["--version"]);
   assert.equal(calls[1].at(-1), "이 페이지 요약");
+  await term.close();
+});
+
+test("One masked login in a PTY authenticates two later turns in a fresh terminal", async (t) => {
+  const f = await provider(t);
+  await unlink(join(f.env.SENPI_CODING_AGENT_DIR, "auth.json"));
+  const login = await launch(t, f, ["login", "fixture", "--api-key"]);
+  await login.see(/API key/i);
+  login.send(f.secret);
+  await wait(100);
+  login.send("\r");
+  const result = await login.pty.waitExit();
+  assert.ok(!login.bytes().includes(f.secret));
+  assert.equal(result.exitCode, 0);
+  assert.match(login.bytes(), /Signed in to fixture/);
+  const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "en"]);
+  await term.see(/Ask a question/);
+  await term.enter("retrieval");
+  await term.see(/Retrieved evidence[\s\S]*No\. ↵/);
+  f.behavior.answer = "Second answer [1]";
+  await term.enter("spaced intervals");
+  await term.see(/Second answer[\s\S]*No\. ↵/);
+  assert.deepEqual(f.authorized, [true, true]);
+  assert.ok(!term.bytes().includes(f.secret));
   await term.close();
 });

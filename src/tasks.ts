@@ -202,6 +202,10 @@ export async function resume(ws: Workspace, id: string | undefined, hooks: Hooks
       if (!previous || previous.status === "completed")
         throw new UserError("Only interrupted or failed work can be retried.");
       const { mode, model, query, attempt } = previous;
+      if (model && model !== ws.config.model)
+        throw new UserError(
+          `Resume requires the original model ${model}. Select it explicitly or start a new local question.`,
+        );
       return execute(
         ws,
         manager,
