@@ -85,3 +85,8 @@
 - Updated the public name, added the long executable name and removed the temporary sample workflow. Start in an ordinary folder with English controls and multilingual questions. [Folder and model scope](adr/0009-folder-and-interface.md), [Bun recheck](adr/0010-bun-recheck.md), [shell](adr/0011-cli-conventions.md) and [search](adr/0012-question-terms.md).
 - [49 tests, package and PTY results](evaluation.md#ataraxia-020-candidate--2026-12-20) passed locally. Updated the English and Korean guides and replaced the screenshots with local fixture runs.
 - Next verify the main and tag matrices, check the public release attestation and file contents, install from the public URL and exercise upgrade paths from 0.1.1. Keep original notes and provider credentials out of all experiments.
+
+## 2026-12-20 · Published 0.2.0
+
+- Verified the [public release](https://github.com/GoBeromsu/ata/releases/tag/v0.2.0) locally after the main and tag matrices passed. [Install, upgrade, MCP and terminal evidence](evaluation.md#public-020--2026-12-20).
+- The next priority is conversation as the primary interface. The 0.2.0 terminal treats ordinary questions as independent searches. Investigate Senpi's session, authentication, side question and selector APIs before changing the surface. Keep Markdown retrieval available on demand, credentials in the SDK and all development on synthetic notes.
