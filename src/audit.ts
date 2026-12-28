@@ -1,4 +1,4 @@
-import { watch } from "node:fs/promises";
+import { watch } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { privateBytes, privateFolder } from "./capture-state.ts";
@@ -112,21 +112,28 @@ export async function watchAudit(
   signal: AbortSignal,
 ) {
   await privateFolder(ws);
-  const stop = new AbortController();
-  const watcher = watch(ws.vault, { recursive: true, signal: AbortSignal.any([signal, stop.signal]) });
+  if (signal.aborted) return;
+  // Keep listening during scans. A directory creation and the first note inside it can arrive together.
+  let changed = Promise.withResolvers<void>();
+  const wake = () => changed.resolve();
+  let failure: Error | undefined;
+  const watcher = watch(ws.vault, { recursive: true }, wake);
+  watcher.on("error", (error) => {
+    failure = error;
+    wake();
+  });
+  signal.addEventListener("abort", wake, { once: true });
   try {
-    const first = watcher.next();
-    const [, event] = await Promise.all([audit(ws, signal).then(report), first]);
-    if (event.done) return;
-    report(await audit(ws, signal));
-    for await (const event of watcher) {
-      if (event.eventType === "rename" || !event.filename || /\.(md|markdown)$/i.test(event.filename))
-        report(await audit(ws, signal));
+    while (!signal.aborted) {
+      await report(await audit(ws, signal));
+      await changed.promise;
+      if (failure) throw failure;
+      changed = Promise.withResolvers<void>();
     }
   } catch (error) {
     if (!signal.aborted) throw error;
   } finally {
-    stop.abort();
-    await watcher.return?.();
+    signal.removeEventListener("abort", wake);
+    watcher.close();
   }
 }

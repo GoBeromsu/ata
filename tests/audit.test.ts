@@ -31,6 +31,36 @@ test("live audit inspects startup and a subsequent uncommitted external write", 
   assert.deepEqual(changes, ["new", "external"]);
 });
 
+test("watcher retains a new directory and subsequent note while the preceding report is busy", async (t) => {
+  const { ws } = await fixture(t);
+  const stop = new AbortController();
+  const dir = join(ws.vault, "Raw");
+  const file = join(dir, "new.md");
+  const changes: string[] = [];
+  let started = false;
+  await watchAudit(
+    ws,
+    async ({ items }) => {
+      if (!started) {
+        started = true;
+        await mkdir(dir);
+        await writeFile(file, "first");
+        return;
+      }
+      const change = items.find((item) => item.path === "Raw/new.md")?.change;
+      if (change === "new") {
+        changes.push(change);
+        await writeFile(file, "outside");
+      } else if (change === "external") {
+        changes.push(change);
+        stop.abort();
+      }
+    },
+    AbortSignal.any([stop.signal, AbortSignal.timeout(8000)]),
+  );
+  assert.deepEqual(changes, ["new", "external"]);
+});
+
 test("startup audit distinguishes malformed, unreadable, excluded and template notes without copying bodies", async (t) => {
   const { ws } = await fixture(t);
   const malformed = "---\nbroken: [\n---\nprivate marker";
