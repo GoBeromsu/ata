@@ -55,13 +55,17 @@ function requireClean(ok: boolean) {
   if (!ok) throw new Unconfirmed("Check Git approval, staging, HEAD and working copy.");
 }
 
-async function hooks(vault: string, git: ReturnType<typeof runner>) {
+async function hooks(vault: string, git: ReturnType<typeof runner>, path: string) {
   const config = git("config", "--list", "-z").toString().split("\0");
   requireClean(
-    !config.some((key) =>
-      /^(core\.(hookspath|fsmonitor)|hook\.|extensions\.worktreeconfig|filter\.)/i.test(key),
-    ),
+    !config.some((key) => /^(core\.(hookspath|fsmonitor)|hook\.|extensions\.worktreeconfig)/i.test(key)),
   );
+  for (const flags of [[], ["--cached"]]) {
+    const attributes = git("check-attr", "-z", ...flags, "--all", "--", path)
+      .toString()
+      .split("\0");
+    for (let i = 1; i < attributes.length; i += 3) requireClean(attributes[i] !== "filter");
+  }
   const dir = join(vault, ".git", "hooks");
   if (!(await statIfPresent(dir))) return;
   requireClean((await lstat(dir)).isDirectory());
@@ -119,7 +123,7 @@ export async function prepareGit(
       parent = join(parent, part);
       requireClean(!(await statIfPresent(join(parent, ".git"))));
     }
-    if (approval.hooks !== true) await hooks(vault, git);
+    if (approval.hooks !== true) await hooks(vault, git, path);
     requireClean(resolve(text("rev-parse", "--show-toplevel")) === vault);
   };
   await permit();

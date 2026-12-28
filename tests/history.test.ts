@@ -198,6 +198,15 @@ async function repository(t: TestContext) {
   return { ws, file, git, approval, hook };
 }
 
+test("Unrelated Git filters do not block notes, but matching filters require approval", async (t) => {
+  const { ws, git, approval } = await repository(t);
+  git("config", "filter.lfs.clean", "false");
+  const proposal = () => previewEdit(ws, name, edited, { allowBody: true, git: approval });
+  assert.equal((await proposal()).kind, "edit");
+  await writeFile(join(ws.vault, ".gitattributes"), "*.md filter=lfs\n");
+  await assert.rejects(proposal(), HeldDraftError);
+});
+
 test("one-note commits for create, edit and restore leave unrelated staging intact", async (t) => {
   const { ws, git, approval } = await repository(t);
   await writeFile(join(ws.vault, "other.md"), "staged");

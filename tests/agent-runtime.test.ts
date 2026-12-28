@@ -15,7 +15,7 @@ import { exclude, saveProject } from "../src/project.ts";
 import { UserError } from "../src/safety.ts";
 import { withScope } from "../src/scope.ts";
 import { approveSkill, listSkills, readSkill, revokeSkill, withSkills } from "../src/skills.ts";
-import { fixture } from "./fixture.ts";
+import { fixture, peerRuntime } from "./fixture.ts";
 import { provider } from "./provider.ts";
 
 const options = () => ({ signal: AbortSignal.timeout(12000) });
@@ -321,7 +321,10 @@ test("An external MCP program is opt-in, read-only, isolated, cancellable and re
   });
   const address = control.address();
   assert.ok(address && typeof address === "object");
-  const program = { command: process.execPath, args: [script, `http://127.0.0.1:${address.port}`] };
+  const program = {
+    command: await peerRuntime(root),
+    args: [script, `http://127.0.0.1:${address.port}`],
+  };
   const { signal } = options();
 
   await assert.rejects(openClient(ws, "peer", { signal }), /Register it first/);

@@ -11,7 +11,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Workspace } from "../src/config.ts";
 import { hash } from "../src/safety.ts";
-import { fixture } from "./fixture.ts";
+import { fixture, peerRuntime } from "./fixture.ts";
 import { provider } from "./provider.ts";
 
 const cli = resolve("src/cli.ts");
@@ -471,7 +471,7 @@ test("External programs and skills stay off until approved locally", async (t) =
   const { ok, refused } = launcher(f.env);
   const script = join(f.root, "peer.mjs");
   await writeFile(script, peer);
-  const program = ["client", "grant", "peer", "--command", process.execPath, "--arg", script];
+  const program = ["client", "grant", "peer", "--command", await peerRuntime(f.root), "--arg", script];
   assert.equal((await ok(...program, "--tool", "lookup")).status, "preview");
   await refused(/Register it first/, "client", "tools", "peer");
   await ok(...program, "--tool", "lookup", "--confirm");

@@ -1,8 +1,17 @@
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { chmod, copyFile, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { initialize } from "../src/config.ts";
+
+export async function peerRuntime(root: string) {
+  if (!((await stat(process.execPath)).mode & 0o022)) return process.execPath;
+  const executable = join(root, "node");
+  await copyFile(process.execPath, executable);
+  await chmod(executable, 0o700);
+  return executable;
+}
+
 export async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "ata-tests-")));
   const cleanup = new AsyncDisposableStack();
