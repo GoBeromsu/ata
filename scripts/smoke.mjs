@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -52,6 +53,15 @@ try {
   );
   assert.equal(run(bin, ["--version"]).trim(), pkg.version);
   assert.equal(run(join(prefix, "bin", "ataraxia"), ["--version"]).trim(), pkg.version);
+  const installed = join(prefix, "lib/node_modules/@goberomsu/ata/node_modules");
+  const parsers = readdirSync(installed, { recursive: true }).filter(
+    (path) => path === "domutils/package.json" || path.endsWith("/domutils/package.json"),
+  );
+  assert.ok(parsers.length);
+  for (const path of parsers) {
+    const { version } = JSON.parse(readFileSync(join(installed, path), "utf8"));
+    assert.equal(version, pkg.overrides.htmlparser2.domutils, `Unexpected ${path}`);
+  }
   const folder = join(root, "plain");
   mkdirSync(folder);
   writeFileSync(join(folder, "Friday.markdown"), "# Schedule\n\nThe launch review is on Friday.");
