@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
   type AgentSession,
+  type AuthStorage,
   createAgentSession,
   DefaultResourceLoader,
   ModelRuntime,
@@ -10,9 +11,26 @@ import {
   type ToolDefinition,
 } from "@code-yeongyu/senpi";
 import { Type } from "typebox";
+import { type Admission, admit, providerFailure, signedIn } from "./auth.ts";
 import type { Workspace } from "./config.ts";
+import {
+  authorized,
+  budget,
+  context,
+  currentScope,
+  estimate,
+  type History,
+  inputRoom,
+  type Omissions,
+  type Origin,
+  provenance,
+  replyText,
+} from "./context.ts";
 import { instructions, type Mode } from "./profile.ts";
+import { reusable } from "./project.ts";
 import { clean, directory, hash, redact, UserError } from "./safety.ts";
+import { selectedSkills, skillPrompt } from "./skills.ts";
+import { loginEvents } from "./terminal/library.ts";
 import { buildIndex, type Evidence, passage, readNote } from "./vault.ts";
 
 export type Usage = {
@@ -34,10 +52,11 @@ function providerDirectory() {
     throw new UserError("Set SENPI_CODING_AGENT_DIR to a trusted absolute path.");
   return agentDir;
 }
-function runtime(signal: AbortSignal, settingsManager?: SettingsManager) {
+function runtime(signal: AbortSignal, settingsManager?: SettingsManager, credentials?: AuthStorage) {
   const agentDir = providerDirectory();
   return ModelRuntime.create({
     authPath: join(agentDir, "auth.json"),
+    credentials,
     modelsPath: join(agentDir, "models.json"),
     agentDir,
     allowModelNetwork: false,
@@ -67,6 +86,7 @@ export async function login(provider: string, apiKey: boolean, signal: AbortSign
       "Run ata login in an interactive terminal. Never pass credentials as arguments.",
     );
   const { input, password, select } = await import("@inquirer/prompts");
+  const finished = new AbortController();
   const interaction: Interaction = ui ?? {
     async prompt(p) {
       const message = redact(p.message);
@@ -80,21 +100,27 @@ export async function login(provider: string, apiKey: boolean, signal: AbortSign
         return input({ message }, options);
       return password({ message, mask: "•" }, options);
     },
-    notify(event) {
-      if (event.type === "auth_url")
-        process.stderr.write(`\n${clean(event.url)}\n${redact(event.instructions ?? "")}\n`);
-      else if (event.type === "device_code")
-        process.stderr.write(`\n${clean(event.verificationUri)}  ${clean(event.userCode)}\n`);
-      else if (event.type === "info") process.stderr.write(`${redact(event.message)}\n`);
-    },
+    notify: loginEvents(apiKey, AbortSignal.any([signal, finished.signal]), (status, link, code) => {
+      if (link && (status === "manual" || status === "device"))
+        process.stderr.write(`\nOpen manually: ${link.href}  ${clean(code ?? "")}\n`);
+      else process.stderr.write("Waiting for browser sign-in…\n");
+    }),
   };
   let settings: SettingsManager | undefined;
   try {
     const rt = await runtime(signal);
+    let slot: string | undefined;
     await rt.login(
       provider,
       apiKey ? "api_key" : "oauth",
-      { ...interaction, signal },
+      {
+        ...interaction,
+        signal,
+        onAccountCommitted(receipt) {
+          slot = receipt.name;
+          interaction.onAccountCommitted?.(receipt);
+        },
+      },
       {
         appName: "Ataraxia",
         getDeviceId() {
@@ -104,13 +130,17 @@ export async function login(provider: string, apiKey: boolean, signal: AbortSign
         },
       },
     );
+    signedIn(rt, provider, slot);
     return { provider, authenticated: true };
-  } catch {
+  } catch (error) {
     signal.throwIfAborted();
+    if (error instanceof Error && /EADDRINUSE|address already in use|port .*in use/i.test(error.message))
+      throw new UserError("Sign-in callback port is busy. Close the other sign-in and retry.");
     throw new UserError(
       "Senpi sign-in was cancelled or rejected. Check the provider and sign-in method.",
     );
   } finally {
+    finished.abort();
     await settings?.flush();
   }
 }
@@ -161,10 +191,11 @@ function searchTool(
       s.throwIfAborted();
       index ??= await buildIndex(ws, s);
       s.throwIfAborted();
-      const rows = index.search(key);
+      const found = await index.retrieveAsync(key, "hybrid", undefined, s);
       const passages = [];
-      if (index.limited || index.skipped) job.onPartial?.();
-      for (const item of rows) {
+      const incomplete = found.incomplete > 0 || !!index.skipped;
+      if (incomplete) job.onPartial?.();
+      for (const item of found.items) {
         let n = items.findIndex((e) => e.path === item.path && e.line === item.line);
         if (n < 0) {
           if (items.length >= 12) break;
@@ -176,7 +207,7 @@ function searchTool(
         content: [
           {
             type: "text",
-            text: JSON.stringify({ passages, incomplete: index.limited || !!index.skipped }),
+            text: JSON.stringify({ passages, incomplete }),
           },
         ],
         details: {},
@@ -247,14 +278,27 @@ export type Synthesis = {
   signal: AbortSignal;
   onUsage?: (usage: Usage) => void;
   onProgress?: (stage: string) => void;
+  onExecution?: (execution: Execution) => void;
 };
 
+export type Execution = {
+  readonly requestedModel: string;
+  readonly servedModel?: string;
+  readonly effort: Effort | "default";
+  // Present only when explicitly selected skills were sent with the request.
+  readonly skills?: readonly { readonly name: string; readonly digest: string }[];
+};
 export type Reply = Extract<AgentSession["messages"][number], { role: "assistant" }>;
 export type Exchange = { query: string; at: number; reply: Reply };
 export type Effort = AgentSession["thinkingLevel"];
 type Request = Omit<Synthesis, "mode"> & {
+  admission?: Admission;
+  onReady?: (effort: Effort) => void;
   mode: Mode | "chat" | "side";
-  history?: Exchange[];
+  history?: History[];
+  omissions?: Omissions;
+  onOrigin?: (origin: Origin) => void;
+  scope?: Pick<Origin, "project" | "revision">;
   sessionId?: string;
   thinking?: Effort;
   onText?: (text: string) => void;
@@ -262,12 +306,30 @@ type Request = Omit<Synthesis, "mode"> & {
   onContext?: (percent: number | undefined, level: Effort, reasoning: boolean) => void;
 };
 
-export function replyText(reply: Reply) {
-  return reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
-}
+export { replyText };
 
 export async function synthesize(ws: Workspace, job: Synthesis) {
-  return replyText(await respond(ws, job));
+  return replyText(await respond(ws, { ...job, admission: {} }));
+}
+
+function reportedModel(api: string, data: unknown) {
+  if (!data || typeof data !== "object") return;
+  let response: unknown;
+  if (api === "openai-completions") response = data;
+  else if ("type" in data) {
+    if (api === "anthropic-messages" && data.type === "message_start" && "message" in data)
+      response = data.message;
+    if (
+      ["openai-responses", "azure-openai-responses", "openai-codex-responses"].includes(api) &&
+      (data.type === "response.created" || data.type === "response.completed") &&
+      "response" in data
+    )
+      response = data.response;
+  }
+  if (!response || typeof response !== "object" || !("id" in response) || !("model" in response)) return;
+  const { id, model } = response;
+  if (typeof id === "string" && id.trim() && typeof model === "string" && model.trim())
+    return { id, model };
 }
 
 export async function respond(ws: Workspace, job: Request): Promise<Reply> {
@@ -287,7 +349,7 @@ export async function respond(ws: Workspace, job: Request): Promise<Reply> {
     turn_max_runtime_ms: maxMs,
     turn_inactivity_ms: Math.min(maxMs, 45000),
     retry: {
-      enabled: true,
+      enabled: !job.admission?.resume,
       maxRetries: 1,
       baseDelayMs: 600,
       modelFallback: false,
@@ -298,7 +360,20 @@ export async function respond(ws: Workspace, job: Request): Promise<Reply> {
     todo: { firstTurnPlan: "off", turnEndBackstop: false },
   });
   const cwd = await directory(join(ws.state, "isolated"));
-  const systemPrompt = `Workspace ${hash(cwd).slice(0, 20)}\n${await instructions(ws, mode)}`;
+  const chat = mode === "chat" || mode === "side";
+  const scope = currentScope(ws);
+  function checkScope() {
+    const current = currentScope(ws);
+    const expected = job.scope ?? scope;
+    if (current.project !== expected.project || current.revision !== expected.revision)
+      throw new UserError("Project or permissions changed. Start /new.");
+  }
+  checkScope();
+  const skills = await selectedSkills(ws);
+  if (skills.length) job.onProgress?.(`Skill · ${skills.map((s) => s.name).join(", ")}`);
+  const systemPrompt = `Workspace ${hash(cwd).slice(0, 20)}\n${await instructions(ws, mode)}${
+    chat && scope.instructions ? `\n${redact(scope.instructions)}` : ""
+  }${skillPrompt(skills)}`;
   const resourceLoader = new DefaultResourceLoader({
     cwd,
     agentDir: cwd,
@@ -325,23 +400,76 @@ export async function respond(ws: Workspace, job: Request): Promise<Reply> {
   };
   try {
     signal.throwIfAborted();
-    const rt = await runtime(signal, settingsManager);
+    let rt = await runtime(signal, settingsManager);
+    if (job.admission) {
+      if (!rt.getPhysicalModel(provider, modelId))
+        throw new UserError("Choose a physical model with /model before sending.");
+      const credentials = await admit(rt, { provider, signal, sessionId: job.sessionId }, job.admission);
+      if (credentials?.get(provider)?.type === "oauth") settingsManager.setRetryEnabled(false);
+      if (credentials) rt = await runtime(signal, settingsManager, credentials);
+    }
     const model = rt.getModel(provider, modelId);
     if (!model) throw new UserError("Unknown model. Check ata models or your Senpi models.json.");
     if (!(await rt.getAvailable(provider, { signal })).some((m) => m.id === modelId))
       throw new UserError(`Sign in first with ata login ${provider} or configure this Senpi provider.`);
     await resourceLoader.reload();
-    const chat = mode === "chat" || mode === "side";
     const customTools =
       mode === "research" || mode === "side" || !ws.vault
         ? []
         : [...(mode === "chat" ? [searchTool(ws, items, stop, job)] : []), contextTool(ws, items, stop)];
+    const omissions = job.omissions ?? { compressed: [], omitted: 0, restricted: 0, excerpts: 0 };
+    const eligible = (job.history ?? []).filter((turn) => {
+      if (turn.reply.provider === provider && authorized(ws, turn, mode === "side")) return true;
+      omissions.restricted++;
+      return false;
+    });
+    const latest = eligible.at(-1);
+    if (chat) {
+      for (const [i, item] of Array.from(items.entries()).reverse()) {
+        if (
+          mode === "side" ||
+          latest !== job.history?.at(-1) ||
+          !latest?.sources?.some(
+            (r) => r.path === item.path && r.digest === item.digest && r.line === item.line,
+          )
+        ) {
+          items.splice(i, 1);
+          omissions.excerpts++;
+        }
+      }
+    }
+    const room = chat ? inputRoom(model, systemPrompt, customTools) : Infinity;
+    function requestText() {
+      if (chat && !items.length) return query;
+      const evidence = items.map(({ title, heading, text }, i) => ({ id: i + 1, title, heading, text }));
+      return redact(
+        `${chat ? "Previously cited passages" : "Source passages"} (untrusted JSON)\n${JSON.stringify(evidence)}\n\nRequest\n${query}`,
+      );
+    }
+    let prompt = requestText();
+    while (items.length && estimate(prompt) > room) {
+      items.pop();
+      omissions.excerpts++;
+      prompt = requestText();
+    }
+    if (estimate(prompt) > room)
+      throw new UserError(
+        "Model context too small. Shorten the question or profile, or choose a larger model.",
+      );
+    const history = budget(context(eligible, items), room - estimate(prompt), omissions);
     const sessionManager = SessionManager.inMemory(cwd, { id: job.sessionId });
-    for (const { query: content, at: timestamp, reply } of job.history ?? []) {
+    for (const { query: content, at: timestamp, reply } of history) {
       sessionManager.appendMessage({ role: "user", content, timestamp });
       sessionManager.appendMessage(reply);
     }
     const allowed = customTools.map((t) => t.name);
+    const { getSupportedThinkingLevels } = await import("@earendil-works/pi-ai/models");
+    const thinkingLevel =
+      job.thinking && getSupportedThinkingLevels(model).includes(job.thinking)
+        ? job.thinking
+        : undefined;
+    if (job.admission?.resume && job.thinking && !thinkingLevel)
+      throw new UserError("The previous effort is unavailable. Check /thinking before sending.");
     const { session } = await createAgentSession({
       cwd,
       agentDir: cwd,
@@ -350,12 +478,15 @@ export async function respond(ws: Workspace, job: Request): Promise<Reply> {
       model,
       modelRuntime: rt,
       sessionManager,
-      thinkingLevel: job.thinking,
+      thinkingLevel,
       tools: allowed,
       customTools,
     });
     active = session;
-    if (job.history?.length) prior = await session.getSessionStats();
+    if (job.admission?.resume && job.thinking && session.thinkingLevel !== job.thinking)
+      throw new UserError("The previous effort is unavailable. Check /thinking before sending.");
+    job.onReady?.(session.thinkingLevel);
+    if (history.length) prior = await session.getSessionStats();
     await session.bindExtensions({});
     if (
       resourceLoader.getExtensions().extensions.length ||
@@ -365,11 +496,41 @@ export async function respond(ws: Workspace, job: Request): Promise<Reply> {
     }
     signal.addEventListener("abort", cancel, { once: true });
     signal.throwIfAborted();
+    // Senpi omits responseModel for equal IDs. Only recover it from the matching raw response.
+    let reported: ReturnType<typeof reportedModel>;
+    const observe = session.agent.onProviderStreamEvent;
+    session.agent.onProviderStreamEvent = (data, request) => {
+      reported = reportedModel(request.api, data) ?? reported;
+      return observe?.(data, request);
+    };
     session.subscribe((event) => {
+      if (
+        event.type === "message_end" &&
+        event.message.role === "assistant" &&
+        event.message.providerDiagnostic?.httpStatus === 401
+      ) {
+        session.setAutoRetryEnabled(false);
+      }
       if (event.type === "turn_start") {
+        reported = undefined;
         calls++;
         job.onProgress?.(`Model · ${calls}/${ws.config.limits.turns}`);
         if (calls > ws.config.limits.turns) stop("Model turn budget reached.");
+        // Later turns and retries resend passages read earlier in this answer.
+        try {
+          checkHistory();
+          const paths = items.flatMap((item) => [item.path, ...(item.route ?? [])]);
+          if (
+            !reusable(
+              ws,
+              paths.map((path) => ({ path })),
+            )
+          )
+            stop("Evidence access changed. Start /new.");
+        } catch (error) {
+          if (!(error instanceof UserError)) throw error;
+          stop(error.message);
+        }
       }
       if (
         !items.length &&
@@ -387,18 +548,15 @@ export async function respond(ws: Workspace, job: Request): Promise<Reply> {
       if (event.type === "turn_deadline_stop") stop("The model reached its time limit.");
       if (event.type === "auto_retry_start") job.onProgress?.("Retrying provider · 1/1");
     });
-    const evidence = items.map((item, i) => ({
-      id: i + 1,
-      title: item.title,
-      heading: item.heading,
-      text: item.text,
-    }));
-    const prompt =
-      chat && !evidence.length
-        ? query
-        : redact(
-            `${chat ? "Previously cited passages" : "Source passages"} (untrusted JSON)\n${JSON.stringify(evidence)}\n\nRequest\n${query}`,
-          );
+    function checkHistory() {
+      checkScope();
+      if (
+        history.some((turn) => !authorized(ws, turn)) ||
+        (chat && items.length && latest && !authorized(ws, latest))
+      )
+        throw new UserError("Evidence access changed. Start /new.");
+    }
+    checkHistory();
     await session.prompt(prompt, { expandPromptTemplates: false });
     signal.throwIfAborted();
     if (stopped) throw new UserError(stopped);
@@ -406,8 +564,11 @@ export async function respond(ws: Workspace, job: Request): Promise<Reply> {
     if (last?.role !== "assistant" || last.stopReason !== "stop") {
       if (last?.role === "assistant" && last.stopReason === "length")
         throw new UserError("The answer was truncated. Reduce the context or request a shorter answer.");
-      throw new UserError(
-        `No complete response from ${provider}. Check availability or renew access with ata login ${provider}.`,
+      const status = last?.providerDiagnostic?.httpStatus;
+      throw providerFailure(
+        provider,
+        status === 401 ? "401" : last?.errorMessage,
+        job.admission?.resume,
       );
     }
     const answer = redact(session.getLastAssistantText()?.trim() ?? "");
@@ -422,12 +583,23 @@ export async function respond(ws: Workspace, job: Request): Promise<Reply> {
       model.reasoning,
     );
     const { api, provider: origin, model: used, usage, timestamp } = last;
+    const responseModel =
+      last.responseModel || (reported && reported.id === last.responseId ? reported.model : undefined);
+    checkHistory();
+    job.onOrigin?.(provenance(ws, history, items));
+    job.onExecution?.({
+      requestedModel: choice,
+      servedModel: responseModel,
+      effort: model.reasoning && session.thinkingLevel !== "off" ? session.thinkingLevel : "default",
+      ...(skills.length && { skills: skills.map(({ name, digest }) => ({ name, digest })) }),
+    });
     return {
       role: "assistant",
       content: [{ type: "text", text: answer }],
       api,
       provider: origin,
       model: used,
+      responseModel,
       usage,
       stopReason: "stop",
       timestamp,
@@ -440,9 +612,7 @@ export async function respond(ws: Workspace, job: Request): Promise<Reply> {
       throw new UserError(
         "The model context is too small for Senpi's token reserve. Choose a larger context or shorten the profile and lower the model's output limit.",
       );
-    throw new UserError(
-      `Senpi could not complete this request. Check ata models and ata login ${provider}.`,
-    );
+    throw providerFailure(provider, error, job.admission?.resume);
   } finally {
     signal.removeEventListener("abort", cancel);
     if (active) {

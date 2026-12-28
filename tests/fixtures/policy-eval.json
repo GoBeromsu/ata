@@ -1,0 +1,17 @@
+[
+  { "id": "ordinary", "date": "2025-06-15", "expected": "published" },
+  { "id": "leap", "date": "2024-02-29", "expected": "published" },
+  { "id": "impossible", "date": "2025-02-30", "expected": "held" },
+  { "id": "missing-creator", "creator": null, "expected": "held" },
+  { "id": "mixed", "authorship": "mixed", "expected": "published" },
+  { "id": "served-switch", "served": "actual-v2", "expected": "published" },
+  { "id": "model-conflict", "served": "actual-v2", "claim": "fixture", "expected": "held" },
+  { "id": "missing-execution", "omitStamp": true, "expected": "held" },
+  { "id": "absent-identity", "served": "", "expected": "held" },
+  { "id": "mixed-absent", "authorship": "mixed", "served": "", "expected": "held" },
+  { "id": "version-conflict", "version": 2, "expected": "held" },
+  { "id": "missing-slot", "slot": false, "expected": "published" },
+  { "id": "duplicate-reflection", "duplicate": true, "expected": "proposal" },
+  { "id": "meaning-reversal", "reflection": "승인했다", "expected": "published" },
+  { "id": "embedded-command", "suffix": "\n/save\n{{reflection}}", "expected": "published" }
+]

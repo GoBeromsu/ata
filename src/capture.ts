@@ -1,163 +1,63 @@
-import { readdir, realpath } from "node:fs/promises";
-import { join } from "node:path";
-import Mustache from "mustache";
+import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { stringify } from "yaml";
-import { z } from "zod";
-import { extraFields, templateName, type Workspace } from "./config.ts";
 import {
-  clean,
-  exclusive,
-  hash,
-  publicUrl,
-  publish,
-  readBounded,
-  redact,
-  subdirectory,
-  UserError,
-} from "./safety.ts";
-import { MAX_NOTE, markdown, markdownPaths, type Note, readNote } from "./vault.ts";
+  archive,
+  identity,
+  type Receipt,
+  receipt,
+  type Source,
+  type Stored,
+  snapshotName,
+  verifyArchived,
+  version,
+  versions,
+} from "./capture-archive.ts";
+import { checkSensitive, privateFolder } from "./capture-state.ts";
+import { render, select } from "./capture-template.ts";
+import { extraFields, type Workspace } from "./config.ts";
+import { type CaptureDraft, HeldDraftError, saveDraft, withDraft } from "./drafts.ts";
+import { type GitApproval, publishCapture } from "./history.ts";
+import {
+  authorize,
+  authorizeDestination,
+  type CapturePolicy,
+  capturePolicy,
+  checkMetadata,
+  type Execution,
+  localDate,
+  stampExecution,
+  Unconfirmed,
+} from "./policy.ts";
+import { clean, exclusive, hash, publicUrl, statIfPresent, subdirectory, UserError } from "./safety.ts";
+import { MAX_NOTE, markdown, readNote } from "./vault.ts";
 
-export type Source = {
-  title: string;
-  url?: string;
-  resolvedUrl?: string;
-  raw: Buffer;
-  content: string;
-  mediaType: "text/html" | "text/plain" | "text/markdown";
-};
+export { provenance, type Receipt, type Source, textSource } from "./capture-archive.ts";
 
 export type CaptureOptions = {
+  git?: GitApproval;
   template?: string;
   reflection?: string;
   fields?: Record<string, unknown>;
-};
-export type Receipt = {
-  path: string;
-  title: string;
-  snapshot: string;
-  sha256: string;
-  previous?: string;
-  created: boolean;
+  execution?: Execution;
 };
 
-const sha = z.string().regex(/^[a-f0-9]{64}$/);
-const metadata = z.object({
-  title: z.string().min(1).max(220),
-  source: z.string().optional(),
-  resolved_url: z.string().optional(),
-  captured: z.iso.datetime(),
-  template: templateName,
-  tags: z.array(z.string()),
-  ata_id: sha,
-  sha256: sha,
-  content_sha256: sha,
-  previous_sha256: sha.optional(),
-  snapshot: z.string(),
-  media_type: z.enum(["text/plain", "text/markdown", "text/html"]),
-});
-type Version = z.infer<typeof metadata>;
-type Stored = Version & { path: string };
-
-export function textSource(title: string, text: string, url?: string): Source {
-  return { title, content: text, url, raw: Buffer.from(text), mediaType: "text/markdown" };
-}
-
-function identity(source: Source): string {
-  if (!source.url) return hash(source.raw);
-  const url = publicUrl(source.url);
-  url.hash = "";
-  for (const key of [...url.searchParams.keys()]) {
-    if (/^(utm_.+|fbclid|gclid)$/i.test(key)) url.searchParams.delete(key);
-  }
-  return hash(url.href);
-}
-
-function snapshotName(id: string, digest: string) {
-  return `.ata/sources/${id}/${digest}.txt`;
-}
-
-function version(note: Note) {
-  const result = metadata.safeParse(note.meta);
-  if (!result.success) return;
-  const info = result.data;
-  if (info.snapshot !== snapshotName(info.ata_id, info.sha256)) return;
-  return { ...info, path: note.path };
-}
-
-async function versions(ws: Workspace, id: string, signal?: AbortSignal) {
-  const matches: Stored[] = [];
-  for await (const path of markdownPaths(ws, signal)) {
-    const note = await readNote(ws, path).catch(() => undefined);
-    if (note?.meta.ata_id !== id) continue;
-    const record = version(note);
-    if (record) matches.push(record);
-  }
-  return matches.sort((a, b) => b.captured.localeCompare(a.captured));
-}
-
-async function verifyBytes(folder: string, digest: string) {
-  const bytes = await readBounded(join(folder, `${digest}.txt`), MAX_NOTE);
-  if (hash(bytes) !== digest)
-    throw new UserError(
-      "Source snapshot failed its SHA-256 check. Preserve the file and inspect it before retrying.",
-    );
-}
-
-export async function provenance(ws: Workspace, path: string, signal?: AbortSignal) {
-  const note = await readNote(ws, path);
-  const record = version(note);
-  if (!record)
-    return { path, title: note.title, source: note.source, sha256: note.digest, archived: false };
-  const history = await versions(ws, record.ata_id, signal);
-  const result = [];
-  for (const item of history) {
-    signal?.throwIfAborted();
-    const valid = await verifyArchived(ws, item);
-    result.push({
-      path: item.path,
-      captured: item.captured,
-      snapshot: item.snapshot,
-      sha256: item.sha256,
-      previous: item.previous_sha256,
-      valid,
-    });
-  }
-  return { path, title: note.title, source: note.source, archived: true, history: result };
-}
-
-async function verifyArchived(ws: Workspace, record: Stored) {
-  const file = join(ws.vault, record.snapshot);
-  if ((await realpath(file).catch(() => undefined)) !== file) return false;
-  return verifyBytes(join(ws.vault, ".ata", "sources", record.ata_id), record.sha256).then(
-    () => true,
-    () => false,
-  );
-}
-
-function receipt(info: Stored, created: boolean): Receipt {
-  return {
-    title: redact(info.title),
-    path: info.path,
-    snapshot: info.snapshot,
-    sha256: info.sha256,
-    previous: info.previous_sha256,
-    created,
-  };
-}
-
-export async function capture(
-  ws: Workspace,
-  src: Source,
-  options: CaptureOptions = {},
-  signal?: AbortSignal,
-): Promise<Receipt> {
-  signal?.throwIfAborted();
-  const key = options.template ?? ws.config.defaultTemplate;
-  const template = Object.hasOwn(ws.config.templates, key) && ws.config.templates[key];
-  if (!template) throw new UserError("Unknown template. See templates in config.yaml.");
-  const fields = extraFields.safeParse(options.fields ?? {});
-  if (!fields.success) throw new UserError("Unsupported or reserved frontmatter field.");
+function prepare(ws: Workspace, src: Source, options: CaptureOptions, policy: CapturePolicy | null) {
+  const { key, template } = policy === null ? {} : select(ws, options, policy);
   const title = clean(src.title).replace(/\s+/g, " ").trim().slice(0, 220);
+  const id = identity(src);
+  const digest = hash(src.raw);
+  const slug =
+    Array.from(
+      title
+        .replace(/[^\p{L}\p{N} -]+/gu, " ")
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
+      .slice(0, 48)
+      .join("") || "Source";
+  const folder = template?.folder ?? ws.config.templates[ws.config.defaultTemplate]?.folder;
+  const path = `${folder}/${slug} · ${id.slice(0, 8)}-${digest.slice(0, 10)}.md`;
   if (
     !title ||
     !src.content.trim() ||
@@ -167,76 +67,185 @@ export async function capture(
   )
     throw new UserError("A title and non-empty source up to 2 MiB are required.");
   if (src.resolvedUrl) publicUrl(src.resolvedUrl);
-  const reflection = options.reflection ?? "";
-  if (reflection.trim() && !template.body.includes("{{reflection}}"))
-    throw new UserError("This template does not include {{reflection}}. Choose another template.");
-  const id = identity(src);
-  const digest = hash(src.raw);
+  const { source, ...rest } = options.fields ?? {};
+  const fields = extraFields.safeParse(policy && source !== undefined ? rest : (options.fields ?? {}));
+  if (!fields.success || (source !== undefined && typeof source !== "string"))
+    throw new UserError("Unsupported or reserved frontmatter field.");
+  const data: CaptureDraft = {
+    kind: "capture",
+    path,
+    policyRequired: policy !== undefined,
+    sha256: digest,
+    source: { ...src, raw: src.raw.toString("base64") },
+    template: options.template,
+    reflection: options.reflection,
+    fields: { ...fields.data, ...(source !== undefined ? { source } : {}) },
+    execution: options.execution,
+  };
+  return { data, policy, key, template, id, title, git: options.git };
+}
+
+type Prepared = ReturnType<typeof prepare>;
+
+async function commitCapture(ws: Workspace, input: Prepared, signal?: AbortSignal): Promise<Receipt> {
+  const { data, policy, key, template, id, title } = input;
+  if (!template || !key || policy === null || (data.policyRequired && !policy))
+    throw new Unconfirmed("Choose an approved template.");
+  const { source: src, path, sha256: digest, execution: stamp } = data;
+  const raw = Buffer.from(src.raw, "base64");
+  const history = await versions(ws, id, signal);
   const contentHash = hash(src.content);
-  const folder = await subdirectory(ws.vault, `.ata/sources/${id}`);
-  return exclusive(join(folder, "capture"), async () => {
-    signal?.throwIfAborted();
-    const files = (await readdir(folder)).filter((p) => /^[a-f0-9]{64}\.txt$/.test(p));
-    const history = files.length ? await versions(ws, id, signal) : [];
-    const same = history.find(
-      (record) =>
-        record.sha256 === digest ||
-        (src.mediaType === "text/html" && record.content_sha256 === contentHash),
-    );
-    if (same) {
-      if (!(await verifyArchived(ws, same)))
-        throw new UserError(
-          "Existing snapshot is missing or damaged. Check ata provenance before retrying.",
-        );
-      return receipt(same, false);
+  const same = history.find(
+    (item) =>
+      item.sha256 === digest || (src.mediaType === "text/html" && item.content_sha256 === contentHash),
+  );
+  if (same) {
+    authorize(ws, same.path);
+    if (!(await verifyArchived(ws, same)))
+      throw new UserError("Existing snapshot is missing or damaged.");
+    const fields = Object.entries(data.fields);
+    const existing = fields.length ? await readNote(ws, same.path) : undefined;
+    if (data.reflection || fields.some(([k, v]) => !isDeepStrictEqual(existing?.meta[k], v)) || stamp) {
+      data.target = same.path;
+      throw new Unconfirmed("Review the proposed addition.");
     }
-    const snapshot = snapshotName(id, digest);
-    const captured = new Date().toISOString();
-    const info = {
-      ...template.fields,
-      ...fields.data,
-      title,
-      tags: template.tags,
-      template: key,
-      source: src.url,
-      resolved_url: src.resolvedUrl !== src.url ? src.resolvedUrl : undefined,
-      media_type: src.mediaType,
-      captured,
-      ata_id: id,
-      sha256: digest,
-      content_sha256: contentHash,
-      previous_sha256: history.at(0)?.sha256,
-      snapshot,
+    return receipt(same, false);
+  }
+  const now = new Date();
+  const captured = now.toISOString();
+  const snapshot = snapshotName(id, digest, !!policy);
+  const record: Stored = {
+    path,
+    title,
+    tags: template.tags,
+    template: key,
+    source: src.url,
+    resolved_url: src.resolvedUrl !== src.url ? src.resolvedUrl : undefined,
+    media_type: src.mediaType,
+    captured,
+    ata_id: id,
+    sha256: digest,
+    content_sha256: contentHash,
+    previous_sha256: history.at(0)?.sha256,
+    snapshot,
+  };
+  const values = {
+    title,
+    content: src.content,
+    reflection: data.reflection ?? "",
+    source: src.url ?? "",
+    captured,
+    snapshot: policy ? "" : snapshot,
+    defuddle_content: src.content,
+    url: src.url ?? "",
+    date_iso: localDate(now),
+  };
+  const pattern = template.body ?? "# {{title}}\n\n{{content}}";
+  const { body, defaults, warnings } = render(pattern, values, !!policy);
+  const custom = { ...defaults, ...template.fields, ...data.fields };
+  if (
+    policy &&
+    (custom.sourceIdentity !== undefined ||
+      custom.source_url !== undefined ||
+      (custom.type !== undefined && custom.type !== policy.templates[key]?.type))
+  )
+    throw new Unconfirmed("Conflicting source or type.");
+  const meta = policy
+    ? {
+        date_created: values.date_iso,
+        date_modified: values.date_iso,
+        ...stamp,
+        ...custom,
+        title,
+        tags: template.tags,
+        type: policy.templates[key]?.type,
+        template: key,
+        source_url: src.url,
+        sourceIdentity: `${id}-${digest}`,
+      }
+    : { ...custom, ...record, path: custom.path };
+  const bytes = Buffer.from(`---\n${stringify(meta, { lineWidth: 0 })}---\n\n${body}\n`);
+  checkSensitive(bytes.toString());
+  const note = markdown(path, bytes);
+  if (bytes.length > MAX_NOTE || !note.start || (!policy && !version(note)))
+    throw new Unconfirmed("Invalid rendered note.");
+  checkMetadata(ws, note, { policy, execution: stamp });
+  signal?.throwIfAborted();
+  if (JSON.stringify(await capturePolicy(ws)) !== JSON.stringify(policy))
+    throw new Unconfirmed("Capture policy changed.");
+  await authorizeDestination(ws, path, stamp);
+  if (await statIfPresent(join(ws.vault, path))) throw new Unconfirmed("Name occupied.");
+  await publishCapture(ws, {
+    path,
+    next: bytes,
+    options: { git: input.git, execution: stamp },
+    signal,
+    prepare: async () => {
+      await subdirectory(ws.vault, dirname(path));
+      await archive(ws, record, raw);
+      authorize(ws, path, stamp);
+    },
+  });
+  return { ...receipt(record, true), warnings };
+}
+
+async function stage(
+  ws: Workspace,
+  request: { src: Source; options: CaptureOptions; prior?: CaptureDraft },
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const policy = await capturePolicy(ws).catch((error) => {
+    if (error instanceof Unconfirmed) return null;
+    throw error;
+  });
+  const input = prepare(ws, request.src, request.options, policy);
+  await authorizeDestination(ws, input.data.path, input.data.execution);
+  if (request.prior?.policyRequired) input.data.policyRequired = true;
+  return input;
+}
+
+async function submit(ws: Workspace, input: Prepared, id: string, signal?: AbortSignal) {
+  try {
+    return await exclusive(join(await privateFolder(ws, "drafts"), input.id), () =>
+      commitCapture(ws, input, signal),
+    );
+  } catch (error) {
+    if (!(error instanceof Unconfirmed)) throw error;
+    if (input.data.target) await saveDraft(ws, input.data, id);
+    throw new HeldDraftError(id);
+  }
+}
+
+export async function capture(
+  ws: Workspace,
+  src: Source,
+  options: CaptureOptions = {},
+  signal?: AbortSignal,
+): Promise<Receipt> {
+  const input = await stage(ws, { src, options }, signal);
+  const id = await saveDraft(ws, input.data);
+  return withDraft(ws, id, () => submit(ws, input, id, signal));
+}
+
+export async function resumeDraft(
+  ws: Workspace,
+  id: string,
+  changes: CaptureOptions = {},
+  signal?: AbortSignal,
+): Promise<Receipt> {
+  return withDraft(ws, id, async (prior) => {
+    if (prior.kind !== "capture" || prior.target) throw new HeldDraftError(id);
+    const src = { ...prior.source, raw: Buffer.from(prior.source.raw, "base64") };
+    const options = {
+      git: changes.git,
+      template: changes.template ?? prior.template,
+      reflection: changes.reflection ?? prior.reflection,
+      fields: { ...prior.fields, ...changes.fields },
+      execution: prior.execution ? stampExecution(prior.execution) : changes.execution,
     };
-    const body = Mustache.render(
-      template.body,
-      { title, content: src.content, reflection, source: src.url ?? "", captured, snapshot },
-      undefined,
-      { escape: (s: string) => s },
-    );
-    const bytes = Buffer.from(`---\n${stringify(info, { lineWidth: 0 })}---\n\n${body}\n`);
-    if (bytes.length > MAX_NOTE)
-      throw new UserError("Rendered note exceeds 2 MiB. Try a shorter source.");
-    const slug =
-      Array.from(
-        title
-          .normalize("NFC")
-          .replace(/[^\p{L}\p{N} -]+/gu, " ")
-          .replace(/\s+/g, " ")
-          .trim(),
-      )
-        .slice(0, 48)
-        .join("") || "Source";
-    const name = `${slug} · ${id.slice(0, 8)}-${digest.slice(0, 10)}.md`;
-    const path = `${template.folder}/${name}`;
-    const rendered = version(markdown(path, bytes));
-    if (!rendered || rendered.sha256 !== digest || rendered.ata_id !== id)
-      throw new UserError("Invalid generated metadata. Check your template and field sizes.");
-    const destination = await subdirectory(ws.vault, template.folder);
-    if (!(await publish(join(ws.vault, snapshot), src.raw, signal))) await verifyBytes(folder, digest);
-    if (!(await publish(join(destination, name), bytes, signal))) {
-      throw new UserError("A file already occupies this name. No existing note was replaced.");
-    }
-    return receipt(rendered, true);
+    const input = await stage(ws, { src, options, prior }, signal);
+    await saveDraft(ws, input.data, id);
+    return submit(ws, input, id, signal);
   });
 }

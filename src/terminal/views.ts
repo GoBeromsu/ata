@@ -7,10 +7,15 @@ import {
 } from "@earendil-works/pi-tui";
 import wrap from "wrap-ansi";
 import { type AsideResult, asideDocs } from "../aside.ts";
-import type { Source } from "../capture.ts";
+import type { AuditItem, AuditReport } from "../audit.ts";
+import type { Receipt, Source } from "../capture.ts";
 import type { Chat } from "../chat.ts";
+import type { Difference, DraftDetail, draftList, Failure, openSearch } from "../commands.ts";
+import type { ChangePreview, HistoryEntry } from "../history.ts";
 import { interview } from "../profile.ts";
+import type { Project } from "../project.ts";
 import { redact } from "../safety.ts";
+import type { SavePreview } from "../save-turn.ts";
 import type { Job } from "../tasks.ts";
 import type { Evidence } from "../vault.ts";
 import { citation } from "../vault.ts";
@@ -25,6 +30,7 @@ import {
   type Translate,
 } from "./design.ts";
 
+export type Block = { label: string; lines: string[]; mark?: "-" | "+" };
 export type Page = {
   title: string;
   caption?: string;
@@ -37,6 +43,12 @@ export type Page = {
   expanded?: boolean;
   source?: Source;
   notes?: string[];
+  warning?: string;
+  // Text shown as written under its own label, never rendered as Markdown.
+  blocks?: Block[];
+  rows?: { label: string; detail?: string }[];
+  // One command per row. Entering a row number runs it.
+  select?: string[];
 };
 
 export function commands(t: Translate): SlashCommand[] {
@@ -58,6 +70,16 @@ export function commands(t: Translate): SlashCommand[] {
     ["compose", "request", "근거를 인용한 초안", "Draft from evidence"],
     ["verify", "claim", "주장을 원문과 대조", "Check a claim"],
     ["note", "title | text", "원문을 새 노트로 저장", "Save a text source"],
+    ["save", "", "답변 저장 미리보기", "Preview saving an answer"],
+    ["project", "", "프로젝트 선택·만들기", "Choose or create a project"],
+    ["pin", "", "노트를 근거로 고정", "Pin a note as evidence"],
+    ["exclude", "", "프로젝트에서 제외", "Hide a note or folder"],
+    ["style", "", "내 문체 예문 지정", "Approve a style example"],
+    ["drafts", "", "보류한 초안 보기·발행", "Review and publish held drafts"],
+    ["edit", "note", "노트 수정 미리보기", "Preview a note edit"],
+    ["versions", "", "ata가 바꾼 이력", "Changes ata made"],
+    ["restore", "number or ID", "노트 변경 되돌리기 미리보기", "Preview undoing a note change"],
+    ["audit", "", "ata 밖에서 바뀐 노트 점검", "Check edits made outside ata"],
     ["details", "", "출처와 사용량 펼치기", "Toggle source details"],
     ["history", "", "이전 질문과 사용량", "Review earlier lookups"],
     ["resume", "", "중단한 답변이나 대화 이어가기", "Retry an interruption or resume a chat"],
@@ -66,7 +88,7 @@ export function commands(t: Translate): SlashCommand[] {
     ["memory", "", "저장한 기억과 제안 검토", "Review approved and pending memory"],
     ["approve", "id", "제안한 기억 승인", "Approve one proposal"],
     ["reject", "id", "제안한 기억 거절", "Reject one proposal"],
-    ["undo", "", "마지막 기억 승인 취소", "Undo an approval"],
+    ["undo", "", "마지막 기억 승인 취소", "Undo a memory approval"],
     ["init", "folder", "기본 폴더 선택", "Choose a default folder"],
     ["home", "", "처음 화면으로", "Return home"],
     ["help", "", "명령어와 단축키", "Commands and shortcuts"],
@@ -78,6 +100,97 @@ export function commands(t: Translate): SlashCommand[] {
     argumentHint: hint || undefined,
     requiresArguments: !!hint,
   }));
+}
+
+const groups = [
+  [
+    "대화",
+    "Conversation",
+    [
+      "login",
+      "model",
+      "thinking",
+      "btw",
+      "new",
+      "sessions",
+      "resume",
+      "details",
+      "home",
+      "help",
+      "quit",
+    ],
+  ],
+  [
+    "찾기와 쓰기",
+    "Find and draft",
+    ["ask", "search", "read", "open", "recent", "compose", "verify", "research", "aside", "history"],
+  ],
+  ["프로젝트와 문체", "Projects and style", ["project", "pin", "exclude", "style"]],
+  [
+    "저장과 되돌리기",
+    "Save and restore",
+    ["save", "capture", "note", "drafts", "edit", "versions", "restore", "audit"],
+  ],
+  [
+    "기억과 설정",
+    "Memory and setup",
+    ["interview", "remember", "memory", "approve", "reject", "undo", "init"],
+  ],
+] as const;
+const examples = [
+  [
+    "/project create alpha | Work",
+    "프로젝트 만들기. 전환은 /project alpha, 해제는 /project off",
+    "Create a project. Switch with /project alpha, leave with /project off",
+  ],
+  ["/pin 2", "목록 2번을 근거로 고정. 지울 때는 --remove", "Pin item 2 as evidence. Undo with --remove"],
+  ["/exclude Work/Private", "노트나 폴더를 프로젝트에서 제외", "Hide a note or folder from the project"],
+  ["/style 1", "목록 1번 구절을 내 문체 예문으로 지정", "Approve passage 1 as a style example"],
+  [
+    "/search --mode graph harbor",
+    "lexical · semantic · graph · hybrid",
+    "lexical · semantic · graph · hybrid",
+  ],
+  [
+    "/save",
+    "보이는 답변이나 /compose 결과의 저장 미리보기",
+    "Preview saving the visible answer or /compose result",
+  ],
+  [
+    "/edit Note.md --file new.md",
+    "파일의 새 전체 내용으로 수정 미리보기",
+    "Preview an edit from a complete new file",
+  ],
+  [
+    "/edit Note.md | ...",
+    "입력한 새 전체 내용으로 수정 미리보기",
+    "Preview an edit from the complete text you enter",
+  ],
+  ["/versions", "번호를 입력하면 되돌리기 미리보기", "Enter a number to preview undoing it"],
+  [
+    '/drafts recover 1 --fields {"status":"new"}',
+    "보류한 초안에 속성을 채워 발행 미리보기",
+    "Preview publishing a held draft with added properties",
+  ],
+] as const;
+
+function sections(t: Translate) {
+  const all = commands(t);
+  const line = (c: SlashCommand) =>
+    `- \x60/${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ""}\x60  ${c.description}`;
+  const grouped = new Set<string>(groups.flatMap(([, , names]) => names));
+  const other = all.filter((c) => !grouped.has(c.name));
+  return [
+    ...groups.flatMap(([ko, en, names]) => [
+      "",
+      `## ${t(ko, en)}`,
+      ...names.flatMap((name) => all.filter((c) => c.name === name).map(line)),
+    ]),
+    ...(other.length ? ["", `## ${t("그 밖에", "Other")}`, ...other.map(line)] : []),
+    "",
+    `## ${t("예시", "Examples")}`,
+    ...examples.map(([usage, ko, en]) => `- \x60${usage}\x60  ${t(ko, en)}`),
+  ];
 }
 
 export function help(t: Translate): Page {
@@ -97,10 +210,15 @@ export function help(t: Translate): Page {
         "웹 문서를 열고 /capture 를 입력해야 저장됩니다.",
         "Open an article, then use /capture to save it.",
       ),
-      "",
-      ...commands(t).map(
-        (c) => `- \x60/${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ""}\x60  ${c.description}`,
+      t(
+        "/save 나 ‘적어’로 답변을 노트로 남깁니다.\n저장 미리보기를 확인한 뒤에만 씁니다.",
+        "Enter /save or just 적어 to keep an answer.\nNothing is written until you confirm the preview.",
       ),
+      t(
+        "/edit 와 /restore 도 먼저 보여 줍니다.\n/undo 는 기억 승인만 취소합니다.",
+        "/edit and /restore show the change first.\n/undo only reverts a memory approval.",
+      ),
+      ...sections(t),
     ].join("\n"),
   };
 }
@@ -194,13 +312,33 @@ function bodyLines(body: string, w: number, p: Colors) {
 
   return text.render(w).map((line) => line.replaceAll("\ufeff", ""));
 }
+// A fixed mark leads every row of literal text, so the text cannot pose as a label.
+function literal(text: string, width: number) {
+  return redact(text)
+    .split("\n")
+    .flatMap((line) =>
+      wrap(line.replace(/\t/g, "  "), Math.max(1, width), { hard: true, trim: false }).split("\n"),
+    );
+}
+
 export function show(page: Page, width: number, p: Colors, t: Translate) {
   return inset(width, (w) => {
     const rows = ["", "", ...wrapTextWithAnsi(redact(page.title), w).map((line) => p.ink.bold(line))];
     if (page.caption)
       rows.push(...wrapTextWithAnsi(redact(page.caption), w).map((line) => p.quiet(line)));
+    if (page.warning)
+      for (const line of wrap(redact(page.warning), Math.max(1, w), { hard: true }).split("\n"))
+        rows.push(p.warm(line));
     rows.push("");
     if (page.text) rows.push(...bodyLines(page.text, w, p), "");
+    for (const block of page.blocks ?? []) {
+      rows.push(...wrapTextWithAnsi(redact(block.label), w).map((line) => p.sail.bold(line)));
+      const mark = block.mark ? p.accent(`${block.mark} `) : p.line("│ ");
+      const tone = block.mark === "-" ? p.quiet : p.ink;
+      const lines = block.lines.flatMap((line) => literal(line, w - 2));
+      for (const line of lines.length ? lines : ["—"]) rows.push(mark + tone(line));
+      rows.push("");
+    }
     if (page.tasks) rows.push(...page.tasks.list.render(w), "");
     if (page.recent)
       for (const [i, row] of page.recent.entries()) {
@@ -208,6 +346,15 @@ export function show(page: Page, width: number, p: Colors, t: Translate) {
         if (page.expanded) rows.push(`     ${p.quiet(clipped(redact(row.path), w - 5))}`);
         rows.push("");
       }
+    for (const [i, row] of (page.rows ?? []).entries()) {
+      const lead = page.select ? p.quiet(`[${i + 1}]`.padEnd(5)) : p.accent("·    ");
+      for (const [n, line] of literal(row.label, w - 5).entries())
+        rows.push((n ? "     " : lead) + p.ink(line));
+      if (row.detail)
+        for (const line of wrapTextWithAnsi(redact(row.detail), Math.max(1, w - 5)))
+          rows.push(`     ${p.quiet(line)}`);
+      rows.push("");
+    }
     if (page.items?.length) {
       if (page.text) rows.push(p.quiet(t("출처", "Sources")), "");
       rows.push(
@@ -281,21 +428,483 @@ export function conversation(
       rows.push(
         `   ${p.warm(t("일부 노트만 검색했습니다.", "Search covered only part of this folder."))}`,
       );
+    const o = turn.omissions;
+    if (o && (o.compressed.length || o.omitted || o.restricted || o.excerpts)) {
+      const label = t(
+        `문맥 · 압축 ${o.compressed.length} · 생략 ${o.omitted} · 권한 제외 ${o.restricted} · 발췌 제외 ${o.excerpts}`,
+        `Context · compressed ${o.compressed.length} · omitted ${o.omitted} · restricted ${o.restricted} · excerpts removed ${o.excerpts}`,
+      );
+      for (const line of wrapTextWithAnsi(label, w - 3)) rows.push(`   ${p.warm(line)}`);
+    }
     if (expanded && turn.usage) {
       const usage = turn.usage;
+      const model = turn.execution?.servedModel ?? turn.reply.responseModel;
+      const label =
+        model ??
+        t(
+          `요청 모델 ${turn.reply.model} · 응답 모델 미확인`,
+          `Requested ${turn.reply.model} · served model unverified`,
+        );
       for (const line of wrapTextWithAnsi(
-        `${turn.reply.model}   ${formatUsage(usage)}   ${usage.calls} ${usage.calls === 1 ? "call" : "calls"} · ${usage.tools} ${usage.tools === 1 ? "tool" : "tools"}`,
+        `${redact(label)}   ${formatUsage(usage)}   ${usage.calls} ${usage.calls === 1 ? "call" : "calls"} · ${usage.tools} ${usage.tools === 1 ? "tool" : "tools"}`,
         w - 3,
       ))
         rows.push(`   ${p.quiet(line)}`);
     }
+    if (expanded && turn.turnId) rows.push(`   ${p.quiet(`/save ${turn.turnId}`)}`);
     if (turn.sources.length || expanded) rows.push("");
   }
-  if (draft || chat.pending) {
+  if (chat.restricted)
+    rows.push(`   ${p.warm(t(`권한 제외 ${chat.restricted}`, `Restricted turns: ${chat.restricted}`))}`);
+  if (!draft && chat.unanswered?.length) {
+    for (const row of chat.unanswered) {
+      user(row.query);
+      rows.push(`   ${p.quiet(`/resume turn ${row.id}`)}`, "");
+    }
+  } else if (draft || chat.pending) {
     user(draft || chat.pending || "");
     if (live) answer(live);
     else if (!draft)
       rows.push(`   ${p.quiet(t("미완료   /resume 으로 재시도", "No reply   /resume to retry"))}`, "");
   }
   return rows.map((line) => spaces(x) + clipped(line, w));
+}
+
+type Pair = readonly [ko: string, en: string];
+const say = (t: Translate, [ko, en]: Pair) => t(ko, en);
+const fingerprint = (digest: string) => `sha256 ${digest.slice(0, 16)}…`;
+const place = (row: { path: string; line?: number; end?: number }) =>
+  `${row.path}${row.line ? `:${row.line}${row.end && row.end !== row.line ? `–${row.end}` : ""}` : ""}`;
+
+const korean: [RegExp, string][] = [
+  [
+    /^This is not the version you reviewed|^Stale preview|^The note changed during the preview/,
+    "미리보기 뒤에 노트가 바뀌어 적용하지 않았습니다. 다시 미리보기 하세요.",
+  ],
+  [/^Later edit; restore refused/, "그 뒤에 수정된 노트라 되돌리지 않았습니다."],
+  [
+    /^Body change not authorized/,
+    "본문 변경을 허용하지 않았거나 보호된 문장이 바뀝니다. 속성만 바꾸거나 --allow-body 를 쓰세요.",
+  ],
+  [/^Protected (metadata|authorship) changed/, "보호된 속성은 바꿀 수 없습니다."],
+  [/^Unauthorized path/, "이 프로젝트에서 허용하지 않은 경로입니다."],
+  [/^Note not found or outside/, "노트를 찾을 수 없거나 허용 범위 밖입니다."],
+  [/^Expected an existing note/, "이미 있는 노트만 수정할 수 있습니다."],
+  [/^Unknown project/, "없는 프로젝트입니다. /project create 이름 으로 만드세요."],
+  [/^Different project/, "다른 프로젝트의 대화입니다. /project 로 전환하거나 /new 로 시작하세요."],
+  [/^No change requested/, "바뀐 내용이 없습니다."],
+  [/^Choose a completed turn/, "완료된 턴의 ID를 그대로 입력하세요. Ctrl+O 로 확인할 수 있습니다."],
+  [
+    /^Original (conversation|turn|composition)|^Select the original/,
+    "원래 대화나 초안이 바뀌었거나 없어 저장할 수 없습니다. 내용을 다시 만들어 내지 않습니다.",
+  ],
+  [/^Source (bytes|passage)/, "인용한 원문이 바뀌어 저장할 수 없습니다."],
+  [/^Save preview changed|^Review the original preview/, "미리보기가 바뀌었습니다. 다시 확인하세요."],
+  [/^Semantic search sends/, "의미 검색은 노트 내용을 임베딩 서버로 보냅니다. --local 없이 실행하세요."],
+  [/^Choose a search mode/, "검색 방식은 lexical, semantic, graph, hybrid 중 하나입니다."],
+  [/^Change held/, "변경을 보류했습니다. 복구 저장소, 정책, Git 승인을 확인하세요."],
+];
+export function localized(message: string, t: Translate) {
+  const found = korean.find(([pattern]) => pattern.test(message));
+  return found ? t(found[1], message) : message;
+}
+
+const methodNames = {
+  lexical: ["키워드", "lexical"],
+  graph: ["링크", "graph"],
+  semantic: ["의미", "semantic"],
+  hybrid: ["통합", "hybrid"],
+} as const;
+
+export function searchPage(
+  query: string,
+  found: Awaited<ReturnType<ReturnType<typeof openSearch>>>,
+  t: Translate,
+): Page {
+  const { items, notes, skipped, limited, methods, coverage: c } = found;
+  const used = methods.map((method) => say(t, methodNames[method])).join(" + ");
+  const remarks = [];
+  if (limited || skipped)
+    remarks.push(
+      t("읽지 못한 노트가 있습니다. ata doctor로 확인하세요.", "Some notes skipped. Check ata doctor."),
+    );
+  if (!items.length) remarks.push(t("검색어를 짧게 줄여 보세요.", "Try a shorter search term."));
+  return {
+    title: query,
+    items,
+    caption: `${notes} ${t("노트", "notes")}  /  ${items.length} ${t("결과", "results")}${used ? `  ·  ${used}` : ""}`,
+    details: t(
+      `색인 ${c.indexed}/${c.total} · 제외 ${c.excluded} · 실패 ${c.failed} · 미완료 ${c.incomplete}`,
+      `${c.indexed}/${c.total} indexed · ${c.excluded} excluded · ${c.failed} failed · ${c.incomplete} incomplete`,
+    ),
+    notes: remarks,
+  };
+}
+
+export function projectPage(
+  info: Project & { unavailablePins?: number; changedStyles?: number },
+  t: Translate,
+): Page {
+  const notes = [];
+  if (info.unavailablePins)
+    notes.push(
+      t(
+        `고정한 노트 ${info.unavailablePins}개를 읽을 수 없습니다.`,
+        `${info.unavailablePins} pinned notes cannot be read.`,
+      ),
+    );
+  if (info.changedStyles)
+    notes.push(
+      t(
+        `문체 예문 ${info.changedStyles}개가 바뀌어 다시 지정해야 합니다.`,
+        `${info.changedStyles} style examples changed and need approval again.`,
+      ),
+    );
+  return {
+    title: info.name,
+    caption: t("프로젝트", "Project"),
+    blocks: [
+      { label: t("폴더", "Folders"), lines: info.folders ?? [t("폴더 전체", "Whole folder")] },
+      { label: t("고정한 근거", "Pinned evidence"), lines: info.pin.map(place) },
+      { label: t("제외", "Excluded"), lines: info.exclude.map(place) },
+      { label: t("문체 예문", "Style examples"), lines: info.style.map(place) },
+      ...(info.prefer.length
+        ? [{ label: t("선호 출처", "Preferred sources"), lines: info.prefer.map((p) => p.source) }]
+        : []),
+    ],
+    details: `${t("연결한 코드 폴더", "Paired code folders")}  ${info.code.join(", ") || "—"}  ·  revision ${info.revision}`,
+    notes,
+  };
+}
+
+export function entriesPage(
+  title: string,
+  project: string,
+  entries: readonly { path: string; line?: number; end?: number; reason?: string }[],
+  t: Translate,
+): Page {
+  return {
+    title,
+    caption: entries.length ? project : `${project}  ·  ${t("아직 없습니다.", "Nothing here yet.")}`,
+    rows: entries.map((entry) => ({ label: place(entry), detail: entry.reason })),
+  };
+}
+
+export function savedPage(
+  receipt: Receipt,
+  t: Translate,
+  title = t("원문을 보관했습니다.", "Source saved"),
+): Page {
+  return {
+    title: receipt.created ? title : t("이미 보관한 원문입니다.", "Source already saved"),
+    caption: receipt.path,
+    text: `${receipt.title}\n\n\x60SHA-256 ${receipt.sha256}\x60`,
+    notes: [`/read ${receipt.path}`, ...(receipt.warnings ?? [])],
+  };
+}
+
+// Held and partial results are never shown with the wording of a completed save.
+export function heldPage(result: Failure, t: Translate): Page {
+  if (result.status === "partial")
+    return {
+      title: t(
+        "일부만 적용됐습니다. 완료된 저장이 아닙니다.",
+        "Partly applied. This is not a completed save.",
+      ),
+      caption: `${t("복구 기록", "Recovery record")} ${result.operationId ?? ""}`,
+      warning: t(
+        "다시 시도하기 전에 /versions 에서 상태를 확인하세요.",
+        "Check /versions before you retry.",
+      ),
+      notes: ["/versions"],
+    };
+  return {
+    title: t("보류했습니다. 노트는 바뀌지 않았습니다.", "Held. No note was changed."),
+    caption: result.draftId
+      ? `${t("초안", "Draft")} ${result.draftId}`
+      : t("남긴 초안이 없습니다.", "Nothing was stored."),
+    warning: result.draftId
+      ? t(
+          "필수 정보나 승인을 확인하지 못해 발행하지 않았습니다. 입력한 내용은 이 컴퓨터의 초안으로 남겼습니다.",
+          "A required fact or approval is unconfirmed, so nothing was published. Your text is kept as a draft on this computer.",
+        )
+      : localized(result.error, t),
+    notes: result.draftId ? [`/drafts show ${result.draftId.slice(0, 8)}`] : [],
+  };
+}
+
+export function savePage(preview: SavePreview, t: Translate): Page {
+  const ready = preview.status === "ready";
+  const cite = (c: { id: number; path: string; line: number; digest: string }) => [
+    `[${c.id}] ${c.path}:${c.line}`,
+    fingerprint(c.digest),
+  ];
+  const warnings = [];
+  if (!ready)
+    warnings.push(
+      t(
+        "확인되지 않은 인용·링크나 모델 정보가 있어 저장할 수 없습니다.",
+        "Cannot save: a quotation, a link or the served model is unverified.",
+      ),
+    );
+  if (preview.partial)
+    warnings.push(
+      t("검색이 일부 노트만 다뤘을 수 있습니다.", "Search may have covered only part of this folder."),
+    );
+  return {
+    title: t("저장 미리보기", "Save preview"),
+    caption: ready
+      ? t("새 노트가 됩니다. 아직 쓰지 않았습니다.", "This becomes a new note. Nothing is written yet.")
+      : undefined,
+    warning: warnings.join(" ") || undefined,
+    blocks: [
+      { label: t("사용자 발화", "Your message"), lines: [preview.userText] },
+      ...(preview.quotes.length
+        ? [
+            {
+              label: t("확인한 출처 인용", "Verified quotations"),
+              lines: preview.quotes.flatMap((q) => [...cite(q), q.text]),
+            },
+          ]
+        : []),
+      ...(preview.references.length
+        ? [{ label: t("참조한 구절", "Passage references"), lines: preview.references.flatMap(cite) }]
+        : []),
+      {
+        label: t("모델 해석 · 확인되지 않음", "Model interpretation · not verified"),
+        lines: [preview.interpretation],
+      },
+    ],
+    notes: [
+      `${t("모델", "Model")} ${preview.model ?? t("확인 불가", "unknown")}  ·  effort ${preview.effort}  ·  ${t("턴", "turn")} ${preview.turnId}`,
+    ],
+  };
+}
+
+function diffBlocks(diff: Difference, t: Translate): Block[] {
+  const blocks: Block[] = [
+    {
+      label: t(
+        `${diff.line}행부터 삭제 ${diff.removedLines}줄`,
+        `From line ${diff.line}: ${diff.removedLines} removed`,
+      ),
+      mark: "-",
+      lines: diff.removed.map((line) => line.replace(/\r$/, "")),
+    },
+    {
+      label: t(`추가 ${diff.addedLines}줄`, `${diff.addedLines} added`),
+      mark: "+",
+      lines: diff.added.map((line) => line.replace(/\r$/, "")),
+    },
+  ];
+  return blocks.filter((block) => block.lines.length);
+}
+function diffNotes(diff: Difference, t: Translate) {
+  const hidden = diff.removedLines - diff.removed.length + diff.addedLines - diff.added.length;
+  return hidden
+    ? [t(`앞부분만 표시 · ${hidden}줄 더 있음`, `Showing the start · ${hidden} more lines`)]
+    : [];
+}
+
+export function changePage(preview: ChangePreview, diff: Difference, t: Translate): Page {
+  return {
+    title: preview.deletes
+      ? t("삭제 미리보기", "Delete preview")
+      : preview.kind === "restore"
+        ? t("되돌리기 미리보기", "Restore preview")
+        : t("수정 미리보기", "Edit preview"),
+    caption: `${preview.path}  ·  ${t("아직 적용하지 않았습니다.", "Nothing is written yet.")}`,
+    warning: preview.deletes
+      ? t("ata가 만든 이 노트 파일을 삭제합니다.", "This removes the note file that ata created.")
+      : undefined,
+    blocks: diffBlocks(diff, t),
+    notes: [
+      ...diffNotes(diff, t),
+      `${preview.beforeBytes} → ${preview.afterBytes} bytes${preview.expectedDigest ? `  ·  ${fingerprint(preview.expectedDigest)}` : ""}`,
+      t(
+        "그사이 노트가 바뀌면 적용하지 않습니다.",
+        "If the note changes before you confirm, nothing is applied.",
+      ),
+    ],
+  };
+}
+
+export function appliedPage(entry: HistoryEntry, t: Translate): Page {
+  return {
+    title:
+      entry.afterDigest === null
+        ? t("노트를 삭제했습니다.", "Note deleted")
+        : entry.kind === "restore"
+          ? t("이전 내용으로 되돌렸습니다.", "Restored")
+          : t("노트를 수정했습니다.", "Note updated"),
+    caption: entry.path,
+    details: entry.id,
+    notes: [
+      t("되돌리려면 /versions", "Undo with /versions"),
+      ...(entry.commit ? [`Git ${entry.commit.slice(0, 12)}`] : []),
+    ],
+  };
+}
+
+const changeKinds = {
+  create: ["생성", "create"],
+  edit: ["수정", "edit"],
+  restore: ["되돌리기", "restore"],
+} as const;
+const changeStates = {
+  prepared: ["준비만 됨", "prepared only"],
+  applied: ["적용됨", "applied"],
+  partial: ["일부만 적용 · 확인 필요", "partial · check it"],
+} as const;
+function localTime(iso: string) {
+  const d = new Date(iso);
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+export function versionsPage(rows: HistoryEntry[], t: Translate, path?: string): Page {
+  return {
+    title: t("ata가 바꾼 이력", "Changes ata made"),
+    caption: rows.length
+      ? (path ?? t("최근 변경부터", "Newest first"))
+      : t("기록한 변경이 없습니다.", "No changes recorded."),
+    rows: rows.map((row) => ({
+      label: row.path,
+      detail: `${localTime(row.time)}  ·  ${say(t, changeKinds[row.kind])}  ·  ${say(t, changeStates[row.status])}  ·  ${row.id.slice(0, 8)}`,
+    })),
+    select: rows.map((row) => `/restore ${row.id}`),
+    notes: rows.length
+      ? [t("번호로 되돌리기 미리보기를 엽니다.", "Enter a number to preview undoing it.")]
+      : [],
+  };
+}
+
+const draftKinds = {
+  capture: ["보관 대기", "held capture"],
+  edit: ["수정 대기", "held edit"],
+  proposal: ["추가 제안", "proposed addition"],
+} as const;
+
+function draftKind(kind: string, t: Translate) {
+  const pair = Object.entries(draftKinds).find(([name]) => name === kind)?.[1];
+  return pair ? say(t, pair) : kind;
+}
+
+export function draftsPage(rows: Awaited<ReturnType<typeof draftList>>, t: Translate): Page {
+  return {
+    title: t("보류한 초안", "Held drafts"),
+    caption: rows.length
+      ? t("이 컴퓨터에만 있는 초안입니다.", "Not notes yet. Kept on this computer only.")
+      : t("보류한 초안이 없습니다.", "No held drafts."),
+    rows: rows.map((row) => ({
+      label: row.title ?? row.path,
+      detail: `${draftKind(row.kind, t)}  ·  ${row.id.slice(0, 8)}${row.title ? `  ·  ${row.path}` : ""}`,
+    })),
+    select: rows.map((row) => `/drafts show ${row.id}`),
+  };
+}
+
+const SHOWN_LINES = 200;
+export function draftPage(
+  draft: DraftDetail,
+  t: Translate,
+  added: { template?: string; reflection?: string; fields?: Record<string, unknown> } = {},
+): Page {
+  const common = {
+    caption: `${draftKind(draft.kind, t)}  ·  ${draft.path}`,
+    details: `${draft.id}  ·  revision ${draft.revision}`,
+    select: [`/drafts recover ${draft.id}`],
+  };
+  const publish = t("발행 미리보기는 /drafts recover 1", "Preview publishing with /drafts recover 1");
+  if (draft.kind === "edit")
+    return {
+      ...common,
+      title: t("보류한 수정", "Held edit"),
+      warning: draft.stale
+        ? t("보류한 뒤에 노트가 바뀌었습니다.", "The note changed after this edit was held.")
+        : undefined,
+      blocks: diffBlocks(draft.diff, t),
+      notes: [...diffNotes(draft.diff, t), publish],
+    };
+  const lines = draft.content.split("\n");
+  const reflection = added.reflection ?? draft.reflection;
+  const template = added.template ?? draft.template;
+  const fields = Object.entries({ ...draft.fields, ...added.fields });
+  return {
+    ...common,
+    title: draft.title,
+    warning: draft.target
+      ? t(
+          `이미 저장한 원문입니다 · ${draft.target}. 이 제안은 읽기만 할 수 있습니다.`,
+          `Already saved as ${draft.target}. This proposal can only be read.`,
+        )
+      : undefined,
+    blocks: [
+      { label: t("원문", "Original"), lines: lines.slice(0, SHOWN_LINES) },
+      ...(reflection ? [{ label: t("내 생각", "Reflection"), lines: [reflection] }] : []),
+      ...(fields.length
+        ? [
+            {
+              label: t("속성", "Properties"),
+              lines: fields.map(
+                ([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`,
+              ),
+            },
+          ]
+        : []),
+      ...(template ? [{ label: t("템플릿", "Template"), lines: [template] }] : []),
+    ],
+    notes: [
+      ...(lines.length > SHOWN_LINES
+        ? [t(`앞 ${SHOWN_LINES}줄만 표시 중`, `Showing the first ${SHOWN_LINES} lines`)]
+        : []),
+      ...(draft.url ? [draft.url] : []),
+      ...(draft.target ? [] : [publish]),
+    ],
+  };
+}
+
+const auditChanges = {
+  new: ["새 노트", "new"],
+  unchanged: ["변경 없음", "unchanged"],
+  external: ["ata 밖에서 바뀜", "changed outside ata"],
+  ata: ["ata가 바꿈", "changed by ata"],
+  missing: ["사라짐", "missing"],
+  unknown: ["확인 불가", "unknown"],
+} as const;
+const auditStates = {
+  ok: ["정상", "ok"],
+  "parse-error": ["속성 해석 실패", "unreadable properties"],
+  unverifiable: ["검증 불가", "unverifiable"],
+  invalid: ["규칙에 맞지 않음", "invalid"],
+  missing: ["없음", "missing"],
+} as const;
+const SHOWN_ROWS = 40;
+
+// earlier holds what the watcher already reported, since each audit reports a change only once.
+export function auditPage(report: AuditReport, earlier: AuditItem[], t: Translate): Page {
+  const notable = report.items.filter((item) => item.change === "external" || item.status !== "ok");
+  const seen = new Set(notable.map((item) => item.path));
+  const found = [...notable, ...earlier.filter((item) => !seen.has(item.path))];
+  const shown = found.slice(0, SHOWN_ROWS);
+  return {
+    title: t("변경 점검", "Change audit"),
+    caption: t(
+      `확인 ${report.items.length} · 제외 ${report.excluded} · 미완료 ${report.incomplete}`,
+      `${report.items.length} checked · ${report.excluded} excluded · ${report.incomplete} incomplete`,
+    ),
+    rows: shown.map((item) => ({
+      label: item.path,
+      detail: `${say(t, auditChanges[item.change])}  ·  ${say(t, auditStates[item.status])}`,
+    })),
+    select: shown.map((item) => `/read ${item.path}`),
+    notes: [
+      found.length
+        ? t("ata는 바뀐 노트를 고치지 않습니다.", "ata reports outside edits and never fixes them.")
+        : t("밖에서 바뀐 노트가 없습니다.", "No outside edits found."),
+      ...(found.length > shown.length
+        ? [t(`외 ${found.length - shown.length}개`, `${found.length - shown.length} more`)]
+        : []),
+    ],
+  };
 }

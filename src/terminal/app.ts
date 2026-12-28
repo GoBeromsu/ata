@@ -15,8 +15,12 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import wordWrap from "wrap-ansi";
+import { type AuditItem, watchAudit } from "../audit.ts";
+import { DraftRequired } from "../auth.ts";
 import { capture, textSource } from "../capture.ts";
 import type { Chat } from "../chat.ts";
+import { failure, openKnowledge, openSearch, searchMode } from "../commands.ts";
 import {
   conversationOnly,
   initialize,
@@ -26,22 +30,47 @@ import {
   updateSetting,
   type Workspace,
 } from "../config.ts";
+import type { Access } from "../permissions.ts";
+import { capturePolicy } from "../policy.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "../profile.ts";
-import { explain, redact, UserError } from "../safety.ts";
+import { explain, redact, statIfPresent, UserError } from "../safety.ts";
+import { allowed } from "../scope.ts";
 import type { Effort, Exchange } from "../senpi.ts";
 import type { Answer, Job } from "../tasks.ts";
-import { buildIndex, passage, readNote } from "../vault.ts";
+import { passage, readNote } from "../vault.ts";
 import { type Panel, prompt, signIn } from "./choose.ts";
 import { clipped, cover, ends, hud, margin, palette, spaces, type Translate } from "./design.ts";
 import { composerInput } from "./editor.ts";
+import {
+  type Desk,
+  options as flags,
+  inline,
+  knowledge,
+  saveOptions,
+  type Target,
+} from "./knowledge.ts";
 import { openInEditor, openLogin, shelf } from "./library.ts";
-import { browserPage, commands, conversation, help, interviewPage, type Page, show } from "./views.ts";
+import {
+  browserPage,
+  commands,
+  conversation,
+  heldPage,
+  help,
+  interviewPage,
+  localized,
+  type Page,
+  savedPage,
+  searchPage,
+  show,
+} from "./views.ts";
 
 type Options = Location & {
   lang?: string;
   local?: boolean;
   continue?: boolean;
   resume?: boolean | string;
+  // false ignores the project paired with the current folder.
+  project?: string | boolean;
 };
 const box = (render: (w: number) => string[]): Component => ({ render, invalidate() {} });
 function view(answer: Answer, t: Translate): Page {
@@ -78,6 +107,34 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let scope = ws ?? (await conversationOnly(options));
   if (options.local) delete scope.config.model;
   const state = scope.state;
+  // Notes, drafts and the conversation go through the selected project. Projects, memory and task
+  // history stay on the folder itself.
+  let access: Access = { ws: scope, check() {} };
+  let search: ReturnType<typeof openSearch> | undefined;
+  let embedded: ReturnType<typeof openSearch> | undefined;
+  const observed = new Map<string, AuditItem>();
+  let outside = 0;
+  const recount = () => {
+    outside = [...observed.keys()].filter((path) => allowed(access.ws, path)).length;
+  };
+  function adopt(next: Access) {
+    access = next;
+    scope = next.ws;
+    search = undefined;
+    embedded = undefined;
+    recount();
+  }
+  // One search per open project. Hybrid uses keywords and links; note text reaches the embedding
+  // server only for semantic mode or when the person adds --embedding.
+  function finder(embedding: boolean) {
+    if (embedding) {
+      embedded ??= openSearch(access, { embedding, local: options.local });
+      return embedded;
+    }
+    search ??= openSearch(access, { local: options.local });
+    return search;
+  }
+  const projectName = () => access.project?.project.name;
   const device = new ProcessTerminal({ onExternalStdoutWrite() {} });
   const ui = new TuiAltScreen(device, true, state, { mouse: false, copyOnSelect: false });
   let color = palette(process.env.ATA_THEME === "light");
@@ -132,6 +189,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let room = thread;
   let thinking: Effort | undefined;
   let panel: Panel | undefined;
+  let reviewing = false;
+  // The last /compose result. Only this original object can be saved.
+  let composed: { answer: Answer; page: Page } | undefined;
+  let watching: { stop: AbortController; done: Promise<void> } | undefined;
   let notice = "";
   let loginLink: URL | undefined;
   let unsent = "";
@@ -200,6 +261,14 @@ export async function terminal(options: Options, signal: AbortSignal) {
     refresh();
   }
 
+  function paged(data: string) {
+    const down = matchesKey(data, Key.pageDown);
+    if (!down && !matchesKey(data, Key.pageUp)) return false;
+    scroll.scrollBy((down ? 1 : -1) * Math.max(1, scroll.viewportHeight - 2));
+    refresh();
+    return true;
+  }
+
   function navigate(next?: Page, remember = true) {
     back = remember ? page : undefined;
     page = next;
@@ -214,6 +283,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   }
   function exit() {
     exiting = true;
+    watching?.stop.abort();
     busy?.abort();
     thread.stop?.abort();
     side?.stop?.abort();
@@ -244,6 +314,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (answers) return t("답변 입력", "Your answer");
     if (page?.tasks) return t("↑↓ 선택   Enter 편집", "↑↓ choose   Enter edit");
     if (page?.source) return t("/capture 로 원문 저장", "/capture to save this source");
+    if (page && composed?.page === page) return t("/save 로 저장 미리보기", "/save to preview saving");
     if (room.stop) return t("다음 메시지 입력", "Queue a message…");
     if (room === side) return t("별도 질문", "Ask on the side…");
     if (options.local) return t("무엇을 찾을까요?", "Search your notes…");
@@ -255,6 +326,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (answers) return fit("Esc");
     if (page?.items?.length || page?.recent?.length)
       return fit(t("1 ↵ 열기   ^O 상세", "1 ↵ open   ^O details"), "1 ↵  ^O", "1 ↵");
+    if (page?.select?.length) return fit(t("1 ↵ 열기", "1 ↵ open"), "1 ↵");
     if (page?.tasks) return fit(t("^O 상세", "^O details"), "^O");
     if (room.stop) return fit("/btw");
     if (room === side) return fit("Esc  ↩", "Esc");
@@ -299,13 +371,22 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const recent = room.chat.turns.at(-1);
       const last =
         recent && model === `${recent.reply.provider}/${recent.reply.model}` ? recent : undefined;
-      const status = message || room.notice;
+      const status =
+        message ||
+        room.notice ||
+        (outside
+          ? t(
+              `ata 밖에서 바뀐 노트 ${outside}개 · /audit`,
+              `${outside} ${outside === 1 ? "note" : "notes"} changed outside ata · /audit`,
+            )
+          : "");
       if (menu.length) {
         rows.push(...menu.map((s) => `  ${s}`), "");
       }
       if (status)
         rows.push(
-          ...wrapTextWithAnsi(redact(status), w)
+          ...wordWrap(redact(status), w, { hard: true })
+            .split("\n")
             .slice(0, 3)
             .map((s) => p.accent(s)),
         );
@@ -325,7 +406,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
           : room === side
             ? [thread.stop ? "BTW  ·  main working" : "BTW  ·  Esc return", "BTW  Esc", "BTW"]
             : undefined;
-      const folder = ws ? redact(basename(ws.vault).normalize("NFC")).replace(/\s+/g, " ") : "";
+      const folder = [projectName(), ws && basename(ws.vault).normalize("NFC")]
+        .flatMap((name) => (name ? [redact(name).replace(/\s+/g, " ")] : []))
+        .join(" · ");
       const first = page ? undefined : citedTurn()?.first;
       const detail = first
         ? [
@@ -398,6 +481,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         return;
       }
       if (panel) {
+        if (reviewing && paged(data)) return;
         if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) busy?.abort();
         panel.handleInput(data);
         return refresh();
@@ -415,6 +499,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
             room.editor.setText("");
             return refresh();
           }
+          message = "";
           room.stop.abort();
           return refresh();
         }
@@ -456,12 +541,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         } else navigate(back, false);
         return refresh();
       }
-      if (matchesKey(data, Key.pageDown) || matchesKey(data, Key.pageUp)) {
-        scroll.scrollBy(
-          (matchesKey(data, Key.pageDown) ? 1 : -1) * Math.max(1, scroll.viewportHeight - 2),
-        );
-        return refresh();
-      }
+      if (paged(data)) return;
       if (!answers && matchesKey(data, Key.f1)) {
         navigate(help(t));
         return;
@@ -486,7 +566,149 @@ export async function terminal(options: Options, signal: AbortSignal) {
     home();
   }
 
-  function talk(question: string, target = room) {
+  async function selectProject(name?: string) {
+    if (!ws) return;
+    const before = projectName();
+    adopt(await openKnowledge(ws, { project: name }));
+    const now = projectName();
+    if (now === before) {
+      message = now
+        ? t(`이미 프로젝트 ${now} 입니다.`, `Already in project ${now}.`)
+        : t("선택한 프로젝트가 없습니다.", "No project is selected.");
+      return;
+    }
+    // Text read under the previous project must not reach the next one.
+    composed = undefined;
+    reset();
+    message = now
+      ? t(`프로젝트 ${now} · 새 대화를 시작합니다.`, `Project ${now} · new chat`)
+      : t("프로젝트 없음 · 새 대화를 시작합니다.", "No project · new chat");
+  }
+
+  // After a rule of the open project changed: open it again and drop what the new rules hide.
+  async function reopen(s: AbortSignal) {
+    if (!ws) return;
+    adopt(await openKnowledge(ws, { project: projectName() }));
+    side = undefined;
+    room = thread;
+    const { id } = thread.chat;
+    if (!id) return;
+    const { restoreChat } = await import("../chat.ts");
+    thread.chat = await restoreChat(scope, id, s);
+  }
+
+  // Cancel is the first choice, so Enter alone never approves a write.
+  async function confirmed(title: string, accept: string, s: AbortSignal) {
+    reviewing = true;
+    try {
+      const { value } = await choose(
+        {
+          title,
+          choices: [
+            { value: "no", label: t("취소", "Cancel") },
+            { value: "yes", label: accept },
+          ],
+          hint: t("Enter 확인   Esc 취소   PgDn 더 보기", "Enter confirm   Esc cancel   PgDn more"),
+        },
+        s,
+      );
+      return value === "yes";
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") return false;
+      throw error;
+    } finally {
+      reviewing = false;
+    }
+  }
+
+  // Outside edits are watched only in a vault whose capture policy the owner has set up.
+  function watchNotes() {
+    watching?.stop.abort();
+    watching = undefined;
+    const folder = ws;
+    if (!folder) return;
+    const stop = new AbortController();
+    const until = AbortSignal.any([signal, stop.signal]);
+    const done = (async () => {
+      if (!(await statIfPresent(join(folder.state, "policy.json")))) return;
+      if (!(await capturePolicy(folder))) return;
+      await watchAudit(
+        folder,
+        (report) => {
+          if (until.aborted) return;
+          for (const item of report.items)
+            if (item.change === "external" || item.change === "missing") observed.set(item.path, item);
+          recount();
+          refresh();
+        },
+        until,
+      );
+    })().catch((error) => {
+      if (until.aborted || exiting) return;
+      message = `${t("밖에서 바뀐 노트를 지켜보지 못합니다. /audit 로 점검하세요.", "Unable to watch for outside edits. Use /audit.")} · ${explain(error)}`;
+      refresh();
+    });
+    watching = { stop, done };
+  }
+
+  function noteRef(ref: string): Target {
+    if (!/^\d{1,2}$/.test(ref)) return { path: ref };
+    const n = Number(ref) - 1;
+    const item = page?.items?.[n] ?? (!page ? citedTurn()?.sources[n] : undefined);
+    const path = item?.path ?? page?.recent?.[n]?.path;
+    if (!path || (item && item.path === item.source))
+      throw new UserError(
+        t("목록에 있는 노트 번호를 입력하세요.", "Enter a note number from this list."),
+      );
+    return { path, line: item?.line, end: item?.end };
+  }
+
+  function desk(base: Workspace, s: AbortSignal): Desk {
+    const cancel = busy?.signal;
+    return {
+      t,
+      base,
+      access,
+      page,
+      signal: s,
+      budget: () =>
+        AbortSignal.any([
+          signal,
+          ...(cancel ? [cancel] : []),
+          AbortSignal.timeout(scope.config.limits.seconds * 1000),
+        ]),
+      show: navigate,
+      dismiss(text) {
+        navigate(back, false);
+        message = text;
+      },
+      confirm: (title, accept) => confirmed(title, accept, s),
+      choose,
+      note: noteRef,
+      select: selectProject,
+      reopen: () => reopen(s),
+      answer(turnId) {
+        if (turnId) return { ws: scope, selection: { chat: thread.chat, turnId } };
+        if (page && composed?.page === page) return { ws: base, selection: composed.answer };
+        if (!page && room === thread && thread.chat.turns.length)
+          return { ws: scope, selection: { chat: thread.chat } };
+        throw new UserError(
+          t(
+            "저장할 완료 답변이 화면에 없습니다. 답변이나 /compose 결과가 보일 때 /save 를 입력하세요.",
+            "No completed answer is on screen. Use /save while a reply or a /compose result is visible.",
+          ),
+        );
+      },
+      observed() {
+        const rows = [...observed.values()].filter((item) => allowed(access.ws, item.path));
+        for (const row of rows) observed.delete(row.path);
+        recount();
+        return rows;
+      },
+    };
+  }
+
+  function talk(question: string, target = room, resumeId?: string) {
     if (target.stop) {
       if (target.queued) {
         room.editor.setText(question);
@@ -527,6 +749,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     target.done = import("../chat.ts")
       .then(async ({ converse }) => {
         await converse(scope, target.chat, question, {
+          resumeId,
           signal: s,
           thinking,
           background: target.background,
@@ -546,6 +769,18 @@ export async function terminal(options: Options, signal: AbortSignal) {
         ok = true;
       })
       .catch((error) => {
+        if (error instanceof DraftRequired && target === thread && room === thread && !exiting) {
+          const editing = target.editor.getText();
+          reset();
+          if (editing) room.editor.addToHistory(editing);
+          if (target.queued) room.editor.addToHistory(target.queued);
+          room.editor.setText(question);
+          message = t(
+            "전송하지 않았습니다. Senpi 계정을 확인한 뒤 새 대화에서 질문을 보내세요.",
+            "Not sent. Check the selected account in Senpi, then send this draft in a new chat.",
+          );
+          return;
+        }
         const stopped = error instanceof Error && error.name === "AbortError";
         const timeout = error instanceof Error && error.name === "TimeoutError";
         target.notice = stopped
@@ -558,6 +793,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
                   "Unverified citation. Showing sources only.",
                 )
               : explain(error);
+        const pending = target.chat.unanswered?.at(-1);
+        if (pending && !resumeId) target.notice += ` · /resume turn ${pending.id}`;
       })
       .finally(() => {
         clearInterval(timer);
@@ -593,7 +830,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (!side || (room === thread && question !== undefined && !side.stop))
       side = {
         chat: { turns: [] },
-        background: thread.chat.turns.slice(-12),
+        background: thread.chat.turns.slice(),
         editor: side?.editor ?? makeEditor(true),
       };
     if (room !== side) changeRoom(side);
@@ -672,7 +909,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (pick.save && ws) await updateSetting(ws.home, { vault: ws.vault, model: pick.value });
     if (pick.value !== scope.config.model) side = undefined;
     scope.config.model = pick.value;
-    thinking = undefined;
+    if (pick.value !== current) thinking = undefined;
     home();
     if (unsent && !room.editor.getText()) {
       room.editor.setText(unsent);
@@ -696,6 +933,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     );
     s.throwIfAborted();
     await chooseModel(s, "", provider);
+    if (thread.chat.pending && scope.config.model === thread.chat.model)
+      message = t("질문을 보내려면 /resume", "Use /resume to retry the pending question.");
   }
   async function openSession(s: AbortSignal, which: boolean | string = true) {
     const { sessions, restoreChat } = await import("../chat.ts");
@@ -741,7 +980,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         "Choose a model with /model to continue.",
       );
   }
-  function input(text: string) {
+  function input(text: string, raw = text) {
     if (busy || exiting) return;
     const value = text.trim();
     room.notice = "";
@@ -750,10 +989,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (/^\/(btw|side)(?:\s|$)/i.test(value)) return asideChat(value.replace(/^\/\S+\s*/, ""));
     if (room === side && /^\/(back|main|close)$/.test(value)) return changeRoom(thread);
     if (!value) return;
+    // Only this exact message from the keyboard asks for a save preview. It is never sent as chat.
+    const saving = value === "적어";
     if (
+      !saving &&
       !value.startsWith("/") &&
       !options.local &&
-      !(page && /^\d{1,2}$/.test(value) && (page.items || page.recent || page.tasks))
+      !(page && /^\d{1,2}$/.test(value) && (page.items || page.recent || page.tasks || page.select))
     ) {
       if (room !== side) room.editor.addToHistory(redact(value));
       return talk(value);
@@ -764,10 +1006,15 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return refresh();
     }
     if (room === side && !/^\/(quit|exit|help|details)$/.test(value)) {
-      message = t("Esc 로 본 대화로 돌아가세요.", "Press Esc to return to the main chat.");
+      message = saving
+        ? t(
+            "별도 대화는 저장하지 않습니다. Esc 로 본 대화로 돌아가세요.",
+            "A side chat is not saved. Press Esc to return to the main chat.",
+          )
+        : t("Esc 로 본 대화로 돌아가세요.", "Press Esc to return to the main chat.");
       return refresh();
     }
-    run(text);
+    run(saving ? "/save" : text, undefined, raw);
   }
 
   function editQuestion(job: Job) {
@@ -864,7 +1111,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     });
   }
 
-  async function submit(text: string, s: AbortSignal) {
+  async function submit(text: string, s: AbortSignal, raw = text): Promise<void> {
     if (answers && ws) {
       if (answers.length < interview.length) {
         if (text) interviewText([text]);
@@ -931,11 +1178,18 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (cmd === "new" || cmd === "clear") return reset();
     if (cmd === "sessions" || cmd === "session") return openSession(s, arg || true);
-    if (cmd === "resume" && !arg && !retry) {
-      if (thread.chat.pending) {
-        if (!scope.config.model || thread.chat.model !== scope.config.model)
+    if (cmd === "resume" && ((!arg && !retry) || /^turn(?:\s|$)/.test(arg))) {
+      if (thread.chat.pending || arg) {
+        const { pendingTurn } = await import("../chat.ts");
+        if (arg && !/^turn\s+\S+$/.test(arg)) throw new UserError("Use /resume turn <id>.");
+        const pending = pendingTurn(thread.chat, arg ? arg.split(/\s+/)[1] : undefined);
+        if (
+          options.local ||
+          !scope.config.model ||
+          (pending.model && pending.model !== scope.config.model)
+        )
           throw new UserError("Select the original model with /model before retrying.");
-        return talk(thread.chat.pending);
+        return talk(pending.query, thread, pending.id);
       }
       return openSession(s);
     }
@@ -947,9 +1201,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const folder = arg.startsWith("~/") ? join(homedir(), arg.slice(2)) : arg;
       ws = await initialize({ home: options.home, vault: folder });
       if (options.local) delete ws.config.model;
-      scope = ws;
+      observed.clear();
+      adopt({ ws, check() {} });
+      composed = undefined;
       thinking = undefined;
       reset();
+      watchNotes();
       return;
     }
     if (cmd === "aside") {
@@ -963,34 +1220,33 @@ export async function terminal(options: Options, signal: AbortSignal) {
       throw new UserError(
         t("먼저 /init 폴더경로로 노트를 연결하세요.", "Choose a folder with /init <folder>."),
       );
-    if (/^\d{1,2}$/.test(text)) return open(ws, text, s);
+    if (/^\d{1,2}$/.test(text)) {
+      const chosen = page?.select?.[Number(text) - 1];
+      if (page?.select && !chosen)
+        throw new UserError(t("목록에 있는 번호를 입력하세요.", "Enter a number from this list."));
+      return chosen ? submit(chosen, s) : open(access.ws, text, s);
+    }
     if (cmd === "recent") {
       stage = t("최근 노트 읽는 중", "Reading recent notes");
-      const recent = await shelf(ws, s);
+      const recent = await shelf(access.ws, s);
       return navigate({
         title: t("최근 노트", "Recent notes"),
         recent,
         caption: recent.length ? undefined : t("노트가 아직 없습니다.", "No notes yet."),
       });
     }
-    if (cmd === "read") return open(ws, arg, s);
+    if (cmd === "read") return open(access.ws, arg, s);
     if (cmd === "search") {
+      const o = flags(arg, { mode: "word", embedding: "flag" }, t, false);
+      const mode = searchMode(o.one("mode") ?? "hybrid");
+      if (!o.rest) throw new UserError("/search query");
       stage = "Searching Markdown";
-      pendingQuestion = arg;
-      const index = await buildIndex(ws, s);
-      const items = index.search(arg);
-      const caption = `${index.notes} ${t("노트", "notes")}  /  ${items.length} ${t("결과", "results")}`;
-      const notes = [];
-      if (index.limited || index.skipped)
-        notes.push(
-          t(
-            "읽지 못한 노트가 있습니다. ata doctor로 확인하세요.",
-            "Some notes skipped. Check ata doctor.",
-          ),
-        );
-      if (!items.length) notes.push(t("검색어를 짧게 줄여 보세요.", "Try a shorter search term."));
-      return navigate({ title: arg, items, caption, notes });
+      pendingQuestion = o.rest;
+      const find = finder(o.has("embedding"));
+      return navigate(searchPage(o.rest, await find(o.rest, { mode, signal: s }), t));
     }
+    const handler = knowledge(cmd);
+    if (handler) return handler(desk(ws, s), arg, raw);
     if (cmd === "history") return previous(ws, s);
     if (cmd === "open") {
       const previous = page ? undefined : citedTurn();
@@ -998,7 +1254,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const item = page ? (page.items?.[n] ?? page.recent?.[n]) : previous?.sources[n];
       if (!item || !Number.isSafeInteger(n) || n < 0)
         throw new UserError("Use /open with a cited note number.");
-      await openInEditor(ws, item.path, s);
+      await openInEditor(access.ws, item.path, s);
       return;
     }
     if (cmd === "interview") {
@@ -1027,30 +1283,27 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (cmd === "capture" || cmd === "note") {
       let src = page?.source;
+      const { value, git } = await saveOptions(
+        desk(ws, s),
+        cmd === "note" ? (arg.split("|", 1)[0] ?? "") : arg,
+      );
       if (cmd === "note") {
         const separator = arg.indexOf("|");
         if (separator < 1) throw new UserError(t("/note 제목 | 원문", "/note Title | original"));
-        src = textSource(arg.slice(0, separator).trim(), arg.slice(separator + 1).trim());
+        // The body keeps the whitespace typed around it.
+        src = textSource(value, inline(raw));
       }
       if (!src)
         throw new UserError(
           t("먼저 /research URL 로 웹 원문을 열어 주세요.", "Open /research URL first."),
         );
       const receipt = await capture(
-        ws,
+        access.ws,
         src,
-        { template: cmd === "capture" && arg ? arg : undefined },
+        { template: cmd === "capture" && value ? value : undefined, git },
         s,
       );
-      navigate({
-        title: receipt.created
-          ? t("원문을 보관했습니다.", "Source saved")
-          : t("이미 보관한 원문입니다.", "Source already saved"),
-        caption: receipt.path,
-        text: `${receipt.title}\n\n\x60SHA-256 ${receipt.sha256}\x60`,
-        notes: [`/read ${receipt.path}`],
-      });
-      return;
+      return navigate(savedPage(receipt, t));
     }
     if (
       cmd === "ask" ||
@@ -1064,6 +1317,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const { runTask, resume } = await import("../tasks.ts");
       const hooks = {
         signal: s,
+        project: projectName(),
         onStart: (id: string) => {
           retry = id;
         },
@@ -1077,7 +1331,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
         const result =
           cmd === "resume" ? await resume(ws, arg || retry, hooks) : await runTask(ws, cmd, arg, hooks);
         retry = undefined;
-        return navigate(view(result, t));
+        const shown = view(result, t);
+        if (result.job.mode === "compose" && result.summary) composed = { answer: result, page: shown };
+        return navigate(shown);
       } catch (error) {
         if (!s.aborted && !/^(Cancelled|Time limit)/.test(explain(error))) retry = undefined;
         throw error;
@@ -1087,25 +1343,35 @@ export async function terminal(options: Options, signal: AbortSignal) {
       t("알 수 없는 명령입니다. /help 로 목록을 확인하세요.", "Unknown command. Try /help."),
     );
   }
-  function run(text: string, restore?: string | boolean) {
+  function run(text: string, restore?: string | boolean, raw = text) {
     if (busy || exiting) return;
-    if (text && !answers && !/^\/(aside|login|note|remember|init|approve)\b/i.test(text.trim()))
+    if (text && !answers && !/^\/(aside|login|note|edit|remember|init|approve)\b/i.test(text.trim()))
       room.editor.addToHistory(redact(text));
     message = "";
     busy = new AbortController();
     stage = t("준비 중", "Preparing");
     started = performance.now();
     const timer = setInterval(refresh, process.env.ATA_REDUCED_MOTION === "1" ? 1000 : 125);
+    // A command that stops for the person's answer is not held to the limit of one request.
+    const waits =
+      /^\/(?:login|model|project|save|edit|restore|drafts)\b/i.test(text.trim()) ||
+      (!!page?.select && /^\d{1,2}$/.test(text.trim()));
     const request = AbortSignal.any([
       signal,
       busy.signal,
-      AbortSignal.timeout(
-        (/^\/(?:login|model)\b/i.test(text.trim()) ? 600 : scope.config.limits.seconds) * 1000,
-      ),
+      AbortSignal.timeout((waits ? 600 : scope.config.limits.seconds) * 1000),
     ]);
-    current = (restore !== undefined ? openSession(request, restore) : submit(text, request))
+    current = (restore !== undefined ? openSession(request, restore) : submit(text, request, raw))
       .catch((error) => {
-        message = error instanceof Error && error.name === "AbortError" ? "" : explain(error);
+        // Held and partial results are failures and get their own page, never a saved message.
+        const refusal = failure(error);
+        if (refusal.status) {
+          message = "";
+          if (!exiting) navigate(heldPage(refusal, t));
+          return;
+        }
+        message =
+          error instanceof Error && error.name === "AbortError" ? "" : localized(explain(error), t);
         if (ko && message.startsWith("The model returned missing or unknown citations"))
           message = "답변의 인용 번호를 확인할 수 없어 원문만 표시합니다.";
         if (message.startsWith("Cancelled"))
@@ -1142,7 +1408,19 @@ export async function terminal(options: Options, signal: AbortSignal) {
   });
   try {
     signal.throwIfAborted();
+    // A project that cannot be opened ends the launch. Only --no-project opens the whole folder.
+    if (options.project !== false) {
+      const named = typeof options.project === "string" ? options.project : undefined;
+      adopt(await openKnowledge(scope, { project: named, folder: named ? undefined : process.cwd() }));
+      const name = projectName();
+      if (name && !named)
+        message = t(
+          `이 폴더와 연결된 프로젝트 ${name} · /project 로 변경`,
+          `Project ${name} is paired with this folder · /project to change`,
+        );
+    }
     ui.start();
+    watchNotes();
     if (!process.env.ATA_THEME) {
       ui.setTerminalColorSchemeNotifications(true);
       const apply = ({ background: bg }: import("@earendil-works/pi-tui").TerminalColors) => {
@@ -1157,7 +1435,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (options.continue || options.resume) run("", options.continue ? false : options.resume);
     await done.promise;
-    await Promise.all([current, thread.done, side?.done]);
+    await Promise.all([current, thread.done, side?.done, watching?.done]);
   } finally {
     signal.removeEventListener("abort", exit);
     ui.stop();

@@ -15,6 +15,8 @@ ata
 
 Use `/login` to connect a provider through Senpi, then choose a model. **Enter** selects it for this session. **Ctrl+S** saves the folder and model as your defaults. `ata .` explicitly opens the current folder. For account-free search, use `/search` or start with `ata --local`.
 
+For local browser sign-in, ata opens the authorization URL and keeps a manual link available. On SSH, use the manual link. If access expires, sign in again and use `/resume` to retry the pending question. Signing in alone does not send it. If ata cannot confirm the same account, review the restored text before starting a new conversation.
+
 ## In a conversation
 
 | Action | Keys |
@@ -26,12 +28,66 @@ Use `/login` to connect a provider through Senpi, then choose a model. **Enter**
 | Stop a reply or retry it | **Esc** · `/resume` |
 | See commands or exit | `/` · **Ctrl+D** |
 
+## From a conversation to a note
+
+Type `/save` or `적어` as a standalone message to preview the latest completed answer or the current `/compose` draft. For an earlier turn, use **Ctrl+O** to find its ID and type `/save <turn-id>`. Check your words, the quoted passages and the agent's interpretation before choosing **Save**. Cancel is the default. A preview is not a fact check: matching a quote does not verify the model's conclusions.
+
+| In the terminal | What it does |
+| --- | --- |
+| `/project create paper \| Research` | Limit a project to the `Research` folder |
+| `/project paper` · `/project off` | Switch scope and start a new conversation |
+| `/search --mode hybrid retrieval` | Combine keyword and link results; inspect the methods with **Ctrl+O** |
+| `/pin 1` · `/exclude 2` · `/style 3` | Curate results by number in the selected project. Style examples are not evidence. |
+| `/audit` · `/drafts` | Inspect note issues or private drafts |
+| `/drafts show 1` · `/drafts recover 1 --fields {"description":"Research note"}` | Review a draft and supply missing facts |
+| `/versions` · `/restore 1` | Preview a previous version; `/undo` is for memory, not notes |
+
+Use `ata project pair paper ~/code/paper` to associate a project with a code folder. Use `ata --project paper search "retrieval"` to select it explicitly. Pass the project by name on commands that write. `ata prefer nature.com --project paper` adds a preference for local ranking of public results. `--mode semantic` or `--embedding` opts in to the local server described below; `--local` disallows embedding requests.
+
+`ata edit Note.md --file replacement.md` previews a complete replacement. Body edits also need `--allow-body`. To apply, repeat the command with `--confirm --expect <digest-from-preview>`. To record a single authorized change in Git, add `--git <allowed-path> --git-push-risk` to capture, edit, restore, or draft recovery. For example, `/save --git Sources --git-push-risk` previews a conversation before saving it and committing the new note. On `/note`, put flags before the `|`; everything after it is ordinary text. Review any hooks before allowing them with `--git-hooks`. A partial result means the note and its commit may differ: check `ata versions` before taking another action.
+
+## Connect another agent
+
+By default `ata mcp` serves search and read. For a narrower connection, first review `ata host grant code --allow Research --exclude Research/Private`, repeat with `--confirm`, then configure the host to start `ata mcp --host code`. `ata host revoke code` withdraws the grant. Public research, embeddings and a specific pre-approved capture require separate launch options; consult `ata mcp --help`.
+
+`ata skill show outline` displays a local profile skill. After review, use `ata skill approve outline --expect <digest> --confirm` and select it with `ata --skill outline ask "..."`. Editing the skill requires fresh approval. For an external tool server, see `ata client grant --help`. A local server is an executable program, not a sandbox; only register programs and arguments you trust.
+
 `ata -c` continues the latest conversation. `ata -r` opens the picker. `ata -p "Why was the launch postponed?"` asks once. With a model, `ata -c` can continue that answer. Add `--json` for scripts.
 
 ## Your data
 
 - Chat and citations stay in `~/.ata` by folder. The selected provider receives messages, profile instructions and relevant excerpts, and may charge for use. Side conversations use a snapshot of the chat and are never saved to it. `/interview` updates preferences after review.
-- Search reads visible `.md` and `.markdown` files on demand. `/research` uses public sources. `/capture` saves an open article with its original bytes and URL. Only `/aside` invokes the optional local Aside CLI, which can use signed-in browser accounts.
+- Search reads allowed `.md` and `.markdown` files. The disk cache keeps hashes, section positions and optional vectors, not note text. `/research` uses public sources. `/capture` saves an open article with its original bytes and URL. `/aside` invokes the optional local Aside CLI, which can use signed-in browser accounts.
 - `ata update` installs a verified GitHub release. `ata update --enable` opts into daily checks on launch. Use `--disable` to stop them.
+
+## Per-folder settings
+
+`ata --json doctor` reports the folder's `state` directory outside the vault. Keep this directory private (0700) and its files owner-only (0600). It holds the local index, project preferences, drafts and recovery records. Do not add it to your vault or publish it. Keep existing `config.yaml` files at version 1.
+
+**Optional metadata policy.** In `state/policy.json`, merge a `capture` section with your existing grants rather than replacing them. For example, for a vault with an `Inbox` folder:
+
+```json
+{
+  "version": 1,
+  "capture": {
+    "mode": "ataraxia",
+    "templates": {
+      "idea": { "folder": "Inbox", "type": "note", "tags": ["idea"] }
+    }
+  }
+}
+```
+
+One matching template can be selected automatically. Template layout is advisory. An unresolved required fact, missing mapping or conflicting change can leave a private draft instead of a published note. A held draft is **not** a successful save. Editing dates and authorship are checked separately from the meaning of the text. An audit reports outside changes; it does not rewrite them.
+
+**Optional embeddings.** Set `state/embedding.json` only if you trust a running local server. Replace the example model and dimension with the server's actual values:
+
+```json
+{"version":1,"endpoint":"http://127.0.0.1:11434/v1/embeddings","model":"local-name","dimensions":768}
+```
+
+Embedding requests send eligible text and the query to that server. A loopback address does not guarantee the server itself stays offline. ata does not download a model. Keyword and link search do not require one.
+
+**History and access.** Restoring an edit requires the stored version to match the current note. Git history is opt-in; a different program can push local commits later. Host grants narrow an MCP connection, not the authority of another process running as your operating-system user. Approve local programs and skills only after reviewing them.
 
 [Releases](https://github.com/GoBeromsu/ata/releases) · [Report a security issue privately](https://github.com/GoBeromsu/ata/security/advisories/new) · [MIT](LICENSE)

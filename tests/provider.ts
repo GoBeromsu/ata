@@ -11,32 +11,47 @@ type Packet = {
   model: string;
   messages: { role: string; content: unknown }[];
   tools?: { function: { name: string } }[];
+  reasoning_effort?: string;
 };
-export async function provider(t: TestContext) {
+const failures: Record<string, { status: number; message: string; type: string }> = {
+  expired: { status: 401, message: "unauthorized", type: "authentication_error" },
+  limited: { status: 429, message: "rate limited", type: "rate_limit_error" },
+  unavailable: { status: 503, message: "temporarily unavailable", type: "server_error" },
+};
+export async function provider(
+  t: TestContext,
+  options: { contextWindow?: number; reasoning?: boolean; syntheticKey?: string } = {},
+) {
   const f = await fixture(t);
-  const secret = randomUUID();
+  const secret = options.syntheticKey ?? randomUUID();
   const requests: Packet[] = [];
   const authorized: boolean[] = [];
-  const behavior = { mode: "answer", answer: "Retrieved evidence [1]", onStart: () => {} };
+  // Access tokens issued by the OAuth fixture, and the account each request was sent with.
+  const tokens = new Map<string, string>();
+  const accounts: (string | undefined)[] = [];
+  const behavior = {
+    mode: "answer",
+    answer: "Retrieved evidence [1]",
+    servedModel: "fixture",
+    onStart: () => {},
+  };
   const server = createServer(async (req, res) => {
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const packet = JSON.parse(raw) as Packet;
     requests.push(packet);
-    authorized.push(req.headers.authorization === `Bearer ${secret}`);
+    const bearer = req.headers.authorization?.replace(/^Bearer /, "") ?? "";
+    accounts.push(tokens.get(bearer));
+    authorized.push(bearer === secret || tokens.has(bearer));
     behavior.onStart();
     if (behavior.mode === "stall") return;
-    if (behavior.mode === "expired" || behavior.mode === "retry") {
-      const retry = behavior.mode === "retry";
-      if (retry) behavior.mode = "answer";
-      res.writeHead(retry ? 503 : 401, { "Content-Type": "application/json" });
+    const failure = failures[behavior.mode === "retry" ? "unavailable" : behavior.mode];
+    if (failure) {
+      if (behavior.mode === "retry") behavior.mode = "answer";
+      const { status, message, type } = failure;
+      res.writeHead(status, { "Content-Type": "application/json" });
       return res.end(
-        JSON.stringify({
-          error: {
-            message: retry ? "temporarily unavailable" : `unauthorized ${secret}`,
-            type: retry ? "server_error" : "authentication_error",
-          },
-        }),
+        JSON.stringify({ error: { message: status === 401 ? `${message} ${bearer}` : message, type } }),
       );
     }
     res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -60,7 +75,7 @@ export async function provider(t: TestContext) {
           ],
         }
       : { role: "assistant", content: behavior.answer };
-    const response = { id, object: "chat.completion.chunk", created: 1, model: "fixture" };
+    const response = { id, object: "chat.completion.chunk", created: 1, model: behavior.servedModel };
     for (const data of [
       { choices: [{ index: 0, delta, finish_reason: null }] },
       { choices: [{ index: 0, delta: {}, finish_reason: tool ? "tool_calls" : "stop" }] },
@@ -79,20 +94,24 @@ export async function provider(t: TestContext) {
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(() => {
-    server.closeAllConnections();
+  f.cleanup.defer(async () => {
+    const closed = once(server, "close");
     server.close();
+    server.closeAllConnections();
+    await closed;
   });
   const address = server.address();
   assert.ok(address && typeof address === "object");
   await mkdir(f.env.SENPI_CODING_AGENT_DIR, { recursive: true });
+  const baseUrl = `http://127.0.0.1:${address.port}/v1`;
+  const contextWindow = options.contextWindow ?? 32000;
   const def = {
     providers: {
       fixture: {
-        baseUrl: `http://127.0.0.1:${address.port}/v1`,
+        baseUrl,
         api: "openai-completions",
         authHeader: true,
-        models: [{ id: "fixture", contextWindow: 32000, maxTokens: 1024 }],
+        models: [{ id: "fixture", contextWindow, maxTokens: 1024, reasoning: options.reasoning }],
       },
     },
   };
@@ -116,5 +135,5 @@ export async function provider(t: TestContext) {
   );
   f.ws.config.model = "fixture/fixture";
   f.ws.config.limits.seconds = 7;
-  return { ...f, secret, requests, authorized, behavior };
+  return { ...f, secret, requests, authorized, accounts, tokens, behavior, baseUrl };
 }

@@ -5,7 +5,9 @@ import type { TestContext } from "node:test";
 import { initialize } from "../src/config.ts";
 export async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "ata-tests-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }));
+  t.after(() => cleanup.disposeAsync());
   const env = {
     HOME: root,
     PATH: process.env.PATH,
@@ -18,5 +20,5 @@ export async function fixture(t: TestContext) {
   };
   for (const [key, value] of Object.entries(env)) if (value) process.env[key] = value;
   const ws = await initialize({ home: env.ATA_HOME, vault: join(root, "vault") });
-  return { root, env, ws };
+  return { root, env, ws, cleanup };
 }

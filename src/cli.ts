@@ -8,6 +8,19 @@ import { Command, CommanderError } from "commander";
 import { capture, provenance, type Source, textSource } from "./capture.ts";
 import type { Chat } from "./chat.ts";
 import {
+  collect,
+  commandPath,
+  type GitFlags,
+  git,
+  jsonObject,
+  projectCommands,
+  registerKnowledge,
+  type SuppliedText,
+  skillCommands,
+  withGit,
+} from "./cli-knowledge.ts";
+import { failure, openKnowledge, openSearch, searchMode, searchModes, withSkills } from "./commands.ts";
+import {
   conversationOnly,
   homePath,
   initialize,
@@ -17,6 +30,7 @@ import {
   type Workspace,
   workspace,
 } from "./config.ts";
+import type { Grants } from "./mcp.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "./profile.ts";
 import { explain, readBounded, redact, UserError } from "./safety.ts";
 import type { Usage } from "./senpi.ts";
@@ -36,6 +50,9 @@ const command = new Command()
   .option("--vault <dir>", "Markdown folder for this command (ATA_VAULT)")
   .option("--model <provider/id>", "use this Senpi model for one session")
   .option("--local", "disable model synthesis for this command")
+  .option("--project <name>", "limit this command to a saved project")
+  .option("--no-project", "ignore the project paired with this folder")
+  .option("--skill <name>", "apply an approved skill to this answer, repeatable", collect)
   .option("--json", "machine-readable output")
   .option("--lang <locale>", "interface language, en (default) or ko")
   .showSuggestionAfterError(false)
@@ -45,6 +62,8 @@ command.options.find(({ short }) => short === "-V")?.hideHelp();
 type Flags = Location & {
   json?: boolean;
   local?: boolean;
+  project?: string | boolean;
+  skill?: string[];
   lang?: string;
   print?: string | boolean;
   continue?: boolean;
@@ -56,6 +75,13 @@ command.hook("preAction", (_, action) => {
   const count = [print, again, resume].filter((v) => v !== undefined).length;
   if (count > 1 || (count && action !== command))
     throw new UserError("Use -p, -c or -r on its own, without a subcommand.");
+  const { project, skill } = flags();
+  const name = commandPath(action, command);
+  const asks = action === command && print !== undefined;
+  if (typeof project === "string" && action !== command && !projectCommands.has(name))
+    throw new UserError("--project does not apply to this command.");
+  if (skill && !asks && !skillCommands.has(name))
+    throw new UserError("--skill applies to -p, ask, compose, verify and research.");
 });
 const controller = new AbortController();
 const { signal } = controller;
@@ -65,6 +91,22 @@ async function selected(): Promise<Workspace> {
   const ws = await workspace(flags(), process.cwd());
   if (flags().local) delete ws.config.model;
   return ws;
+}
+// follow also accepts the project paired with the current folder. Commands that write do not.
+function limited(ws: Workspace, follow = false) {
+  const { project } = flags();
+  return openKnowledge(ws, {
+    project: typeof project === "string" ? project : undefined,
+    folder: follow && project !== false ? process.cwd() : undefined,
+  });
+}
+const scoped = async (follow = false) => limited(await selected(), follow);
+function skilled(ws: Workspace) {
+  const names = flags().skill;
+  if (!names) return ws;
+  if (!ws.config.model)
+    throw new UserError("Skills guide a model. Choose one with --model and omit --local.");
+  return withSkills(ws, names);
 }
 function json(data: unknown) {
   return JSON.stringify(data, (_key, value) => (typeof value === "string" ? redact(value) : value));
@@ -150,7 +192,7 @@ command
   .command("doctor")
   .description("Check the folder and profile locally")
   .action(async () => {
-    const ws = await selected();
+    const { ws } = await scoped();
     const { notes, skipped, limited } = await buildIndex(ws, deadline(ws));
     const writable = await access(ws.vault, constants.W_OK).then(
       () => true,
@@ -180,14 +222,21 @@ command
   .command("search <query...>")
   .description("Rank local passages with line numbers")
   .option("-n, --limit <number>", "maximum notes, 1–12")
-  .action(async (words: string[], opts: { limit?: string }) => {
-    const ws = await selected();
-    const index = await buildIndex(ws, deadline(ws));
-    const items = index.search(words.join(" "), integer(opts.limit, ws.config.limits.results, 12));
-    const { notes, skipped, limited } = index;
-    print({ items, notes, skipped, limited }, [
+  .option("--mode <mode>", `${searchModes.join(", ")}; hybrid by default`)
+  .option("--embedding", "let hybrid also use your configured local embedding server")
+  .action(async (words: string[], opts: { limit?: string; mode?: string; embedding?: boolean }) => {
+    const mode = searchMode(opts.mode ?? "hybrid");
+    const access = await scoped(true);
+    const { ws } = access;
+    const search = openSearch(access, { embedding: opts.embedding, local: flags().local });
+    const limit = integer(opts.limit, ws.config.limits.results, 12);
+    const result = await search(words.join(" "), { mode, limit, signal: deadline(ws) });
+    const { items, notes, skipped, limited, methods, project } = result;
+    print(result, [
       evidence(items) || "No matching evidence.",
-      chalk.dim(`${notes} notes · ${skipped} skipped${limited ? " · index limit reached" : ""}`),
+      chalk.dim(
+        `${notes} notes · ${skipped} skipped${limited ? " · incomplete" : ""} · ${methods.join(" + ")}${project ? ` · ${redact(project)}` : ""}`,
+      ),
     ]);
   });
 command
@@ -196,7 +245,7 @@ command
   .option("--line <line>", "start at this line")
   .option("--count <number>", "up to 200 lines")
   .action(async (path: string, opts: { line?: string; count?: string }) => {
-    const note = await readNote(await selected(), path);
+    const note = await readNote((await scoped(true)).ws, path);
     const result = passage(note, integer(opts.line, 1, note.lines.length), integer(opts.count, 60, 200));
     print(result, [chalk.cyan(redact(citation(result))), result.text]);
   });
@@ -212,7 +261,11 @@ for (const [mode, description] of [
     .description(description)
     .action(async (words: string[]) => {
       const { runTask } = await import("./tasks.ts");
-      answer(await runTask(await selected(), mode, words.join(" "), { signal }));
+      const ws = await selected();
+      const { project } = await limited(ws, true);
+      answer(
+        await runTask(skilled(ws), mode, words.join(" "), { signal, project: project?.project.name }),
+      );
     });
 }
 
@@ -230,18 +283,22 @@ async function fromStdin(limit = MAX_NOTE) {
   return Buffer.concat(chunks);
 }
 
-type CaptureFlags = {
-  text?: string;
-  file?: string;
-  stdin?: boolean;
-  source?: string;
-  template?: string;
-  reflection?: string;
-  fields?: string;
-};
-command
-  .commandsGroup("Save and inspect sources")
-  .command("capture <title-or-url>")
+async function supplied({ text, file, stdin }: SuppliedText) {
+  if ([text, file, stdin].filter((v) => v !== undefined).length > 1)
+    throw new UserError("Choose one of --stdin, --file and --text.");
+  if (text !== undefined) return Buffer.from(text);
+  if (file !== undefined) return readBounded(file, MAX_NOTE);
+  return stdin ? fromStdin() : undefined;
+}
+
+type CaptureFlags = SuppliedText &
+  GitFlags & {
+    source?: string;
+    template?: string;
+    reflection?: string;
+    fields?: string;
+  };
+withGit(command.commandsGroup("Save and inspect sources").command("capture <title-or-url>"))
   .description("Save a web article or supplied text")
   .option("--text <text>", "original Markdown or plain text")
   .option("--file <file>", "original UTF-8 file")
@@ -251,38 +308,29 @@ command
   .option("--reflection <text>", "personal interpretation, separate from the source")
   .option("--fields <json>", "additional metadata as a JSON object")
   .action(async (title: string, opts: CaptureFlags) => {
-    const ws = await selected();
+    const { ws } = await scoped();
+    const approval = await git(ws, opts);
     const budget = deadline(ws);
-    const inputs = [opts.file, opts.text, opts.stdin].filter((v) => v !== undefined);
+    const bytes = await supplied(opts);
     let src: Source;
-    if (inputs.length === 1) {
-      if (opts.text !== undefined) src = textSource(title, opts.text, opts.source);
-      else {
-        const bytes = opts.file ? await readBounded(opts.file, MAX_NOTE) : await fromStdin();
-        try {
-          const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-          src = { ...textSource(title, content, opts.source), raw: bytes };
-        } catch {
-          throw new UserError("Provide a UTF-8 text source.");
-        }
+    if (opts.text !== undefined) src = textSource(title, opts.text, opts.source);
+    else if (bytes) {
+      try {
+        const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        src = { ...textSource(title, content, opts.source), raw: bytes };
+      } catch {
+        throw new UserError("Provide a UTF-8 text source.");
       }
-    } else if (!inputs.length && !opts.source && /^https?:\/\//i.test(title)) {
+    } else if (!opts.source && /^https?:\/\//i.test(title)) {
       const { article } = await import("./research.ts");
       src = await article(title, budget);
     } else
       throw new UserError("Choose an article URL, or a title and one of --stdin, --file and --text.");
-    let fields: Record<string, unknown> | undefined;
-    if (opts.fields) {
-      try {
-        fields = JSON.parse(opts.fields);
-      } catch {
-        throw new UserError("Use a JSON object for --fields.");
-      }
-    }
+    const fields = jsonObject(opts.fields, "--fields");
     const result = await capture(
       ws,
       src,
-      { template: opts.template, reflection: opts.reflection, fields },
+      { template: opts.template, reflection: opts.reflection, fields, git: approval },
       budget,
     );
     print(result, [
@@ -296,7 +344,7 @@ command
   .command("provenance <path>")
   .description("Verify saved originals and their URLs")
   .action(async (path: string) => {
-    const ws = await selected();
+    const { ws } = await scoped();
     const info = await provenance(ws, path, deadline(ws));
     print(info, [
       info.title,
@@ -307,6 +355,17 @@ command
     ]);
     if (info.history?.some((v) => !v.valid)) process.exitCode = 1;
   });
+
+registerKnowledge({
+  command,
+  signal,
+  base: selected,
+  scoped,
+  flags,
+  deadline,
+  supplied,
+  print,
+});
 
 command
   .commandsGroup("Past work")
@@ -356,7 +415,7 @@ command
     const result = await login(
       provider ?? (opts.apiKey ? "openai" : "chatgpt-subscription"),
       !!opts.apiKey,
-      signal,
+      AbortSignal.any([signal, AbortSignal.timeout(600000)]),
     );
     print(result, `Signed in to ${result.provider}. Choose a model with ata models and ata model.`);
   });
@@ -465,9 +524,17 @@ command
   .description("Serve read-only search and read on MCP stdio")
   .option("--allow-research", "allow explicit public lookups")
   .option("--allow-capture <draft.json>", "allow capture of one pre-approved draft")
-  .action(async (opts: { allowResearch?: boolean; allowCapture?: string }) => {
+  .option("--host <name>", "limit this server to a host from ata host grant")
+  .option("--allow-embedding", "let semantic and hybrid use your local embedding server")
+  .action(async (opts: Omit<Grants, "project">) => {
+    const { project, local } = flags();
+    if (local && opts.allowEmbedding) throw new UserError("Choose --local or --allow-embedding.");
     const { serveMcp } = await import("./mcp.ts");
-    await serveMcp(await workspace(flags()), opts, signal);
+    await serveMcp(
+      await workspace(flags()),
+      { ...opts, project: typeof project === "string" ? project : undefined },
+      signal,
+    );
   });
 
 command
@@ -489,6 +556,11 @@ command
 
 async function openTerminal(folder?: string) {
   interactive();
+  const options = { ...flags(), vault: folder ?? flags().vault };
+  await limited(
+    (await resolveWorkspace(options, process.cwd())) ?? (await conversationOnly(options)),
+    true,
+  );
   if (!flags().local) {
     const { automaticUpdate } = await import("./update.ts");
     try {
@@ -500,7 +572,7 @@ async function openTerminal(folder?: string) {
     }
   }
   const { terminal } = await import("./terminal/app.ts");
-  await terminal({ ...flags(), vault: folder ?? flags().vault }, signal);
+  await terminal(options, signal);
 }
 command
   .argument("[input...]", "Markdown folder, or text after -p")
@@ -511,6 +583,8 @@ Examples
   ata .                        Open the current folder
   ata -p "Why did we pause?"   Ask once from the shell
   ata -r                       Pick a conversation
+  ata edit Note.md --file new.md          Preview an edit; add --confirm to apply
+  ata search "harbor" --project alpha     Search one project
 
 Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
   )
@@ -532,21 +606,25 @@ Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
         const { converse } = await import("./chat.ts");
         const { replyText } = await import("./senpi.ts");
         const chat: Chat = { turns: [] };
-        const { reply, sources, usage, partial } = await converse(scope, chat, query, { signal });
+        const { ws, project } = await limited(scope, true);
+        const { reply, sources, usage, partial } = await converse(skilled(ws), chat, query, { signal });
         const summary = replyText(reply);
         const refs = sources.flatMap((ref, i) =>
           summary.includes(`[${i + 1}]`) ? [`[${i + 1}] ${redact(ref.title)}`] : [],
         );
-        return print({ id: chat.id, model: chat.model, summary, sources, usage, partial }, [
-          summary,
-          ...refs,
-          ...(partial ? ["Search covered only part of this folder."] : []),
-        ]);
+        const name = project?.project.name;
+        return print(
+          { id: chat.id, model: chat.model, project: name, summary, sources, usage, partial },
+          [summary, ...refs, ...(partial ? ["Search covered only part of this folder."] : [])],
+        );
       }
       if (!scope.vault) throw new UserError("Choose a folder or use --model for a conversation.");
       const { runTask } = await import("./tasks.ts");
       if (f.local) delete scope.config.model;
-      return answer(await runTask(scope, "ask", query, { signal }));
+      const { project } = await limited(scope, true);
+      return answer(
+        await runTask(skilled(scope), "ask", query, { signal, project: project?.project.name }),
+      );
     }
     if (parts.length > 1 || (parts.length && f.vault))
       throw new UserError("Choose one folder. Use ata -p to ask from the shell.");
@@ -555,6 +633,7 @@ Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
       !parts.length &&
       !f.continue &&
       !f.resume &&
+      typeof f.project !== "string" &&
       (!process.stdin.isTTY || !process.stdout.isTTY || f.json)
     )
       return command.outputHelp();
@@ -573,9 +652,12 @@ try {
   await command.parseAsync();
 } catch (error) {
   if (!(error instanceof CommanderError && !error.exitCode)) {
-    const message =
-      error instanceof CommanderError ? "Invalid arguments. Run ata --help for usage." : explain(error);
-    process.stderr.write(`${flags().json ? json({ error: message }) : chalk.red(message)}\n`);
+    const result =
+      error instanceof CommanderError
+        ? { error: "Invalid arguments. Run ata --help for usage." }
+        : failure(error);
+    const hint = result.draftId ? `\nReview it with ata drafts show ${result.draftId}` : "";
+    process.stderr.write(`${flags().json ? json(result) : chalk.red(result.error + hint)}\n`);
     process.exitCode = signal.aborted ? 130 : 1;
   }
 } finally {

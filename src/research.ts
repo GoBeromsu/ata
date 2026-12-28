@@ -7,23 +7,40 @@ import { z } from "zod";
 import type { Source } from "./capture.ts";
 import type extract from "./extract.ts";
 import type { Extraction } from "./extract.ts";
+import type { Preference } from "./project.ts";
 import { clean, hash, publicUrl, redact, UserError } from "./safety.ts";
 import { type Evidence, forms, MAX_NOTE, searchTerms } from "./vault.ts";
 
-export type Discovery = { items: Evidence[]; source?: Source; notices: string[] };
+export type Ranking = {
+  path: string;
+  rank: number;
+  // Position before local preferences were applied.
+  before: number;
+  original: boolean;
+  preferred?: Preference;
+};
+export type Discovery = {
+  items: Evidence[];
+  source?: Source;
+  notices: string[];
+  ranking?: Ranking[];
+};
+// Covers the final send only. URL checks and the address filtering agent always come first.
+export type Transport = typeof fetch;
+export type ResearchOptions = { transport?: Transport; prefer?: readonly Preference[] };
 const userAgent = "AtaResearch/0.1 (https://github.com/GoBeromsu/ata)";
 const text = (s: string) =>
   redact(s.replace(/<[^>]*>/g, " "))
     .replace(/\s+/g, " ")
     .trim();
 
-async function download(input: string, signal: AbortSignal, json = false) {
+async function download(input: string, signal: AbortSignal, json = false, send: Transport = fetch) {
   if (process.versions.bun) throw new UserError("Use Node 24 for public URL filtering.");
   let url = publicUrl(input);
   try {
     for (let count = 0; count <= 4; count++) {
       signal.throwIfAborted();
-      const res = await fetch(url, {
+      const res = await send(url, {
         headers: {
           "user-agent": userAgent,
           accept: json ? "application/json" : "text/html, text/markdown, text/plain",
@@ -90,8 +107,8 @@ export async function extractHtml(input: Extraction, signal: AbortSignal) {
   }
 }
 
-export async function article(url: string, signal: AbortSignal): Promise<Source> {
-  const response = await download(url, signal);
+export async function article(url: string, signal: AbortSignal, send?: Transport): Promise<Source> {
+  const response = await download(url, signal, false, send);
   const html = response.mime === "text/html" || response.mime === "application/xhtml+xml";
   const result = html
     ? await extractHtml({ html: response.body, url: response.url }, signal)
@@ -201,12 +218,55 @@ export function topicMatches(query: string, groups: Evidence[][], limit: number)
   return { items, partial: matches.length < candidates.size };
 }
 
-export async function research(query: string, limit: number, signal: AbortSignal): Promise<Discovery> {
+function matches(url: URL, { source }: Preference) {
+  const slash = source.indexOf("/");
+  const host = slash < 0 ? source : source.slice(0, slash);
+  const path = slash < 0 ? "" : source.slice(slash);
+  return (
+    (url.hostname === host || url.hostname.endsWith(`.${host}`)) &&
+    `${url.pathname.toLowerCase()}/`.startsWith(`${path}/`)
+  );
+}
+
+// Runs after the responses arrive, so preferences never reach a public service.
+// Original works come first, then the user's order, then the order the services returned.
+export function rankSources(items: readonly Evidence[], prefer: readonly Preference[]) {
+  const rows = items.map((item, i) => {
+    const url = new URL(item.path);
+    const place = prefer.findIndex((p) => matches(url, p));
+    const original = url.hostname === "doi.org";
+    return { item, before: i + 1, original, preferred: prefer[place], place };
+  });
+  const order = (place: number) => (place < 0 ? prefer.length : place);
+  rows.sort(
+    (a, b) =>
+      Number(b.original) - Number(a.original) || order(a.place) - order(b.place) || a.before - b.before,
+  );
+  return {
+    items: rows.map((row) => row.item),
+    ranking: rows.map(
+      ({ item, before, original, preferred }, i): Ranking => ({
+        path: item.path,
+        rank: i + 1,
+        before,
+        original,
+        preferred,
+      }),
+    ),
+  };
+}
+
+export async function research(
+  query: string,
+  limit: number,
+  signal: AbortSignal,
+  { transport, prefer = [] }: ResearchOptions = {},
+): Promise<Discovery> {
   signal.throwIfAborted();
   const request = query.trim();
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(request)) {
-    const source = await article(request, deadline);
+    const source = await article(request, deadline, transport);
     return {
       items: [snippet(source.title, request, source.content, hash(source.raw))],
       source,
@@ -229,8 +289,8 @@ export async function research(query: string, limit: number, signal: AbortSignal
     "https://api.crossref.org/works?" +
     new URLSearchParams({ "query.title": request, rows: n, select: "title,URL,abstract,published" });
   const responses = await Promise.allSettled([
-    download(wiki, deadline, true).then((r) => wikiResults(JSON.parse(r.body), locale)),
-    download(works, deadline, true).then((r) => workResults(JSON.parse(r.body))),
+    download(wiki, deadline, true, transport).then((r) => wikiResults(JSON.parse(r.body), locale)),
+    download(works, deadline, true, transport).then((r) => workResults(JSON.parse(r.body))),
   ]);
   signal.throwIfAborted();
   const notices: string[] = [];
@@ -241,8 +301,10 @@ export async function research(query: string, limit: number, signal: AbortSignal
   });
   if (notices.length === 2)
     throw new UserError("Both topic searches failed. Check your connection or enter a public URL.");
-  const { items, partial } = topicMatches(request, groups, limit);
-  if (partial && items.length < limit)
+  const found = topicMatches(request, groups, prefer.length ? Number.POSITIVE_INFINITY : limit);
+  const ranked = prefer.length ? rankSources(found.items, prefer) : undefined;
+  const items = (ranked?.items ?? found.items).slice(0, limit);
+  if (found.partial && items.length < limit)
     notices.push("Partial topic matches omitted. Try a shorter topic.");
-  return { items, notices };
+  return { items, notices, ...(ranked && { ranking: ranked.ranking.slice(0, limit) }) };
 }

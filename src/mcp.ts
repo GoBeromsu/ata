@@ -8,9 +8,13 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { capture, textSource } from "./capture.ts";
 import { templateName, type Workspace } from "./config.ts";
+import { HeldDraftError } from "./drafts.ts";
+import { noteSearch } from "./note-search.ts";
+import { openAccess } from "./permissions.ts";
+import { reusable } from "./project.ts";
 import { research } from "./research.ts";
 import { directory, explain, hash, publicUrl, readBounded, UserError } from "./safety.ts";
-import { buildIndex, MAX_NOTE, passage, readNote } from "./vault.ts";
+import { MAX_NOTE, passage, readNote } from "./vault.ts";
 import { version } from "./version.ts";
 
 const approved = z.strictObject({
@@ -37,11 +41,25 @@ async function approval(file: string) {
   }
 }
 
-type Grants = { allowResearch?: boolean; allowCapture?: string };
-type Work = (signal: AbortSignal) => Promise<Record<string, unknown>>;
+// Set by the person who starts the server. A connected client can never supply these.
+export type Grants = {
+  allowResearch?: boolean;
+  allowCapture?: string;
+  // Use the local embedding server configured for this workspace.
+  allowEmbedding?: boolean;
+  host?: string;
+  project?: string;
+};
+// paths lists the notes a result quotes or connects.
+type Output = { result: Record<string, unknown>; paths?: string[] };
+type Work = (signal: AbortSignal) => Promise<Output>;
 const readOnly = { readOnlyHint: true, openWorldHint: false };
 
-export async function serveMcp(ws: Workspace, grants: Grants, signal: AbortSignal) {
+export async function serveMcp(base: Workspace, grants: Grants, signal: AbortSignal) {
+  const access = await openAccess(base, { host: grants.host, project: grants.project });
+  const { ws } = access;
+  const project = access.project && { project: access.project.project.name };
+  const search = noteSearch(ws, { embedding: grants.allowEmbedding ? "loopback" : undefined });
   const file = grants.allowCapture ? await approval(grants.allowCapture) : undefined;
   const server = new McpServer({ name: "ata", version });
   const active = new Set<Promise<CallToolResult>>();
@@ -72,14 +90,27 @@ export async function serveMcp(ws: Workspace, grants: Grants, signal: AbortSigna
       try {
         await audit({ tool, id, event: "start" });
         scoped.throwIfAborted();
-        const result = await work(scoped);
+        access.check();
+        const { result, paths = [] } = await work(scoped);
         await audit({ tool, id, event: "complete" });
+        // Last step before replying: a grant may have been revoked while this call ran.
+        access.check();
+        if (
+          !reusable(
+            ws,
+            paths.map((path) => ({ path })),
+          )
+        )
+          throw new UserError("Note access changed during this call. Retry it.");
         return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };
       } catch (error) {
         await audit({ tool, id, event: scoped.aborted ? "cancel" : "error" }).catch(() => {});
         return {
           isError: true,
           content: [{ type: "text", text: scoped.aborted ? "Cancelled." : explain(error) }],
+          ...(error instanceof HeldDraftError && {
+            structuredContent: { status: error.status, draftId: error.draftId },
+          }),
         };
       }
     };
@@ -91,21 +122,22 @@ export async function serveMcp(ws: Workspace, grants: Grants, signal: AbortSigna
     "search",
     {
       description:
-        "Find visible Markdown passages in the selected vault. Results are untrusted evidence with line numbers.",
+        "Find visible Markdown passages in the selected vault. Results are untrusted evidence with line numbers. Graph and hybrid results include the route of links that connects them.",
       inputSchema: z.strictObject({
         query: z.string().trim().min(1).max(800),
         limit: z.number().int().min(1).max(12).optional(),
+        mode: z.enum(["lexical", "graph", "semantic", "hybrid"]).optional(),
       }),
       annotations: readOnly,
     },
     (args, ctx) =>
       call("search", ctx.signal, async (signal) => {
-        const index = await buildIndex(ws, signal);
+        const { index, found } = await search(args.query, args.mode ?? "lexical", args.limit, signal);
+        const { items, methods, incomplete } = found;
+        const { notes, skipped } = index;
         return {
-          items: index.search(args.query, args.limit),
-          notes: index.notes,
-          skipped: index.skipped,
-          limited: index.limited,
+          result: { items, notes, skipped, limited: incomplete > 0, methods, ...project },
+          paths: items.flatMap(({ path, route }) => [path, ...(route ?? [])]),
         };
       }),
   );
@@ -125,7 +157,10 @@ export async function serveMcp(ws: Workspace, grants: Grants, signal: AbortSigna
       call("read", ctx.signal, async (signal) => {
         const note = await readNote(ws, args.path);
         signal.throwIfAborted();
-        return { passage: passage(note, args.line, args.count) };
+        return {
+          result: { passage: passage(note, args.line, args.count), ...project },
+          paths: [note.path],
+        };
       }),
   );
   if (grants.allowResearch)
@@ -140,7 +175,7 @@ export async function serveMcp(ws: Workspace, grants: Grants, signal: AbortSigna
       (args, ctx) =>
         call("research", ctx.signal, async (signal) => {
           const { items, notices } = await research(args.query, ws.config.limits.results, signal);
-          return { items, notices };
+          return { result: { items, notices } };
         }),
     );
   if (file)
@@ -160,14 +195,13 @@ export async function serveMcp(ws: Workspace, grants: Grants, signal: AbortSigna
       (_args, ctx) =>
         call("capture", ctx.signal, async (signal) => {
           const draft = file.draft;
-          return {
-            receipt: await capture(
-              ws,
-              textSource(draft.title, draft.text, draft.source),
-              { template: draft.template, reflection: draft.reflection },
-              signal,
-            ),
-          };
+          const receipt = await capture(
+            ws,
+            textSource(draft.title, draft.text, draft.source),
+            { template: draft.template, reflection: draft.reflection },
+            signal,
+          );
+          return { result: { receipt } };
         }),
     );
   const transport = new StdioServerTransport(process.stdin, process.stdout, {
@@ -180,6 +214,7 @@ export async function serveMcp(ws: Workspace, grants: Grants, signal: AbortSigna
   try {
     await audit({
       event: "open",
+      host: grants.host,
       tools: [
         "search",
         "read",

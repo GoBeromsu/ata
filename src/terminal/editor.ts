@@ -13,7 +13,8 @@ export function composerInput(
   listTheme: SelectListTheme,
   catalog: SlashCommand[],
   state: string,
-  submit: (text: string) => void,
+  // raw is the text as typed. The editor trims its own copy.
+  submit: (text: string, raw: string) => void,
 ) {
   const editor = new Editor(
     ui,
@@ -54,7 +55,7 @@ export function composerInput(
     },
     applyCompletion: (...args) => provider.applyCompletion(...args),
   });
-  editor.onSubmit = submit;
+  editor.onSubmit = (text, details) => submit(text, details?.rawText ?? text);
   editor.focused = true;
   return editor;
 }

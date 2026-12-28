@@ -10,6 +10,7 @@ import {
 import { clean, redact, UserError } from "../safety.ts";
 import type { Interaction } from "../senpi.ts";
 import { type Colors, clipped, type Translate } from "./design.ts";
+import { loginEvents } from "./library.ts";
 
 type Choice = { value: string; label: string; description?: string };
 type Question = { title: string; choices?: Choice[]; filter?: string; hint?: string; save?: boolean };
@@ -135,6 +136,7 @@ export async function signIn(
           )
         ];
   if (!choice) throw new UserError("Choose a provider.");
+  const finished = new AbortController();
   const interaction: Interaction = {
     async prompt(p) {
       const child = p.signal ? AbortSignal.any([signal, p.signal]) : signal;
@@ -148,24 +150,24 @@ export async function signIn(
       else q.hint = t("가려진 입력   Enter 확인   Esc 취소", "Hidden input   Enter submit   Esc cancel");
       return (await choose(q, child)).value;
     },
-    notify(event) {
-      if (event.type === "auth_url" || event.type === "device_code") {
-        const link = new URL(event.type === "auth_url" ? event.url : event.verificationUri);
-        if (link.protocol !== "https:" || link.username || link.password)
-          throw new UserError("Unexpected sign-in address.");
-        const message =
-          event.type === "device_code"
-            ? clean(`${link.hostname}   ${event.userCode}`)
-            : clean(link.hostname);
-        notify(message, link);
-      } else if (event.type === "info" || event.type === "progress") {
-        notify(redact(event.message));
-      }
-    },
+    notify: loginEvents(
+      choice.apiKey,
+      AbortSignal.any([signal, finished.signal]),
+      (status, link, code) => {
+        const label = {
+          waiting: t("인증 대기 중", "Waiting for sign-in"),
+          opening: t("브라우저에서 계속하세요", "Check your browser"),
+          manual: t("Ctrl+Y로 링크를 복사하세요", "Copy the link with Ctrl+Y"),
+          device: clean(code ?? ""),
+        };
+        notify([link?.hostname, label[status]].filter(Boolean).join("  ·  "), link);
+      },
+    ),
   };
   try {
     await login(choice.provider, choice.apiKey, signal, interaction);
   } finally {
+    finished.abort();
     notify("");
   }
   return choice.provider;

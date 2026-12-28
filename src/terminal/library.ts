@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Workspace } from "../config.ts";
 import { UserError } from "../safety.ts";
+import type { Interaction } from "../senpi.ts";
 import { markdownPaths, readNote } from "../vault.ts";
 
 export async function shelf(ws: Workspace, signal: AbortSignal) {
@@ -49,4 +50,32 @@ export async function openLogin(url: URL, signal: AbortSignal) {
   if (url.protocol !== "https:" || url.username || url.password)
     throw new UserError("Invalid login URL.");
   await openDefault(url.href, signal, "Unable to open a browser. Use Ctrl+Y to copy the link.");
+}
+
+export function loginEvents(
+  apiKey: boolean,
+  signal: AbortSignal,
+  show: (status: "opening" | "manual" | "waiting" | "device", link?: URL, code?: string) => void,
+): Interaction["notify"] {
+  let link: URL | undefined;
+  return (event) => {
+    if (signal.aborted || apiKey) return;
+    if (event.type === "progress" || event.type === "info") {
+      if (!link) show("waiting");
+      return;
+    }
+    if (link) return;
+    const address = event.type === "auth_url" ? event.url : event.verificationUri;
+    const url = URL.parse(address);
+    if (url?.protocol !== "https:" || url.username || url.password)
+      throw new UserError("Unexpected sign-in address.");
+    link = url;
+    if (event.type === "device_code") return show("device", url, event.userCode);
+    if (process.env.SSH_TTY || process.env.SSH_CLIENT || process.env.SSH_CONNECTION)
+      return show("manual", url);
+    show("opening", url);
+    void openLogin(url, signal).catch(() => {
+      if (!signal.aborted) show("manual", url);
+    });
+  };
 }

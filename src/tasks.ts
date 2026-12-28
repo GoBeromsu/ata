@@ -5,12 +5,36 @@ import lockfile from "proper-lockfile";
 import { z } from "zod";
 import type { Source } from "./capture.ts";
 import { modelName, type Workspace } from "./config.ts";
-import type { Mode } from "./profile.ts";
-import { research } from "./research.ts";
-import { clean, directory, exclusive, publicUrl, redact, statIfPresent, UserError } from "./safety.ts";
-import { synthesize, type Usage } from "./senpi.ts";
-import { buildIndex, type Evidence } from "./vault.ts";
+import { currentScope } from "./context.ts";
+import { checkFidelity, type Fidelity, type FidelitySource, unverified } from "./fidelity.ts";
+import { type Mode, styledRequest } from "./profile.ts";
+import {
+  openProject,
+  type ProjectRequest,
+  pinnedEvidence,
+  reusable,
+  type StyleExample,
+  styleExamples,
+  visibleEvidence,
+} from "./project.ts";
+import { type Ranking, research, type Transport } from "./research.ts";
+import {
+  clean,
+  directory,
+  exclusive,
+  hash,
+  publicUrl,
+  redact,
+  statIfPresent,
+  UserError,
+} from "./safety.ts";
+import { noteStamp } from "./scope.ts";
+import type { LocalEmbedding } from "./search-embedding.ts";
+import type { SearchMode } from "./search-index.ts";
+import { type Execution, synthesize, type Usage } from "./senpi.ts";
+import { buildIndex, type Evidence, readNote } from "./vault.ts";
 
+const reference = z.object({ path: z.string(), line: z.number(), digest: z.string() });
 const record = z.object({
   mode: z.enum(["ask", "verify", "compose", "research"]),
   query: z.string().min(1).max(4000),
@@ -19,7 +43,11 @@ const record = z.object({
   started: z.string(),
   ended: z.string().optional(),
   attempt: z.number().int().positive(),
-  sources: z.array(z.object({ path: z.string(), line: z.number(), digest: z.string() })).default([]),
+  sources: z.array(reference).default([]),
+  project: z.object({ name: z.string(), revision: z.string() }).optional(),
+  search: z.enum(["lexical", "graph", "semantic", "hybrid"]).optional(),
+  // Examples that shaped the wording. They are never part of sources.
+  style: z.array(reference).optional(),
   usage: z
     .object({
       input: z.number(),
@@ -41,10 +69,50 @@ export type Answer = {
   items: Evidence[];
   notices: string[];
   source?: Source;
+  methods?: SearchMode[];
+  ranking?: Ranking[];
+  fidelity?: Fidelity;
 };
 
-type Hooks = {
+// Not part of Job, JSON output or the session log. Only the actual returned Answer can be saved.
+const compositions = new WeakMap<
+  Answer,
+  {
+    readonly base: Workspace;
+    readonly workspace: Workspace;
+    readonly scope: string;
+    readonly digest: string;
+    readonly query: string;
+    readonly execution: Execution;
+    readonly paths: readonly { path: string; stamp?: string }[];
+  }
+>();
+
+const scopeKey = (ws: Workspace) => {
+  const { project, revision } = currentScope(ws);
+  return hash(JSON.stringify([ws.state, project, revision]));
+};
+
+export function composition(ws: Workspace, answer: Answer) {
+  const saved = compositions.get(answer);
+  if (
+    !saved ||
+    saved.base !== ws ||
+    saved.scope !== scopeKey(ws) ||
+    saved.digest !== hash(JSON.stringify(answer)) ||
+    saved.paths.some(({ path, stamp }) => !stamp || stamp !== noteStamp(saved.workspace, path))
+  )
+    throw new UserError("Original composition unavailable or changed.");
+  return { query: saved.query, execution: structuredClone(saved.execution) };
+}
+
+export type Hooks = {
   signal: AbortSignal;
+  // Name of a saved project. A retry keeps the project of the original run.
+  project?: string;
+  searchMode?: SearchMode;
+  embedding?: LocalEmbedding;
+  transport?: Transport;
   onProgress?: (stage: string) => void;
   onStart?: (id: string) => void;
   onModelFailure?: (answer: Answer) => void;
@@ -97,57 +165,144 @@ function checked(mode: Mode, raw: string) {
   return query;
 }
 
-async function collect(ws: Workspace, run: Run, hooks: Hooks) {
+type Collected = Pick<Answer, "items" | "notices" | "source" | "methods" | "ranking"> & {
+  examples: StyleExample[];
+};
+
+// The numbered source tools accept at most twelve passages.
+const MAX_ITEMS = 12;
+async function collect(
+  ws: Workspace,
+  run: Run,
+  hooks: Hooks,
+  request?: ProjectRequest,
+): Promise<Collected> {
+  const limit = ws.config.limits.results;
   if (run.mode === "research") {
     hooks.onProgress?.("Public sources");
-    return research(run.query, ws.config.limits.results, hooks.signal);
+    const { transport } = hooks;
+    const found = await research(run.query, limit, hooks.signal, {
+      transport,
+      prefer: request?.project.prefer,
+    });
+    return { ...found, examples: [] };
   }
   hooks.onProgress?.("Searching Markdown");
-  const index = await buildIndex(ws, hooks.signal);
+  const index = await buildIndex(ws, hooks.signal, { embedding: hooks.embedding });
   const notices: string[] = [];
   if (index.skipped) notices.push(`${index.skipped} unreadable or oversized notes skipped.`);
   if (index.limited)
     notices.push("Index limit reached. Narrow the vault to search the remaining files.");
-  return { items: index.search(run.query), notices, source: undefined };
+  const style =
+    request && run.mode === "compose" ? await styleExamples(request) : { examples: [], changed: 0 };
+  if (style.changed)
+    notices.push(`${style.changed} style examples changed since approval and were not used.`);
+  const { examples } = style;
+  const { items: found, methods } = index.retrieve(run.query, run.search, limit + examples.length);
+  const pins = request ? await pinnedEvidence(request, found) : { items: [], unavailable: 0 };
+  if (pins.unavailable) notices.push(`${pins.unavailable} pinned notes could not be read.`);
+  // A style example is evidence only if it was also pinned.
+  const skip = new Set([...pins.items, ...examples].map((e) => e.path));
+  const others = found.filter((e) => !skip.has(e.path)).slice(0, limit);
+  return { items: [...pins.items, ...others].slice(0, MAX_ITEMS), notices, methods, examples };
 }
 
-async function execute(ws: Workspace, manager: SessionManager, run: Run, hooks: Hooks): Promise<Answer> {
+async function originals(ws: Workspace, items: Evidence[]): Promise<FidelitySource[]> {
+  return Promise.all(
+    items.map(async ({ path, digest, source, line, text }) => {
+      const note = await readNote(ws, path).catch((error) => {
+        // The draft already exists. Fall back to the excerpt the model received.
+        if (error instanceof UserError) return;
+        throw error;
+      });
+      return note?.digest === digest
+        ? { path, digest, source, line: 1, lines: note.lines }
+        : { path, digest, source, line, lines: text.split("\n") };
+    }),
+  );
+}
+
+async function execute(
+  base: Workspace,
+  manager: SessionManager,
+  run: Run,
+  hooks: Hooks,
+  request?: ProjectRequest,
+  original = run.query,
+): Promise<Answer> {
+  const ws = request?.ws ?? base;
+  const scope = scopeKey(base);
   const { signal, onProgress } = hooks;
   const id = manager.getSessionId();
   manager.appendCustomEntry(marker, run);
   const deadline = AbortSignal.timeout(ws.config.limits.seconds * 1000);
   const combined = AbortSignal.any([signal, deadline]);
-  let evidence: Awaited<ReturnType<typeof collect>> | undefined;
+  let evidence: Collected | undefined;
+  const recheck = ({ items, examples }: Collected) => {
+    if (!reusable(ws, items) || !reusable(request?.styles ?? ws, examples))
+      throw new UserError("Access to a selected note changed during this request. Retry it.");
+  };
   try {
     hooks.onStart?.(id);
     combined.throwIfAborted();
-    evidence = await collect(ws, run, { ...hooks, signal: combined });
-    const { source, items, notices } = evidence;
+    evidence = await collect(ws, run, { ...hooks, signal: combined }, request);
+    const { source, items, notices, methods, ranking, examples } = evidence;
+    if (examples.length)
+      run.style = examples.map(({ path, line, digest }) => ({ path: redact(path), line, digest }));
+    recheck(evidence);
     run.sources = items.map(({ path, line, digest }) => ({ path: redact(path), line, digest }));
     combined.throwIfAborted();
     let summary: string | undefined;
+    let execution: Execution | undefined;
+    const paths =
+      run.mode === "compose"
+        ? items
+            .flatMap((item) => [item.path, ...(item.route ?? [])])
+            .map((path) => ({ path, stamp: noteStamp(ws, path) }))
+        : [];
+    let fidelity: Fidelity | undefined;
     if (!items.length) notices.push("No matching evidence. Try a shorter query or another source.");
     else if (run.model) {
       onProgress?.("Reading evidence");
       summary = await synthesize(ws, {
         query: source
           ? `What is this page for? Summarize its key point and cite [1].\n${run.query}`
-          : run.query,
+          : styledRequest(run.query, examples),
         model: run.model,
         mode: run.mode,
         items,
         signal: combined,
         onProgress,
+        onExecution(value) {
+          execution = value;
+        },
         onUsage: (usage: Usage) => {
           run.usage = usage;
         },
       });
+      recheck(evidence);
+      if (run.mode === "compose") {
+        fidelity = checkFidelity(summary, run.query, await originals(ws, items));
+        const count = unverified(fidelity);
+        if (count) notices.push(`${count} quotations or links do not match the evidence exactly.`);
+      }
     } else if (run.mode !== "research")
       notices.push("Source excerpts only. Choose a model with ata model for synthesis.");
     combined.throwIfAborted();
     run.status = "completed";
     run.ended = new Date().toISOString();
-    return { job: { id, ...run }, summary, items, notices, source };
+    const answer = { job: { id, ...run }, summary, items, notices, source, methods, ranking, fidelity };
+    if (run.mode === "compose" && execution && summary)
+      compositions.set(answer, {
+        base,
+        workspace: ws,
+        scope,
+        digest: hash(JSON.stringify(answer)),
+        query: original,
+        execution,
+        paths,
+      });
+    return answer;
   } catch (error) {
     const interrupted =
       combined.aborted ||
@@ -159,7 +314,9 @@ async function execute(ws: Workspace, manager: SessionManager, run: Run, hooks: 
       );
     if (evidence?.items.length && run.model) {
       run.ended = new Date().toISOString();
-      hooks.onModelFailure?.({ job: { id, ...run }, ...evidence });
+      const { examples: _, ...answer } = evidence;
+      const items = visibleEvidence(ws, evidence.items);
+      hooks.onModelFailure?.({ job: { id, ...run }, ...answer, items });
     }
     throw error;
   } finally {
@@ -169,7 +326,8 @@ async function execute(ws: Workspace, manager: SessionManager, run: Run, hooks: 
 }
 
 export async function runTask(ws: Workspace, mode: Mode, query: string, hooks: Hooks) {
-  const request = checked(mode, query);
+  const text = checked(mode, query);
+  const request = hooks.project === undefined ? undefined : await openProject(ws, hooks.project);
   const dir = await directory(pathToSessions(ws));
   const manager = SessionManager.create(dirname(dir), dir);
   const file = manager.getSessionFile();
@@ -183,7 +341,9 @@ export async function runTask(ws: Workspace, mode: Mode, query: string, hooks: H
         manager,
         {
           mode,
-          query: request,
+          query: text,
+          project: request && { name: request.project.name, revision: request.project.revision },
+          search: hooks.searchMode,
           status: "running",
           model: ws.config.model,
           attempt: 1,
@@ -191,6 +351,8 @@ export async function runTask(ws: Workspace, mode: Mode, query: string, hooks: H
           sources: [],
         },
         hooks,
+        request,
+        query,
       );
     },
     false,
@@ -208,11 +370,14 @@ export async function resume(ws: Workspace, id: string | undefined, hooks: Hooks
       const previous = await latest(manager);
       if (!previous || previous.status === "completed")
         throw new UserError("Only interrupted or failed work can be retried.");
-      const { mode, model, query, attempt } = previous;
+      const { mode, model, query, attempt, project, search } = previous;
       if (model && model !== ws.config.model)
         throw new UserError(
           `Resume requires the original model ${model}. Select it explicitly or start a new local question.`,
         );
+      if (hooks.project !== undefined && hooks.project !== project?.name)
+        throw new UserError("Resume requires the original project. Start a new question instead.");
+      const request = project && (await openProject(ws, project.name));
       return execute(
         ws,
         manager,
@@ -220,12 +385,15 @@ export async function resume(ws: Workspace, id: string | undefined, hooks: Hooks
           mode,
           model,
           query: checked(mode, query),
+          project: request && { name: request.project.name, revision: request.project.revision },
+          search,
           attempt: attempt + 1,
           status: "running",
           started: new Date().toISOString(),
           sources: [],
         },
         hooks,
+        request,
       );
     },
     false,

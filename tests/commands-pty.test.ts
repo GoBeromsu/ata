@@ -1,0 +1,962 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { watch } from "node:fs";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { dirname, join, resolve } from "node:path";
+import { type TestContext, test } from "node:test";
+import { pathToFileURL } from "node:url";
+import { TerminalScreen, TerminalSession } from "@earendil-works/pi-pty";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { createProject, editProject, loadProject } from "../src/commands.ts";
+import type { Workspace } from "../src/config.ts";
+import { palette } from "../src/terminal/design.ts";
+import { commands, heldPage, help, type Page, show } from "../src/terminal/views.ts";
+import { readNote } from "../src/vault.ts";
+import { fixture } from "./fixture.ts";
+import { provider } from "./provider.ts";
+
+type Environment = { root: string; env: Record<string, string | undefined> };
+type Launch = { cols?: number; rows?: number; cwd?: string; node?: string[] };
+const LIMIT = 10_000;
+// No wait is open-ended: it settles on the observed state or fails with what was last seen.
+async function bounded<T>(wait: Promise<T>, describe: () => string) {
+  const limit = AbortSignal.timeout(LIMIT);
+  const late = Promise.withResolvers<never>();
+  const fail = () => late.reject(new assert.AssertionError({ message: describe() }));
+  limit.addEventListener("abort", fail, { once: true });
+  try {
+    return await Promise.race([wait, late.promise]);
+  } finally {
+    limit.removeEventListener("abort", fail);
+  }
+}
+const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+// The composer row once it holds the start of the pasted text.
+const typed = (value: string) =>
+  new RegExp(
+    `│ › ${escaped(
+      Array.from(value.split("\n")[0] ?? "")
+        .slice(0, 6)
+        .join(""),
+    )}`,
+  );
+// A sentence on screen, wherever a narrow terminal wrapped it.
+const said = (sentence: string) => new RegExp(escaped(sentence).replaceAll(" ", "\\s+"));
+
+// Every wait is on the screen itself: a pattern is checked whenever the terminal has drawn output.
+async function launch(t: TestContext, { root, env }: Environment, args: string[], options: Launch = {}) {
+  const { cols = 80, rows = 30, cwd = root, node = [] } = options;
+  const screen = new TerminalScreen({ cols, rows });
+  const pty = new TerminalSession({
+    command: process.execPath,
+    args: [...node, resolve("src/cli.ts"), ...args],
+    cwd,
+    cols,
+    rows,
+    timeoutMs: 60_000,
+    env: {
+      ...env,
+      TMPDIR: root,
+      TERM: "xterm-256color",
+      COLORTERM: "truecolor",
+      ATA_LANG: undefined,
+      LANG: "en_US.UTF-8",
+      NO_COLOR: undefined,
+      FORCE_COLOR: "3",
+      NODE_TEST_CONTEXT: undefined,
+      ATA_REDUCED_MOTION: "1",
+    },
+  });
+  let bytes = "";
+  let display = "";
+  let drawn = Promise.resolve();
+  const waiting = new Set<() => void>();
+  const notify = () => {
+    for (const check of [...waiting]) check();
+  };
+  const decoder = new TextDecoder();
+  pty.onData((chunk) => {
+    const part = decoder.decode(chunk, { stream: true });
+    bytes += part;
+    drawn = drawn
+      .then(() => screen.feed(part))
+      .then(() => {
+        display = screen.snapshot().visibleGrid.join("\n");
+        notify();
+      });
+  });
+  pty.onExit(() => void drawn.then(notify));
+  pty.start();
+  t.after(async () => {
+    if (!pty.exited) await pty.terminate();
+    screen.dispose();
+  });
+  assert.equal(pty.backend, "native");
+  function see(pattern: RegExp) {
+    const { promise, resolve: found, reject } = Promise.withResolvers<string>();
+    const check = () => {
+      if (pattern.test(display)) found(display);
+      else if (pty.exited) reject(new Error(`The terminal exited before ${pattern}\n${display}`));
+    };
+    waiting.add(check);
+    check();
+    return bounded(promise, () => `Screen did not match ${pattern}\n${display}`).finally(() =>
+      waiting.delete(check),
+    );
+  }
+  const send = (value: string) => assert.ok(pty.write(value).ok);
+  return {
+    see,
+    send,
+    bytes: () => bytes,
+    // Paste, wait until the composer shows the text, then press Enter.
+    async enter(value: string) {
+      send(`\x1b[200~${value}\x1b[201~`);
+      await see(typed(value));
+      send("\r");
+    },
+    // Cancel is the first choice of every confirmation. Move to the named one, then Enter.
+    async accept(label: string) {
+      send("\x1b[B");
+      await see(new RegExp(`→ ${label}`));
+      send("\r");
+    },
+    async close() {
+      send("\x04");
+      const exit = await pty.waitExit();
+      assert.equal(exit.exitCode, 0);
+      assert.ok(bytes.includes("\x1b[?1049l"));
+    },
+    async exitCode() {
+      return (await bounded(pty.waitExit(), () => `The terminal kept running\n${display}`)).exitCode;
+    },
+  };
+}
+
+// Resolves once read() finds the state it looks for, checked on every change in the folder.
+function fileState<T>(folder: string, read: () => Promise<T | undefined>) {
+  const { promise, resolve: found } = Promise.withResolvers<T>();
+  let reading = Promise.resolve();
+  const check = () => {
+    reading = reading.then(async () => {
+      const value = await read().catch(() => undefined);
+      if (value !== undefined) found(value);
+    });
+  };
+  const watcher = watch(folder, check);
+  check();
+  return bounded(promise, () => `No expected change in ${folder}`).finally(() => watcher.close());
+}
+
+async function notes(ws: Workspace, rows: Record<string, string>) {
+  for (const [path, text] of Object.entries(rows)) {
+    await mkdir(dirname(join(ws.vault, path)), { recursive: true });
+    await writeFile(join(ws.vault, path), text);
+  }
+}
+const text = (ws: Workspace, path: string) => readFile(join(ws.vault, path), "utf8");
+const tree = async (folder: string) => (await readdir(folder, { recursive: true })).sort();
+const present = (path: string) =>
+  readFile(path).then(
+    () => true,
+    () => false,
+  );
+
+const ready = /메시지를 입력하세요/;
+// The page is on screen and the command has finished: the composer is empty again.
+const done = (pattern: RegExp, prompt = ready) =>
+  new RegExp(`${pattern.source}[\\s\\S]*${prompt.source}`);
+const asking = /→ 취소[\s\S]*Enter 확인/;
+
+const harbor = {
+  "Work/Plan.md": "# Harbor plan\n\nSee [[Work/Detail]].",
+  "Work/Detail.md": "# Quiet detail\n\nLINKED_MARK",
+  "Work/Hidden.md": "# Harbor hidden\n\nHIDDEN_MARK",
+  "Home/Diary.md": "# Harbor diary\n\n항구에서 직접 쓴 문장입니다. DIARY_MARK",
+};
+
+test("Help names every command in both languages, and new pages stay within narrow widths", () => {
+  for (const t of [(ko: string) => ko, (_: string, en: string) => en]) {
+    const page = help(t);
+    for (const { name } of commands(t)) assert.ok(page.text?.includes(`\x60/${name}`), name);
+  }
+  const korean = (ko: string) => ko;
+  const literal: Page = {
+    title: "저장 미리보기",
+    warning: "확인되지 않은 인용이 있어 저장할 수 없습니다. ".repeat(4),
+    blocks: [
+      { label: "사용자 발화", lines: [`${"한국어 문장 ".repeat(40)}\n    들여쓴 줄\n\t탭 줄`] },
+      { label: "삭제", mark: "-", lines: ["가".repeat(200)] },
+      { label: "빈 구역", lines: [] },
+    ],
+    rows: [{ label: `Work/${"긴이름".repeat(40)}.md`, detail: "ata 밖에서 바뀜  ·  정상" }],
+    select: ["/read Work/x.md"],
+  };
+  const pages = [
+    help(korean),
+    heldPage({ error: "Draft held", status: "held", draftId: "0".repeat(36) }, korean),
+    heldPage(
+      { error: "Publication interrupted", status: "partial", operationId: "1".repeat(36) },
+      korean,
+    ),
+    literal,
+  ];
+  for (const w of [24, 36, 44, 52, 80, 132])
+    for (const level of [0, 3] as const)
+      for (const page of pages)
+        for (const line of show(page, w, palette(false, level), korean))
+          assert.ok(visibleWidth(line) <= w, `${w}: ${line}`);
+  const shown = show(literal, 44, palette(false, 0), korean).join("\n");
+  assert.match(shown, /│ {5}들여쓴 줄/);
+  assert.match(shown, /\[1\] {2}Work\//);
+  assert.doesNotMatch(shown, /…/);
+});
+
+for (const cols of [44, 80])
+  test(`Project choice, pins, exclusions and a style example limit search and read at ${cols} columns`, async (t) => {
+    const f = await fixture(t);
+    await notes(f.ws, harbor);
+    const inputs: string[] = [];
+    const server = createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const { input } = JSON.parse(raw) as { input: string[] };
+      inputs.push(...input);
+      const data = input.map((value, index) => ({
+        index,
+        embedding: /LINKED_MARK|submarine/.test(value) ? [1, 0] : [0, 1],
+      }));
+      res.end(JSON.stringify({ data }));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const embedding = {
+      version: 1,
+      endpoint: `http://127.0.0.1:${address.port}/v1/embeddings`,
+      model: "local",
+      dimensions: 2,
+    };
+    const term = await launch(t, f, ["--lang", "ko"], { cols });
+    await term.see(ready);
+    await term.enter("/project");
+    await term.see(done(/아직 프로젝트가 없습니다/));
+    await term.enter("/pin Work/Plan.md");
+    await term.see(said("먼저 /project 로 프로젝트를 고르세요"));
+    await term.enter("/project create alpha | Work");
+    await term.see(done(/프로젝트를 만들었습니다[\s\S]*폴더\s+│ Work/));
+    await term.enter("/project");
+    await term.see(/프로젝트 선택[\s\S]*→ 프로젝트 없음[\s\S]*alpha/);
+    await term.accept("alpha");
+    await term.see(done(/프로젝트 alpha · 새 대화를 시작합니다[\s\S]*alpha · vault/));
+
+    await term.enter("/search harbor");
+    const whole = await term.see(done(/3 결과 {2}· {2}키워드 \+ 링크/));
+    assert.match(whole, /Quiet detail/);
+    assert.match(whole, /Harbor plan/);
+    assert.doesNotMatch(whole, /Harbor diary/);
+    const hidden = /\[(\d)\]\s+Harbor hidden/.exec(whole)?.[1];
+    assert.ok(hidden);
+    await term.enter(`/exclude ${hidden}`);
+    await term.see(done(/제외\s+│ Work\/Hidden\.md/));
+    await term.enter("/search harbor");
+    assert.doesNotMatch(await term.see(done(/2 결과/)), /Harbor hidden|Harbor diary/);
+    await term.enter("/search --mode lexical harbor");
+    const lexical = await term.see(done(/1 결과 {2}· {2}키워드\s*\n/));
+    assert.match(lexical, /Harbor plan/);
+    assert.doesNotMatch(lexical, /Quiet detail|링크/);
+    await term.enter("/search --mode graph harbor");
+    const graph = await term.see(done(/1 결과[\s\S]*Quiet detail/));
+    assert.doesNotMatch(graph, /Harbor plan/);
+    await term.enter("/search --mode semantic submarine");
+    await term.see(/embedding\.json/);
+    assert.equal(inputs.length, 0);
+    await writeFile(join(f.ws.state, "embedding.json"), JSON.stringify(embedding), { mode: 0o600 });
+    await term.enter("/search --mode semantic submarine");
+    await term.see(done(/· {2}의미[\s\S]*\[1\]\s+Quiet detail/));
+    assert.ok(inputs.some((value) => value.includes("LINKED_MARK")));
+    assert.doesNotMatch(inputs.join("\n"), /HIDDEN_MARK|DIARY_MARK/);
+    const sent = inputs.length;
+    await term.enter("/search --mode hybrid harbor");
+    await term.see(done(/2 결과 {2}· {2}키워드 \+ 링크/));
+    assert.equal(inputs.length, sent);
+    await term.enter("/search --mode magic harbor");
+    await term.see(said("검색 방식은 lexical, semantic, graph, hybrid"));
+
+    await term.enter("/read Home/Diary.md");
+    await term.see(said("허용 범위 밖입니다"));
+    await term.enter("/pin Home/Diary.md --line 3");
+    await term.see(done(/고정한 근거\s+│ Home\/Diary\.md:3/));
+    await term.enter("/read Home/Diary.md");
+    await term.see(done(/항구에서 직접 쓴 문장입니다/));
+    await term.enter("/search --mode lexical DIARY_MARK");
+    await term.see(done(/\[1\]\s+Harbor diary/));
+    await term.enter("/style 1");
+    await term.see(done(/문체 예문\s+│ Home\/Diary\.md:3/));
+    await term.enter("/style");
+    await term.see(done(/문체 예문\s+alpha\s+· {4}Home\/Diary\.md:3/));
+    const saved = await loadProject(f.ws, "alpha");
+    assert.deepEqual(saved.exclude, [{ path: "Work/Hidden.md" }]);
+    assert.deepEqual(saved.pin, [{ path: "Home/Diary.md", line: 3 }]);
+    assert.deepEqual(
+      saved.style.map(({ path, line, end }) => ({ path, line, end })),
+      [{ path: "Home/Diary.md", line: 3, end: 3 }],
+    );
+
+    await term.enter("/project off");
+    assert.doesNotMatch(await term.see(done(/프로젝트 없음 · 새 대화를 시작합니다/)), /alpha · vault/);
+    await term.enter("/search harbor");
+    await term.see(done(/4 결과/));
+    await term.close();
+    assert.deepEqual(await tree(f.ws.vault), [...Object.keys(harbor), "Home", "Work"].sort());
+  });
+
+test("Switching projects opens a new chat, and an earlier chat reopens only in its own project", async (t) => {
+  const f = await provider(t);
+  await notes(f.ws, {
+    "Work/Plan.md": "# Harbor plan\n\nWORK_MARK",
+    "Home/Diary.md": "# Harbor diary\n\nHOME_MARK",
+  });
+  await createProject(f.ws, "alpha", ["Work"]);
+  await createProject(f.ws, "beta", ["Home"]);
+  const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "ko"]);
+  await term.see(ready);
+  await term.enter("/project alpha");
+  await term.see(done(/프로젝트 alpha · 새 대화를 시작합니다/));
+  f.behavior.answer = "알파 답변";
+  await term.enter("알파 질문");
+  await term.see(done(/알파 답변/));
+  await term.enter("/project beta");
+  const fresh = await term.see(done(/프로젝트 beta · 새 대화를 시작합니다[\s\S]*beta · vault/));
+  assert.doesNotMatch(fresh, /알파/);
+  await term.enter("/search harbor");
+  assert.doesNotMatch(await term.see(done(/1 결과[\s\S]*Harbor diary/)), /Harbor plan/);
+  await term.enter("/home");
+  await term.see(/Ataraxia/);
+  f.behavior.answer = "베타 답변";
+  await term.enter("베타 질문");
+  await term.see(done(/베타 답변/));
+  assert.equal(f.requests.length, 2);
+  assert.doesNotMatch(JSON.stringify(f.requests[1]), /알파/);
+
+  term.send("\x12");
+  await term.see(/대화 이어가기[\s\S]*알파 질문/);
+  term.send("알파");
+  await term.see(/→ 알파 질문/);
+  term.send("\r");
+  assert.match(await term.see(done(said("다른 프로젝트의 대화입니다"))), /베타 답변/);
+  await term.enter("/project alpha");
+  await term.see(done(/프로젝트 alpha · 새 대화를 시작합니다/));
+  term.send("\x12");
+  await term.see(/대화 이어가기[\s\S]*알파 질문/);
+  term.send("알파");
+  await term.see(/→ 알파 질문/);
+  term.send("\r");
+  assert.doesNotMatch(await term.see(done(/알파 답변/)), /베타/);
+  assert.equal(f.requests.length, 2);
+  await term.close();
+});
+
+test("A paired code folder selects its project at launch, and --no-project ignores it", async (t) => {
+  const f = await fixture(t);
+  await notes(f.ws, harbor);
+  await createProject(f.ws, "alpha", ["Work"]);
+  const code = join(f.root, "code");
+  await mkdir(code);
+  await editProject(f.ws, "alpha", { action: "pair", folder: code });
+  const paired = await launch(t, f, ["--lang", "ko"], { cols: 44, cwd: code });
+  await paired.see(/이 폴더와 연결된 프로젝트 alpha[\s\S]*alpha · vault/);
+  await paired.enter("/search harbor");
+  assert.doesNotMatch(await paired.see(done(/3 결과/)), /Harbor diary/);
+  await paired.close();
+  const plain = await launch(t, f, ["--no-project", "--lang", "ko"], { cols: 44, cwd: code });
+  assert.doesNotMatch(await plain.see(ready), /alpha/);
+  await plain.enter("/search harbor");
+  await plain.see(done(/4 결과/));
+  await plain.close();
+});
+
+// Preload for the child process: the project file is removed while the terminal module loads,
+// which is after cli.ts has checked that the project opens.
+const vanishing = (file: string) => `
+import { rmSync } from "node:fs";
+import { registerHooks } from "node:module";
+registerHooks({
+  load(url, context, next) {
+    if (url.endsWith("/src/terminal/app.ts")) rmSync(${JSON.stringify(file)});
+    return next(url, context);
+  },
+});
+`;
+
+test("--project opens a Korean-named project at launch, and a project or folder gone by then opens nothing", async (t) => {
+  const f = await fixture(t);
+  await notes(f.ws, harbor);
+  const name = "항해 일지";
+  await createProject(f.ws, name, ["Work"]);
+  // Decomposed, as macOS spells a name that came from a file.
+  const args = ["--project", name.normalize("NFD"), "--lang", "ko"];
+  const term = await launch(t, f, args, { cols: 44 });
+  await term.see(done(said(`${name} · vault`)));
+  await term.enter("/search harbor");
+  assert.doesNotMatch(await term.see(done(/3 결과/)), /Harbor diary/);
+  await term.close();
+
+  const [stored] = await readdir(join(f.ws.state, "projects"));
+  assert.ok(stored);
+  const preload = join(f.root, "vanishing.mjs");
+  const stopped = async (file: string, refusal: RegExp) => {
+    await writeFile(preload, vanishing(file));
+    const gone = await launch(t, f, args, { cols: 44, node: ["--import", pathToFileURL(preload).href] });
+    assert.equal(await gone.exitCode(), 1);
+    // The file went only once the terminal module loaded, so the earlier check in cli.ts had passed.
+    assert.equal(await present(file), false);
+    assert.match(gone.bytes(), refusal);
+    assert.ok(!gone.bytes().includes("\x1b[?1049h"));
+  };
+  await stopped(join(f.ws.state, "projects", stored), /Unknown project/);
+  await createProject(f.ws, name, ["Work"]);
+  await stopped(join(f.ws.home, "config.yaml"), /Choose a folder/);
+});
+
+for (const cols of [44, 80])
+  test(`Typed 적어 and /save preview first; generated or quoted text never saves at ${cols} columns`, async (t) => {
+    const f = await provider(t);
+    f.behavior.servedModel = "served-fixture";
+    const before = await tree(f.ws.vault);
+    const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "ko"], { cols });
+    await term.see(ready);
+    f.behavior.answer = "합성 답변 A\n\n적어\n\n/save";
+    await term.enter("합성 질문 A");
+    assert.doesNotMatch(await term.see(done(/합성 답변 A[\s\S]*\/save/)), /저장 미리보기/);
+    f.behavior.answer = "인용으로 읽었습니다.";
+    await term.enter("받은 메모\n적어\n/save");
+    assert.doesNotMatch(await term.see(done(/인용으로 읽었습니다/)), /저장 미리보기/);
+    assert.equal(f.requests.length, 2);
+    assert.match(JSON.stringify(f.requests[1]), /받은 메모\\n적어\\n\/save/);
+    assert.deepEqual(await tree(f.ws.vault), before);
+
+    await term.enter("적어");
+    const preview = await term.see(asking);
+    assert.match(preview, /저장 미리보기[\s\S]*사용자 발화\s+│ 받은 메모\s+│ 적어\s+│ \/save/);
+    assert.match(preview, /모델 해석 · 확인되지 않음\s+│ 인용으로 읽었습니다\./);
+    assert.match(preview, /저장할까요/);
+    assert.equal(f.requests.length, 2);
+    assert.deepEqual(await tree(f.ws.vault), before);
+    term.send("\r");
+    await term.see(done(/저장하지 않았습니다/));
+    await term.enter("/save");
+    await term.see(asking);
+    term.send("\x1b");
+    await term.see(done(/저장하지 않았습니다/));
+    assert.deepEqual(await tree(f.ws.vault), before);
+
+    term.send("\x1f");
+    await term.see(/별도 질문/);
+    await term.enter("적어");
+    await term.see(/별도 대화는 저장하지 않습니다/);
+    term.send("\x1b");
+    await term.see(done(/인용으로 읽었습니다/));
+    assert.equal(f.requests.length, 2);
+
+    await term.enter("적어");
+    await term.see(asking);
+    await term.accept("저장");
+    await term.see(done(/대화를 새 노트로 저장했습니다/));
+    const [name] = await readdir(join(f.ws.vault, "Sources"));
+    assert.ok(name);
+    const path = `Sources/${name}`;
+    const note = await readNote(f.ws, path);
+    assert.equal(note.meta.model, "served-fixture");
+    assert.equal(note.meta.authorship, "mixed");
+    assert.equal(note.meta.protected, true);
+    const stored = await text(f.ws, path);
+    assert.ok(stored.includes("받은 메모\n적어\n/save"));
+    assert.ok(stored.includes("인용으로 읽었습니다."));
+    const kept = await tree(f.ws.vault);
+
+    await term.enter(`/edit ${path} --allow-body | 바꾼 본문`);
+    await term.see(said("보호된 문장이 바뀝니다"));
+    assert.equal(await text(f.ws, path), stored);
+    await term.enter("/save");
+    await term.see(said("저장할 완료 답변이 화면에 없습니다"));
+    await term.enter("/home");
+    await term.see(done(/인용으로 읽었습니다/));
+    await term.enter("/save");
+    await term.see(asking);
+    await term.accept("저장");
+    const again = await term.see(done(/보류했습니다\. 노트는 바뀌지 않았습니다/));
+    assert.doesNotMatch(again, /저장했습니다|보관했습니다/);
+    assert.deepEqual(await tree(f.ws.vault), kept);
+
+    await term.enter("/home");
+    await term.see(done(/인용으로 읽었습니다/));
+    term.send("\x0f");
+    const expanded = await term.see(/\/save [0-9a-f]{6,}[\s\S]*\/save [0-9a-f]{6,}/);
+    const [first] = [...expanded.matchAll(/\/save ([0-9a-f]{6,})/g)].map((match) => match[1]);
+    term.send("\x0f");
+    await term.enter(`/save ${first}`);
+    assert.match(await term.see(asking), /사용자 발화\s+│ 합성 질문 A/);
+    term.send("\r");
+    await term.see(done(/저장하지 않았습니다/));
+    await term.enter("/save 00000000");
+    await term.see(said("완료된 턴의 ID를 그대로 입력하세요"));
+
+    const started = Promise.withResolvers<void>();
+    f.behavior.onStart = started.resolve;
+    f.behavior.mode = "stall";
+    await term.enter("기다리는 질문");
+    await bounded(started.promise, () => "The provider received no request");
+    await term.enter("적어");
+    await term.see(/응답을 기다리거나 Esc 로 중단하세요[\s\S]*│ › 적어/);
+    term.send("\x1b");
+    await term.see(/중단했습니다/);
+    assert.equal(f.requests.length, 3);
+    assert.doesNotMatch(JSON.stringify(f.requests[2]?.messages.at(-1)), /적어/);
+    assert.deepEqual(await tree(f.ws.vault), kept);
+    await term.close();
+  });
+
+test("A /compose result saves with its verified quotation, and an unverified one cannot be confirmed", async (t) => {
+  const f = await provider(t);
+  f.behavior.servedModel = "served-compose";
+  const quote = "Retrieval tests use spaced intervals.";
+  const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "ko"]);
+  await term.see(ready);
+  f.behavior.answer = `“${quote}” [1] 모델의 해석입니다.`;
+  await term.enter("/compose retrieval");
+  await term.see(/모델의 해석입니다[\s\S]*\/save 로 저장 미리보기/);
+  await term.enter("/save");
+  const preview = await term.see(asking);
+  assert.match(
+    preview,
+    /확인한 출처 인용\s+│ \[1\] Evidence\.md:3\s+│ sha256 [0-9a-f]{16}…\s+│ Retrieval tests use spaced/,
+  );
+  assert.match(preview, /모델 해석 · 확인되지 않음/);
+  await term.accept("저장");
+  await term.see(done(/대화를 새 노트로 저장했습니다/));
+  const [name] = await readdir(join(f.ws.vault, "Sources"));
+  assert.equal((await readNote(f.ws, `Sources/${name}`)).meta.model, "served-compose");
+  const kept = await tree(f.ws.vault);
+
+  f.behavior.answer = "“지어낸 인용” [1]";
+  await term.enter("/compose retrieval");
+  await term.see(/지어낸 인용[\s\S]*\/save 로 저장 미리보기/);
+  await term.enter("/save");
+  const refused = await term.see(
+    done(/저장 미리보기\s+확인되지 않은 인용·링크나 모델 정보가 있어\s+저장할 수 없습니다/),
+  );
+  assert.doesNotMatch(refused, /저장할까요|→ 취소/);
+  await term.enter("/help");
+  await term.see(done(/명령어/));
+  await term.enter("/save");
+  await term.see(said("저장할 완료 답변이 화면에 없습니다"));
+  assert.deepEqual(await tree(f.ws.vault), kept);
+  await term.close();
+});
+
+test("The save preview names the served model, equal to the requested one or not, and cannot be confirmed without one", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "ko"]);
+  await term.see(ready);
+  f.behavior.answer = "같은 모델의 답변";
+  await term.enter("합성 질문 A");
+  await term.see(done(/같은 모델의 답변/));
+  await term.enter("/save");
+  assert.match(await term.see(asking), /모델 fixture\s+·\s+effort/);
+  await term.accept("저장");
+  await term.see(done(/대화를 새 노트로 저장했습니다/));
+  const [name] = await readdir(join(f.ws.vault, "Sources"));
+  assert.equal((await readNote(f.ws, `Sources/${name}`)).meta.model, "fixture");
+  const kept = await tree(f.ws.vault);
+
+  f.behavior.servedModel = "other";
+  f.behavior.answer = "다른 모델의 답변";
+  await term.enter("/home");
+  await term.see(done(/같은 모델의 답변/));
+  await term.enter("합성 질문 B");
+  await term.see(done(/다른 모델의 답변/));
+  await term.enter("/save");
+  const differs = await term.see(asking);
+  assert.match(differs, /모델 other\s+·\s+effort/);
+  assert.doesNotMatch(differs, /모델 fixture/);
+  term.send("\r");
+  await term.see(done(/저장하지 않았습니다/));
+
+  Reflect.deleteProperty(f.behavior, "servedModel");
+  f.behavior.answer = "모델을 밝히지 않은 답변";
+  await term.enter("합성 질문 C");
+  await term.see(done(/모델을 밝히지 않은 답변/));
+  await term.enter("/save");
+  const refused = await term.see(done(/저장할 수 없습니다[\s\S]*모델 확인 불가/));
+  assert.doesNotMatch(refused, /저장할까요|→ 취소|모델 (fixture|other)/);
+  assert.equal(f.requests.length, 3);
+  assert.deepEqual(await tree(f.ws.vault), kept);
+  await term.close();
+});
+
+for (const cols of [44, 80])
+  test(`Edit, versions and restore write only a confirmed, current preview at ${cols} columns`, async (t) => {
+    const f = await fixture(t);
+    const before = "---\nstatus: open\n---\n본문 첫 줄\r\n";
+    const after = before.replace("open", "done");
+    await notes(f.ws, { "Work/Note.md": before, "Work/Plain.md": "plain", "Home/Diary.md": "일기" });
+    await createProject(f.ws, "alpha", ["Work"]);
+    const next = join(f.root, "next.md");
+    await writeFile(next, after);
+    const edit = `/edit Work/Note.md --file ${next}`;
+    const term = await launch(t, f, ["--lang", "ko"], { cols });
+    await term.see(ready);
+
+    await term.enter(edit);
+    const preview = await term.see(asking);
+    assert.match(preview, /수정 미리보기[\s\S]*- status: open[\s\S]*\+ status: done[\s\S]*적용할까요/);
+    term.send("\r");
+    await term.see(done(/취소했습니다\. 노트는 그대로입니다/));
+    assert.equal(await text(f.ws, "Work/Note.md"), before);
+    await term.enter("/versions");
+    await term.see(done(/기록한 변경이 없습니다/));
+
+    await term.enter(edit);
+    await term.see(asking);
+    const elsewhere = before.replace("open", "elsewhere");
+    await writeFile(join(f.ws.vault, "Work/Note.md"), elsewhere);
+    await term.accept("적용");
+    await term.see(done(said("미리보기 뒤에 노트가 바뀌어 적용하지 않았습니다")));
+    assert.equal(await text(f.ws, "Work/Note.md"), elsewhere);
+    await writeFile(join(f.ws.vault, "Work/Note.md"), before);
+
+    await term.enter(edit);
+    await term.see(asking);
+    await term.accept("적용");
+    await term.see(done(/노트를 수정했습니다/));
+    assert.equal(await text(f.ws, "Work/Note.md"), after);
+    await term.enter("/versions");
+    await term.see(done(/\[1\]\s+Work\/Note\.md[\s\S]*수정 {2}· {2}적용됨/));
+    await term.enter("1");
+    const undo = await term.see(asking);
+    assert.match(undo, /되돌리기 미리보기[\s\S]*- status: done[\s\S]*\+ status: open[\s\S]*되돌릴까요/);
+    await term.accept("되돌리기");
+    await term.see(done(/이전 내용으로 되돌렸습니다/));
+    assert.equal(await text(f.ws, "Work/Note.md"), before);
+    await term.enter("/versions");
+    await term.see(done(/\[2\]\s+Work\/Note\.md/));
+    await term.enter("/restore 2");
+    await term.see(done(said("그 뒤에 수정된 노트라 되돌리지 않았습니다")));
+    assert.equal(await text(f.ws, "Work/Note.md"), before);
+
+    await term.enter("/edit Work/Plain.md | plain and more");
+    await term.see(said("본문 변경을 허용하지 않았거나"));
+    assert.equal(await text(f.ws, "Work/Plain.md"), "plain");
+    await term.enter("/edit Work/Plain.md --allow-body |  두 칸 들여쓴 본문  ");
+    await term.see(asking);
+    await term.accept("적용");
+    await term.see(done(/노트를 수정했습니다/));
+    assert.equal(await text(f.ws, "Work/Plain.md"), " 두 칸 들여쓴 본문  ");
+
+    await term.enter("/note 지울 기록 |  지울 원문  ");
+    const kept = await term.see(done(/원문을 보관했습니다/));
+    assert.doesNotMatch(kept, /보류/);
+    const [name] = await readdir(join(f.ws.vault, "Sources"));
+    const created = `Sources/${name}`;
+    assert.ok((await text(f.ws, created)).includes("## Source\n 지울 원문  \n"));
+    await term.enter(`/versions ${created}`);
+    await term.see(done(/\[1\][\s\S]*생성 {2}· {2}적용됨/));
+    await term.enter("/restore 1");
+    assert.match(await term.see(asking), /삭제 미리보기[\s\S]*이 노트 파일을 삭제합니다/);
+    await term.accept("되돌리기");
+    await term.see(/삭제할까요\?[\s\S]*→ 취소[\s\S]*Enter 확인/);
+    term.send("\r");
+    await term.see(done(/취소했습니다\. 노트는 그대로입니다/));
+    assert.ok(await present(join(f.ws.vault, created)));
+    await term.enter("/restore 1");
+    await term.see(asking);
+    await term.accept("되돌리기");
+    await term.see(/삭제할까요\?[\s\S]*→ 취소[\s\S]*Enter 확인/);
+    await term.accept("삭제");
+    await term.see(done(/노트를 삭제했습니다/));
+    assert.equal(await present(join(f.ws.vault, created)), false);
+
+    await term.enter("/project alpha");
+    await term.see(done(/프로젝트 alpha · 새 대화를 시작합니다/));
+    await term.enter("/edit Home/Diary.md --allow-body | 바꾼 일기");
+    await term.see(said("이 프로젝트에서 허용하지 않은 경로입니다"));
+    assert.equal(await text(f.ws, "Home/Diary.md"), "일기");
+    await term.enter("/note 범위 밖 기록 | 원문");
+    assert.doesNotMatch(
+      await term.see(said("이 프로젝트에서 허용하지 않은 경로입니다")),
+      /보관했습니다/,
+    );
+    assert.deepEqual(await readdir(join(f.ws.vault, "Sources")), []);
+    await term.close();
+  });
+
+test("A held draft survives a restart, is never shown as saved, and its outside edit is reported", async (t) => {
+  const f = await fixture(t);
+  const template = { folder: "Raw", type: "article", tags: ["reading"], requireStatus: true };
+  await writeFile(
+    join(f.ws.state, "policy.json"),
+    JSON.stringify({ version: 1, capture: { mode: "ataraxia", templates: { article: template } } }),
+    { mode: 0o600 },
+  );
+  const first = await launch(t, f, ["--lang", "ko"], { cols: 44 });
+  await first.see(ready);
+  await first.enter("/note 합성 제목 |  원문 본문  ");
+  const held = await first.see(
+    done(/보류했습니다\. 노트는 바뀌지 않았습니다[\s\S]*\/drafts show [0-9a-f]{8}/),
+  );
+  assert.doesNotMatch(held, /보관했습니다|저장했습니다|발행했습니다/);
+  assert.deepEqual(await readdir(f.ws.vault), []);
+  await first.close();
+
+  const term = await launch(t, f, ["--lang", "ko"], { cols: 44 });
+  await term.see(ready);
+  await term.enter("/drafts");
+  await term.see(done(/보류한 초안[\s\S]*\[1\]\s+합성 제목\s+보관 대기/));
+  await term.enter("1");
+  await term.see(done(/합성 제목[\s\S]*원문\s+│ {2}원문 본문/));
+  const facts = { created_by: "user", authorship: "user", description: "합성 설명", status: "new" };
+  const recover = `/drafts recover 1 --fields ${JSON.stringify(facts)}`;
+  await term.enter(recover);
+  assert.match(await term.see(asking), /속성\s+│ created_by: user[\s\S]*│ status: new[\s\S]*발행할까요/);
+  term.send("\r");
+  await term.see(done(/발행하지 않았습니다/));
+  assert.deepEqual(await readdir(f.ws.vault), []);
+  await term.enter("/drafts");
+  await term.see(done(/\[1\]\s+합성 제목/));
+  await term.enter(recover);
+  await term.see(asking);
+  await term.accept("발행");
+  await term.see(done(/초안을 노트로 발행했습니다/));
+  const [name] = await readdir(join(f.ws.vault, "Raw"));
+  const path = `Raw/${name}`;
+  const published = await text(f.ws, path);
+  assert.match(published, /status: new/);
+  assert.ok(published.endsWith("\n\n 원문 본문  \n"));
+  await term.enter("/drafts");
+  await term.see(done(/보류한 초안이 없습니다/));
+
+  const baseline = join(f.ws.state, "note-audit.json");
+  await fileState(f.ws.state, async () =>
+    Object.hasOwn(JSON.parse(await readFile(baseline, "utf8")), path) ? true : undefined,
+  );
+  await writeFile(join(f.ws.vault, path), `${published}\n밖에서 덧붙인 줄\n`);
+  await term.see(/ata 밖에서 바뀐 노트 1개 · \/audit/);
+  await term.enter("/audit");
+  const report = await term.see(done(/변경 점검[\s\S]*\[1\]\s+Raw\/[\s\S]*ata 밖에서 바뀜/));
+  assert.doesNotMatch(report, /밖에서 바뀐 노트 1개/);
+  assert.equal(await text(f.ws, path), `${published}\n밖에서 덧붙인 줄\n`);
+  await term.close();
+});
+
+test("Without a capture policy nothing watches the folder, and /audit reports an outside edit in English", async (t) => {
+  const f = await fixture(t);
+  await notes(f.ws, { "Work/A.md": "a" });
+  const prompt = /Type your message/;
+  const term = await launch(t, f, ["--lang", "en"]);
+  await term.see(prompt);
+  await term.enter("/help");
+  const guide = await term.see(done(/Commands[\s\S]*Conversation/, prompt));
+  assert.match(guide, /Enter \/save or just 적어 to keep an answer/);
+  assert.equal(await present(join(f.ws.state, "note-audit.json")), false);
+  await term.enter("/audit");
+  await term.see(
+    done(/Change audit\s+1 checked · 0 excluded · 0 incomplete\s+No outside edits found/, prompt),
+  );
+  await writeFile(join(f.ws.vault, "Work/A.md"), "a2");
+  await term.enter("/versions");
+  assert.doesNotMatch(await term.see(done(/No changes recorded/, prompt)), /changed outside ata/);
+  await term.enter("/audit");
+  await term.see(done(/\[1\]\s+Work\/A\.md\s+changed outside ata {2}· {2}ok/, prompt));
+  assert.equal(await text(f.ws, "Work/A.md"), "a2");
+  await term.enter("1");
+  await term.see(done(/Work\/A\.md:1[\s\S]*a2/, prompt));
+  await term.close();
+});
+
+test("Git commits a note only after the push risk is accepted for named paths", async (t) => {
+  const f = await fixture(t);
+  await notes(f.ws, { "Work/Note.md": "first\n" });
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: f.ws.vault, env: f.env, encoding: "utf8", stdio: "pipe" }).trim();
+  git("init", "-q");
+  git("config", "user.name", "Synthetic");
+  git("config", "user.email", "synthetic@example.invalid");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  git("remote", "add", "backup", "https://example.invalid/repo.git");
+  const term = await launch(t, f, ["--lang", "ko"]);
+  await term.see(ready);
+  await term.enter("/edit Work/Note.md --allow-body --git Work | second\n");
+  const warning = await term.see(/never push[\s\S]*backup/);
+  assert.doesNotMatch(warning, /example\.invalid|적용할까요/);
+  await term.enter("/edit Work/Note.md --allow-body --git-push-risk | second\n");
+  await term.see(said("--git 뒤에 허용할 볼트 경로를 적으세요"));
+  assert.equal(await text(f.ws, "Work/Note.md"), "first\n");
+  assert.equal(git("rev-list", "--count", "HEAD"), "1");
+  await term.enter("/edit Work/Note.md --allow-body --git Work --git-push-risk | second\n");
+  await term.see(asking);
+  await term.accept("적용");
+  const applied = await term.see(done(/노트를 수정했습니다[\s\S]*Git [0-9a-f]{12}/));
+  assert.equal(await text(f.ws, "Work/Note.md"), "second\n");
+  assert.ok(applied.includes(`Git ${git("rev-parse", "HEAD").slice(0, 12)}`));
+  assert.equal(git("show", "--name-only", "--format=", "HEAD"), "Work/Note.md");
+  await term.close();
+});
+
+test("Git on capture and /save requires deliberate options, never words in a note", async (t) => {
+  const f = await provider(t);
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-c", "core.quotepath=false", ...args], {
+      cwd: f.ws.vault,
+      env: f.env,
+      encoding: "utf8",
+      stdio: "pipe",
+    }).trim();
+  git("init", "-q");
+  git("config", "user.name", "Synthetic");
+  git("config", "user.email", "synthetic@example.invalid");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  const captured = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [
+        resolve("src/cli.ts"),
+        "--json",
+        "capture",
+        "Manual",
+        "--text",
+        "Evidence only",
+        "--git",
+        "Sources",
+        "--git-push-risk",
+      ],
+      { cwd: f.root, env: f.env, encoding: "utf8" },
+    ),
+  );
+  assert.equal(git("show", "--name-only", "--format=", "HEAD"), captured.path);
+  const term = await launch(t, f, ["--lang", "ko", "--model", "fixture/fixture"]);
+  await term.see(ready);
+  await term.enter("/note Text | --git Sources --git-push-risk");
+  await term.see(done(/Sources/));
+  assert.equal(git("rev-list", "--count", "HEAD"), "2");
+  f.behavior.answer = "합성 답변 A";
+  await term.enter("합성 질문 A");
+  await term.see(done(/합성 답변 A/));
+  await term.enter("/save --git Sources --git-push-risk");
+  await term.see(asking);
+  assert.equal(git("rev-list", "--count", "HEAD"), "2");
+  await term.accept("저장");
+  await term.see(done(/대화를 새 노트로 저장했습니다/));
+  assert.equal(git("rev-list", "--count", "HEAD"), "3");
+  assert.match(git("show", "--name-only", "--format=", "HEAD"), /^Sources\/Conversation [^\n]+\.md$/);
+  await term.close();
+});
+
+test("A long preview scrolls with PgDn while the confirmation stays open", async (t) => {
+  const f = await fixture(t);
+  const lines = (word: string) => Array.from({ length: 30 }, (_, i) => `${word} ${i + 1}`).join("\n");
+  await notes(f.ws, { "Long.md": lines("이전") });
+  const next = join(f.root, "long.md");
+  await writeFile(next, lines("새로"));
+  const term = await launch(t, f, ["--lang", "ko"], { cols: 44, rows: 24 });
+  await term.see(ready);
+  await term.enter(`/edit Long.md --allow-body --file ${next}`);
+  const top = await term.see(asking);
+  assert.match(top, /수정 미리보기/);
+  assert.doesNotMatch(top, /\+ 새로 30/);
+  for (let press = 0; press < 8; press++) term.send("\x1b[6~");
+  const bottom = await term.see(/\+ 새로 30[\s\S]*→ 취소/);
+  assert.doesNotMatch(bottom, /수정 미리보기/);
+  term.send("\r");
+  await term.see(done(/취소했습니다\. 노트는 그대로입니다/));
+  assert.equal(await text(f.ws, "Long.md"), lines("이전"));
+  await term.close();
+});
+
+// Preload for the child process: no browser can launch, and the child exits unless that holds.
+// The synthetic sign-in only announces its address and waits.
+const withoutBrowser = (senpi: string) => `
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { promisify } from "node:util";
+import { ModelRuntime } from ${JSON.stringify(senpi)};
+
+const original = childProcess.execFile;
+const run = promisify(original);
+const opener = (file) => /(^|\\/)(xdg-)?open$/.test(file);
+const blocked = (file, ...rest) => {
+  if (opener(file)) throw new Error("Browser launches are blocked in tests");
+  return Reflect.apply(original, childProcess, [file, ...rest]);
+};
+Object.defineProperty(blocked, promisify.custom, {
+  value: (file, args, options) =>
+    opener(file) ? Promise.reject(new Error("Synthetic browser failure")) : run(file, args, options),
+});
+childProcess.execFile = blocked;
+syncBuiltinESMExports();
+if ((await import("node:child_process")).execFile !== blocked) process.exit(97);
+
+const create = ModelRuntime.create.bind(ModelRuntime);
+ModelRuntime.create = async (config) => {
+  const runtime = await create(config);
+  await runtime.registerProvider("fixture-oauth", {
+    name: "Fixture OAuth",
+    baseUrl: "http://127.0.0.1:9/v1",
+    api: "openai-completions",
+    authHeader: true,
+    models: [
+      {
+        id: "fixture",
+        name: "Fixture",
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        reasoning: false,
+        contextWindow: 32000,
+        maxTokens: 1024,
+      },
+    ],
+    oauth: {
+      name: "Fixture OAuth",
+      login({ onAuth, signal }) {
+        onAuth({ url: "https://login.fixture.invalid/authorize?state=synthetic" });
+        return new Promise((_, reject) => {
+          signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      },
+      async refreshToken() {
+        throw new Error("Not used");
+      },
+      getApiKey: ({ access }) => access,
+    },
+  });
+  return runtime;
+};
+`;
+
+test("A browser that cannot open leaves the manual link and the unanswered question on screen", async (t) => {
+  const f = await fixture(t);
+  await mkdir(f.env.SENPI_CODING_AGENT_DIR, { recursive: true });
+  const preload = join(f.root, "without-browser.mjs");
+  await writeFile(preload, withoutBrowser(import.meta.resolve("@code-yeongyu/senpi")));
+  const term = await launch(t, f, ["--lang", "ko"], { node: ["--import", pathToFileURL(preload).href] });
+  await term.see(ready);
+  await term.enter("합성 질문 A");
+  await term.see(done(/합성 질문 A[\s\S]*\/login/));
+  await term.enter("/login fixture-oauth");
+  const manual = await term.see(/login\.fixture\.invalid {2}· {2}Ctrl\+Y로 링크를 복사하세요/);
+  assert.match(manual, /합성 질문 A/);
+  assert.match(manual, /Ctrl\+Y 링크 복사/);
+  term.send("\x1b");
+  const cancelled = await term.see(done(/합성 질문 A/));
+  assert.doesNotMatch(cancelled, /login\.fixture\.invalid/);
+  await term.close();
+});

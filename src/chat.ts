@@ -1,12 +1,23 @@
 import { realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { SessionManager } from "@code-yeongyu/senpi";
+import { AuthenticationFailed, type Binding, DraftRequired } from "./auth.ts";
 import type { Workspace } from "./config.ts";
+import { authorized, currentScope, type Omissions, type Origin } from "./context.ts";
 import { clean, directory, exclusive, redact, statIfPresent, UserError } from "./safety.ts";
-import { type Effort, type Exchange, replyText, respond, type Usage } from "./senpi.ts";
+import { noteStamp } from "./scope.ts";
+import { type Effort, type Exchange, type Execution, replyText, respond, type Usage } from "./senpi.ts";
 import type { Evidence } from "./vault.ts";
 
+export { context, withChatScope } from "./context.ts";
+
 type Details = {
+  execution?: Execution;
+  omissions?: Omissions;
+  origin?: Origin;
+  turnId?: string;
+  attempt?: number;
+  binding?: Binding;
   sources: Omit<Evidence, "text">[];
   partial?: boolean;
   usage?: Usage;
@@ -15,6 +26,18 @@ type Details = {
   thinking?: Effort;
 };
 export type Turn = Exchange & Details;
+export type PendingTurn = {
+  id: string;
+  query: string;
+  at: number;
+  model?: string;
+  thinking?: Effort;
+  attempt: number;
+  binding?: Binding;
+  denied?: boolean;
+  cancelled?: boolean;
+  revision?: string;
+};
 export type Chat = {
   turns: Turn[];
   id?: string;
@@ -22,9 +45,14 @@ export type Chat = {
   leaf?: string | null;
   model?: string;
   pending?: string;
+  unanswered?: PendingTurn[];
   excerpts?: Evidence[];
+  project?: string;
+  restricted?: number;
+  binding?: Binding;
 };
 type Hooks = {
+  resumeId?: string;
   signal: AbortSignal;
   thinking?: Effort;
   onText?: (delta: string) => void;
@@ -34,6 +62,20 @@ type Hooks = {
 };
 
 const dir = (ws: Workspace) => join(ws.state, "conversations");
+
+function defaultPending(chat: Chat) {
+  return chat.unanswered?.find((row) => !row.cancelled || !chat.turns.some((turn) => turn.at > row.at));
+}
+
+function syncPending(chat: Chat) {
+  chat.pending = defaultPending(chat)?.query;
+}
+
+export function pendingTurn(chat: Chat, id?: string) {
+  const pending = id === undefined ? defaultPending(chat) : chat.unanswered?.find((p) => p.id === id);
+  if (!pending) throw new UserError("Choose an unanswered turn in this conversation.");
+  return pending;
+}
 
 export async function sessions(ws: Workspace, signal: AbortSignal) {
   if (!(await statIfPresent(dir(ws)))) return [];
@@ -47,52 +89,61 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
   if (rows.length !== 1 || !rows[0]) throw new UserError("Choose one conversation in this folder.");
   const { path: file } = rows[0];
   const sm = SessionManager.open(file, dir(ws));
-  const chat: Chat = { turns: [], file, id: sm.getSessionId() };
-  let at = 0;
+  const unanswered: PendingTurn[] = [];
+  const chat: Chat = { turns: [], file, id: sm.getSessionId(), unanswered };
   let details: Details = { sources: [] };
   for (const entry of await sm.getEntries()) {
     signal.throwIfAborted();
+    if (entry.type === "custom" && entry.customType === "ata-project" && typeof entry.data === "string")
+      chat.project = entry.data;
     if (entry.type === "custom" && entry.customType === "ata-model" && typeof entry.data === "string")
       chat.model = entry.data;
     if (entry.type === "custom" && entry.customType === "ata-references")
       details = entry.data as Details;
+    if (entry.type === "custom" && entry.customType === "ata-attempt") {
+      const data = entry.data as Omit<PendingTurn, "query" | "at">;
+      const row = unanswered.find((p) => p.id === data?.id);
+      if (row && Number.isSafeInteger(data.attempt) && data.attempt >= row.attempt) {
+        row.attempt = data.attempt;
+        row.thinking = data.thinking;
+        row.binding = data.binding;
+        row.denied = data.denied;
+        row.cancelled = data.cancelled;
+        row.revision = data.revision;
+      }
+    }
     if (entry.type !== "message") continue;
     const m = entry.message;
     if (m.role === "user" && typeof m.content === "string") {
-      chat.pending = m.content;
-      at = m.timestamp;
+      unanswered.push({
+        id: entry.id,
+        query: m.content,
+        at: m.timestamp,
+        model: chat.model,
+        attempt: 0,
+      });
       details = { sources: [] };
     }
-    if (m.role === "assistant" && chat.pending && m.stopReason === "stop") {
-      chat.turns.push({ query: chat.pending, at, reply: m, ...details });
-      delete chat.pending;
+    if (m.role === "assistant" && m.stopReason === "stop") {
+      const row = details.turnId ? unanswered.find((p) => p.id === details.turnId) : unanswered.at(-1);
+      if (!row) continue;
+      const turn = { ...details, query: row.query, at: row.at, turnId: row.id, reply: m };
+      chat.binding = turn.binding;
+      if (
+        authorized(ws, turn) ||
+        (!turn.origin && !chat.project && !turn.sources.length && !("chatScope" in ws))
+      )
+        chat.turns.push(turn);
+      else chat.restricted = (chat.restricted ?? 0) + 1;
+      unanswered.splice(unanswered.indexOf(row), 1);
+      details = { sources: [] };
     }
   }
   chat.leaf = sm.getLeafId();
+  if (chat.project && chat.project !== currentScope(ws).project)
+    throw new UserError("Different project. Start /new.");
+  syncPending(chat);
   return chat;
-}
-
-export function context(turns: (Exchange & Partial<Details>)[], available: Evidence[] = []) {
-  let remaining = 32 * 1024;
-  const recent: Exchange[] = [];
-  for (const turn of turns.slice(-12).reverse()) {
-    let reply = turn.reply;
-    if (turn.sources?.length) {
-      const text = replyText(reply).replace(/\[(\d+)\]/g, (_, n) => {
-        const ref = turn.sources?.[Number(n) - 1];
-        if (!ref) return "";
-        const current = available.findIndex(
-          (item) => item.digest === ref.digest && item.line === ref.line && item.path === ref.path,
-        );
-        return current >= 0 ? `[${current + 1}]` : `〈${ref.title}〉`;
-      });
-      reply = { ...reply, content: [{ type: "text", text }] };
-    }
-    remaining -= Buffer.byteLength(turn.query) + Buffer.byteLength(replyText(reply));
-    if (remaining < 0) break;
-    recent.unshift({ query: turn.query, at: turn.at, reply });
-  }
-  return recent;
 }
 
 export async function converse(ws: Workspace, chat: Chat, input: string, hooks: Hooks) {
@@ -104,11 +155,36 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
   if (chat.model && model.split("/")[0] !== chat.model.split("/")[0])
     throw new UserError("Start /new before sending a conversation to another provider.");
   const side = hooks.background !== undefined;
-  const at = Date.now();
+  const { project, revision } = currentScope(ws);
+  if (chat.project && chat.project !== project) throw new UserError("Different project. Start /new.");
+  const retry = hooks.resumeId !== undefined ? pendingTurn(chat, hooks.resumeId) : undefined;
+  if (retry && (!retry.binding?.account || retry.attempt !== 1)) throw new DraftRequired();
+  if (retry && retry.revision !== revision)
+    throw new UserError("Permissions changed. Review the question in /new.");
+  if (retry && (side || retry.query !== query || retry.model !== model || !chat.file))
+    throw new UserError("Select the original conversation and model with /model before retrying.");
+  const at = retry?.at ?? Date.now();
   const signal = AbortSignal.any([hooks.signal, AbortSignal.timeout(ws.config.limits.seconds * 1000)]);
   const send = async (sm?: SessionManager) => {
     signal.throwIfAborted();
+    let row = retry;
+    const record = () => {
+      if (!sm || !row) return;
+      const { id, attempt, thinking, binding, denied, cancelled } = row;
+      sm.appendCustomEntry("ata-attempt", {
+        id,
+        attempt,
+        thinking,
+        binding,
+        denied,
+        cancelled,
+        revision,
+      });
+      chat.leaf = sm.getLeafId();
+    };
     if (sm) {
+      if (retry && (!chat.unanswered?.includes(retry) || retry.attempt !== 1))
+        throw new UserError("This turn already resumed. Reopen it with /sessions.");
       if (chat.file && sm.getLeafId() !== chat.leaf)
         throw new UserError("This session changed in another terminal. Reopen it with /sessions.");
       if (!chat.file) {
@@ -117,14 +193,35 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         chat.file = sm.getSessionFile();
         chat.id = sm.getSessionId();
       }
-      sm.appendCustomEntry("ata-model", model);
-      sm.appendMessage({ role: "user", content: query, timestamp: at });
-      chat.pending = query;
+      if (!chat.project) sm.appendCustomEntry("ata-project", project);
+      if (!row) {
+        sm.appendCustomEntry("ata-model", model);
+        const id = sm.appendMessage({ role: "user", content: query, timestamp: at });
+        row = { id, query, at, model, attempt: 1, thinking: hooks.thinking, revision };
+        chat.unanswered ??= [];
+        chat.unanswered.push(row);
+        syncPending(chat);
+      }
       chat.leaf = sm.getLeafId();
     }
-    const items = !side && chat.model === model ? [...(chat.excerpts ?? [])] : [];
+    chat.project = project;
+    const same = chat.model === model;
+    const previous = chat.turns.at(-1);
+    const items =
+      !side && same && previous && authorized(ws, previous) ? [...(chat.excerpts ?? [])] : [];
+    if (previous?.origin) {
+      const visible = chat.turns.filter((turn) => authorized(ws, turn));
+      chat.restricted = (chat.restricted ?? 0) + chat.turns.length - visible.length;
+      chat.turns = visible;
+    }
     chat.model = model;
-    const meta: Details = { sources: [] };
+    const omissions: Omissions = {
+      compressed: [],
+      omitted: 0,
+      restricted: chat.restricted ?? 0,
+      excerpts: (chat.excerpts?.length ?? 0) - items.length,
+    };
+    const meta: Details = { sources: [], turnId: row?.id, omissions };
     try {
       const reply = await respond(ws, {
         mode: side ? "side" : "chat",
@@ -133,8 +230,35 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         items,
         signal,
         sessionId: chat.id,
-        history: context([...(hooks.background ?? []), ...chat.turns], items),
-        thinking: hooks.thinking,
+        history: [...(hooks.background ?? []), ...chat.turns],
+        scope: { project, revision },
+        omissions,
+        onOrigin(origin) {
+          meta.origin = origin;
+        },
+        onExecution(execution) {
+          meta.execution = execution;
+        },
+        thinking: retry ? retry.thinking : (hooks.thinking ?? (same ? previous?.thinking : undefined)),
+        admission: {
+          resume: !!retry,
+          denied: retry?.denied,
+          expected: retry?.binding ?? chat.binding ?? previous?.binding,
+          accept(binding) {
+            meta.binding = binding;
+            if (!row) return;
+            if (retry) row.attempt++;
+            meta.attempt = row.attempt;
+            row.binding = binding;
+            record();
+          },
+        },
+        onReady(level) {
+          if (row && row.thinking !== level) {
+            row.thinking = level;
+            record();
+          }
+        },
         onProgress: hooks.onProgress,
         onText: hooks.onText,
         onUsage: (usage) => {
@@ -157,14 +281,34 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         sm.appendCustomEntry("ata-references", meta);
         sm.appendMessage(reply);
         chat.leaf = sm.getLeafId();
-        delete chat.pending;
+        chat.unanswered = chat.unanswered?.filter((p) => p.id !== row?.id);
       }
       const turn = { query, at, reply, ...meta };
+      chat.binding = meta.binding;
       chat.turns.push(turn);
+      syncPending(chat);
       return turn;
     } catch (error) {
-      if (signal.aborted) throw signal.reason;
-      if (items.length) hooks.onSources?.(items);
+      if (signal.aborted) {
+        if (row && signal.reason?.name === "AbortError") {
+          row.cancelled = true;
+          record();
+        }
+        throw signal.reason;
+      }
+      if (row && error instanceof AuthenticationFailed) {
+        row.denied = true;
+        record();
+      }
+      const visible = items.filter(
+        (item) => noteStamp(ws, item.path) && item.route?.every((path) => noteStamp(ws, path)) !== false,
+      );
+      if (
+        visible.length &&
+        currentScope(ws).project === project &&
+        currentScope(ws).revision === revision
+      )
+        hooks.onSources?.(visible);
       throw error;
     }
   };

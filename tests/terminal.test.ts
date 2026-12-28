@@ -328,6 +328,41 @@ else {console.error("PRIVATE_DIAGNOSTIC"); console.log(JSON.stringify({outcome:"
   await term.close();
 });
 
+for (const same of [true, false])
+  test(`401 recovery: ${same ? "one explicit retry" : "different key restores only the draft"}`, async (t) => {
+    const f = await provider(t);
+    const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "en"]);
+    await term.see(/Type your message/);
+    f.behavior.mode = "expired";
+    await term.enter("합성 질문 A");
+    await term.see(/401/);
+    await term.enter("/login fixture --api-key");
+    await term.see(/Hidden input/);
+    await term.enter(same ? f.secret : "different-synthetic-key");
+    await term.see(/Choose a model/);
+    term.send("\r");
+    await term.see(/Use \/resume/);
+    assert.equal(f.requests.length, 1);
+    f.behavior.mode = "answer";
+    f.behavior.answer = "합성 답변 A";
+    await term.enter("/resume");
+    if (same) await term.see(/합성 답변 A[\s\S]*Type your message/);
+    else await term.see(/Not sent[\s\S]*│ › 합성 질문 A/);
+    assert.ok(!term.bytes().includes(f.secret));
+    await term.close();
+    assert.equal(f.requests.length, same ? 2 : 1);
+    const { sessions } = await import("../src/chat.ts");
+    const [session] = await sessions(f.ws, AbortSignal.timeout(5000));
+    assert.ok(session);
+    const data = await readFile(session.path, "utf8");
+    const roles = data
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .flatMap((e) => (e.type === "message" ? [e.message.role] : []));
+    assert.deepEqual(roles, same ? ["user", "assistant"] : ["user"]);
+  });
+
 test("One masked login in a PTY authenticates two later turns in a fresh terminal", async (t) => {
   const f = await provider(t);
   await unlink(join(f.env.SENPI_CODING_AGENT_DIR, "auth.json"));
