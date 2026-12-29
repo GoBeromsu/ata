@@ -21,6 +21,7 @@ const prefix = join(root, "prefix");
 const bunHome = join(root, ".bun");
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 assert.equal(pkg.name, "@goberomsu/ata");
+const version = process.argv[3] ?? pkg.version;
 const cache = execFileSync("npm", ["config", "get", "cache"], { encoding: "utf8" }).trim();
 const env = {
   PATH: process.env.PATH ?? "",
@@ -70,8 +71,8 @@ try {
     ],
     300000,
   );
-  assert.equal(run(bin, ["--version"]).trim(), pkg.version);
-  assert.equal(run(join(prefix, "bin", "ataraxia"), ["--version"]).trim(), pkg.version);
+  assert.equal(run(bin, ["--version"]).trim(), version);
+  assert.equal(run(join(prefix, "bin", "ataraxia"), ["--version"]).trim(), version);
   const installed = join(prefix, "lib/node_modules/@goberomsu/ata/node_modules");
   const parsers = readdirSync(installed, { recursive: true }).filter(
     (path) => path === "domutils/package.json" || path.endsWith("/domutils/package.json"),
@@ -148,8 +149,8 @@ try {
   run(bunCommand, ["add", "--global", "--ignore-scripts", "--no-progress", file], 300000, bunEnv);
   const bunAta = join(bunBin, "ata");
   const bunAtaraxia = join(bunBin, "ataraxia");
-  assert.equal(run(bunAta, ["--version"], 30000, bunEnv).trim(), pkg.version);
-  assert.equal(run(bunAtaraxia, ["--version"], 30000, bunEnv).trim(), pkg.version);
+  assert.equal(run(bunAta, ["--version"], 30000, bunEnv).trim(), version);
+  assert.equal(run(bunAtaraxia, ["--version"], 30000, bunEnv).trim(), version);
   if (!existsSync(join(bunBin, "bun"))) symlinkSync(bunCommand, join(bunBin, "bun"));
 
   // Mock only GitHub transport. Both the installer and the package manager run for real.
@@ -158,8 +159,9 @@ try {
   const manifest = join(packageRoot, "package.json");
   const installedPackage = JSON.parse(readFileSync(manifest, "utf8"));
   const times = [];
-  const trials = Number(process.env.ATA_UPDATE_RUNS ?? 1);
-  assert.ok(Number.isSafeInteger(trials) && trials > 0);
+  // The updater only accepts stable releases, so a nightly package cannot be its own update target.
+  const trials = version.includes("-") ? 0 : Number(process.env.ATA_UPDATE_RUNS ?? 1);
+  assert.ok(Number.isSafeInteger(trials) && (trials > 0 || version.includes("-")));
   for (let trial = 0; trial < trials; trial++) {
     // Replace rather than truncate: Bun may hardlink files to its cache.
     rmSync(manifest);
@@ -206,7 +208,7 @@ try {
         const outcome = JSON.parse(
           run(
             process.execPath,
-            ["--experimental-test-module-mocks", probe, file, pkg.version, failure],
+            ["--experimental-test-module-mocks", probe, file, version, failure],
             30000,
             {
               ...bunEnv,
@@ -221,17 +223,12 @@ try {
     }
     const start = performance.now();
     const result = JSON.parse(
-      run(
-        process.execPath,
-        ["--experimental-test-module-mocks", probe, file, pkg.version],
-        330000,
-        bunEnv,
-      ),
+      run(process.execPath, ["--experimental-test-module-mocks", probe, file, version], 330000, bunEnv),
     );
     assert.equal(result.installed, true);
     times.push(performance.now() - start);
     for (const command of [bunAta, bunAtaraxia])
-      assert.equal(run(command, ["--version"], 30000, bunEnv).trim(), pkg.version);
+      assert.equal(run(command, ["--version"], 30000, bunEnv).trim(), version);
     assert.deepEqual(fileHashes(folder, vault, env.ATA_HOME), userData);
   }
   const [first, ...repeat] = times;
@@ -251,7 +248,7 @@ try {
     }),
   );
   console.log(
-    `Packed ata ${pkg.version} passed on ${process.platform} ${process.arch} ${process.version}; npm and Bun global installs preserved user files`,
+    `Packed ata ${version} passed on ${process.platform} ${process.arch} ${process.version}; npm and Bun global installs preserved user files`,
   );
 } finally {
   rmSync(root, { recursive: true, force: true });
