@@ -7,6 +7,7 @@ import { audit } from "../src/audit.ts";
 import { capture, resumeDraft, textSource } from "../src/capture.ts";
 import { HeldDraftError } from "../src/drafts.ts";
 import { capturePolicy, validateEdit } from "../src/policy.ts";
+import { auditPage } from "../src/terminal/views.ts";
 import { buildIndex, readNote } from "../src/vault.ts";
 import { fixture } from "./fixture.ts";
 
@@ -84,9 +85,20 @@ test("empty rating asks for input, stale rules block recovery and invalid defaul
     join(ws.vault, "Books/one.md"),
     "---\ntemplate: book\nstatus: finished\nrating: 3\n---\nkept",
   );
-  const findings = (await audit(ws)).items.find((item) => item.path === "Books/one.md")?.findings;
+  const report = await audit(ws);
+  const findings = report.items.find((item) => item.path === "Books/one.md")?.findings;
   assert.ok(findings?.some((f) => f.reason === "default-conflict" && f.value === "reading"));
   assert.ok(!findings?.some((f) => f.reason === "range"));
+  const page = auditPage(report, [], (_, en) => en);
+  assert.match(
+    page.rows?.find((row) => row.label === "Books/one.md")?.detail ?? "",
+    /Forms\/book\.md.*status: default-conflict/,
+  );
+  for (const field of ["tags: 42", "status: {nested: true}"]) {
+    await writeFile(join(ws.vault, "Forms/book.md"), `---\n${field}\n---\n{{content}}`);
+    await assert.rejects(capture(ws, input), /Forms\/book\.md: Malformed template frontmatter/);
+    assert.deepEqual(await readdir(join(ws.vault, "Books")), ["one.md"]);
+  }
 });
 
 test("evidence changed after draft approval blocks publication", async (t) => {

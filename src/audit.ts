@@ -8,7 +8,7 @@ import { adjacency, relations } from "./graph.ts";
 import { listHistory } from "./history-store.ts";
 import { capturePolicy, checkMetadata, ruleLocation, Unconfirmed } from "./policy.ts";
 import { diagnose, type Finding } from "./rules.ts";
-import { exclusive, hash, replaceOwned, statIfPresent, UserError } from "./safety.ts";
+import { exclusive, hash, redact, replaceOwned, statIfPresent, UserError } from "./safety.ts";
 import { allowed, inventory, noteStamp } from "./scope.ts";
 import { MAX_NOTE, readNote } from "./vault.ts";
 
@@ -26,6 +26,16 @@ export type AuditReport = {
   incomplete: number;
   policyError?: string;
 };
+export function formatFindings(item: AuditItem) {
+  return (
+    item.findings
+      ?.map((f) => {
+        const location = f.path === item.path ? "" : `${f.path}: `;
+        return redact(` · ${location}${f.property}: ${f.reason}`);
+      })
+      .join("") ?? ""
+  );
+}
 const baseline = z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/));
 const template = (path: string) =>
   /(?:^|\/)(?:\d+\.?\s*)?templates?\/|\.template\.(?:md|markdown)$/i.test(path);
@@ -121,7 +131,7 @@ export async function audit(
         const path = `${directory}/${key}.md`;
         templates.set(key, hash(JSON.stringify([key, mapping.body])));
         try {
-          const { defaults } = render(mapping.body ?? "", {}, true, true);
+          const { defaults } = render(mapping.body ?? "", {}, true, path);
           const issues = diagnose(policy.rules, path, { ...defaults, template: key }, true)
             .filter((f) => typeof f.value !== "string" || !f.value.includes("{{"))
             .map((f) => ({ ...f, reason: "default-conflict" }));

@@ -1,5 +1,6 @@
 import chalk from "chalk";
 import type { Command } from "commander";
+import { formatFindings } from "./audit.ts";
 import {
   approveSkill,
   auditNotes,
@@ -448,10 +449,7 @@ export function registerKnowledge(context: CliContext) {
       );
       print({ ...report, project: access.project?.project.name }, [
         ...(report.policyError ? [redact(report.policyError)] : []),
-        ...notable.map(
-          (i) =>
-            `${i.change} · ${i.status} · ${redact(i.path)}${i.findings?.map((f) => ` · ${f.property}: ${f.reason}`).join("") ?? ""}`,
-        ),
+        ...notable.map((i) => `${i.change} · ${i.status} · ${redact(i.path)}${formatFindings(i)}`),
         chalk.dim(
           `${report.items.length} checked · ${report.excluded} excluded · ${report.incomplete} incomplete`,
         ),

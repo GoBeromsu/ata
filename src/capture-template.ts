@@ -8,7 +8,7 @@ export function render(
   pattern: string,
   values: Record<string, string>,
   mapped: boolean,
-  standalone = false,
+  templatePath?: string,
 ) {
   const warnings = new Set<string>();
   const used = new Set<string>();
@@ -25,14 +25,15 @@ export function render(
   const header = mapped ? /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(pattern) : null;
   const defaults: Record<string, unknown> = {};
   if (mapped && /^---\s*(?:\n|$)/.test(pattern)) {
-    if (!header) throw new Unconfirmed("Unclosed template frontmatter.");
+    const location = templatePath ? `${templatePath}: ` : "";
+    if (!header) throw new Unconfirmed(`${location}Unclosed template frontmatter.`);
     try {
       const fields: unknown = parse(header[1] ?? "", { maxAliasCount: 0, prettyErrors: false });
       if (!fields || typeof fields !== "object" || Array.isArray(fields))
         throw new Unconfirmed("Invalid mapping.");
       for (const [key, value] of Object.entries(fields)) {
-        if (standalone && value === null) continue;
-        if (standalone && key === "tags") {
+        if (templatePath && value === null) continue;
+        if (templatePath && key === "tags") {
           if (!Array.isArray(value) || !value.every((v) => typeof v === "string"))
             throw new Unconfirmed("Invalid tags.");
           defaults.tags = value;
@@ -47,7 +48,7 @@ export function render(
       }
     } catch (error) {
       if (!(error instanceof Error)) throw error;
-      throw new Unconfirmed("Malformed template frontmatter.");
+      throw new Unconfirmed(`${location}Malformed template frontmatter.`);
     }
     used.clear();
   }

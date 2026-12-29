@@ -161,13 +161,12 @@ async function commitCapture(ws: Workspace, input: Prepared, signal?: AbortSigna
     date_iso: localDate(now),
   };
   const pattern = template.body ?? "# {{title}}\n\n{{content}}";
-  const { body, defaults, warnings } = render(pattern, values, !!policy, !!policy?.rules);
+  const templatePath = policy?.rules ? `${ws.config.knowledge?.directory}/${key}.md` : undefined;
+  const { body, defaults, warnings } = render(pattern, values, !!policy, templatePath);
   if (policy?.rules) {
     const conflict = diagnose(policy.rules, path, { ...defaults, template: key }, true)[0];
     if (conflict)
-      throw new Unconfirmed(
-        `${ws.config.knowledge?.directory}/${key}.md: Template default conflict: ${conflict.property}`,
-      );
+      throw new Unconfirmed(`${templatePath}: Template default conflict: ${conflict.property}`);
     if (Array.isArray(defaults.tags)) record.tags = defaults.tags;
   }
   const custom = { ...defaults, ...template.fields, ...data.fields };

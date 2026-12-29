@@ -7,7 +7,7 @@ import {
 } from "@earendil-works/pi-tui";
 import wrap from "wrap-ansi";
 import { type AsideResult, asideDocs } from "../aside.ts";
-import type { AuditItem, AuditReport } from "../audit.ts";
+import { type AuditItem, type AuditReport, formatFindings } from "../audit.ts";
 import type { Receipt, Source } from "../capture.ts";
 import type { Chat } from "../chat.ts";
 import type { Difference, DraftDetail, draftList, Failure, openSearch } from "../commands.ts";
@@ -901,7 +901,7 @@ export function auditPage(report: AuditReport, earlier: AuditItem[], t: Translat
     ),
     rows: shown.map((item) => ({
       label: item.path,
-      detail: `${say(t, auditChanges[item.change])}  ·  ${say(t, auditStates[item.status])}${item.findings?.map((f) => ` · ${f.property}: ${f.reason}`).join("") ?? ""}`,
+      detail: `${say(t, auditChanges[item.change])}  ·  ${say(t, auditStates[item.status])}${formatFindings(item)}`,
     })),
     select: shown.map((item) => `/read ${item.path}`),
     notes: [
