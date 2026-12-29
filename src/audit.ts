@@ -30,7 +30,8 @@ export function formatFindings(item: AuditItem) {
   return (
     item.findings
       ?.map((f) => {
-        const location = f.path === item.path ? "" : `${f.path}: `;
+        const source = f.reason === "template-changed" ? f.rule : f.path;
+        const location = source === item.path ? "" : `${source}: `;
         return redact(` · ${location}${f.property}: ${f.reason}`);
       })
       .join("") ?? ""

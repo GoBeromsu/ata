@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { audit, watchAudit } from "../src/audit.ts";
+import { audit, formatFindings, watchAudit } from "../src/audit.ts";
 import { capture, textSource } from "../src/capture.ts";
 import { withScope } from "../src/scope.ts";
 import { MAX_NOTE } from "../src/vault.ts";
@@ -32,9 +32,10 @@ test("lint rechecks template impact, deleted links and revoked targets without r
   await audit(withScope(ws, { host: { exclude: ["A.md"] } }));
   await audit(ws, undefined, { watching: true });
   const changed = await audit(ws);
-  assert.ok(
-    changed.items.find((x) => x.path === "A.md")?.findings?.some((x) => x.reason === "template-changed"),
-  );
+  const affected = changed.items.find((x) => x.path === "A.md");
+  assert.ok(affected);
+  assert.ok(affected.findings?.some((x) => x.reason === "template-changed" && x.path === "A.md"));
+  assert.match(formatFindings(affected), /Forms\/book\.md: template: template-changed/);
   const limited = await audit(withScope(ws, { host: { exclude: ["B.md"] } }));
   assert.ok(!limited.items.some((x) => x.path === "B.md"));
   await rm(join(ws.vault, "B.md"));
