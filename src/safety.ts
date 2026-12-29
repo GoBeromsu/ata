@@ -158,6 +158,7 @@ export async function publish(
   path: string,
   value: string | Buffer,
   signal?: AbortSignal,
+  beforeLink?: () => Promise<void>,
 ): Promise<boolean> {
   const temporary = join(dirname(path), `.ata-${randomUUID()}.tmp`);
   signal?.throwIfAborted();
@@ -169,6 +170,7 @@ export async function publish(
     } finally {
       await file.close();
     }
+    if (beforeLink) await beforeLink();
     signal?.throwIfAborted();
     try {
       await link(temporary, path);

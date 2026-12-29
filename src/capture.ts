@@ -26,15 +26,19 @@ import {
   checkMetadata,
   type Execution,
   localDate,
+  ruleLocation,
   stampExecution,
   Unconfirmed,
 } from "./policy.ts";
+import { diagnose } from "./rules.ts";
 import { clean, exclusive, hash, publicUrl, statIfPresent, subdirectory, UserError } from "./safety.ts";
+import { requireNote } from "./scope.ts";
 import { MAX_NOTE, markdown, readNote } from "./vault.ts";
 
 export { provenance, type Receipt, type Source, textSource } from "./capture-archive.ts";
 
 export type CaptureOptions = {
+  evidence?: CaptureDraft["evidence"];
   git?: GitApproval;
   template?: string;
   reflection?: string;
@@ -75,6 +79,8 @@ function prepare(ws: Workspace, src: Source, options: CaptureOptions, policy: Ca
     kind: "capture",
     path,
     policyRequired: policy !== undefined,
+    ruleDigest: policy?.digest,
+    evidence: options.evidence,
     sha256: digest,
     source: { ...src, raw: src.raw.toString("base64") },
     template: options.template,
@@ -85,7 +91,20 @@ function prepare(ws: Workspace, src: Source, options: CaptureOptions, policy: Ca
   return { data, policy, key, template, id, title, git: options.git };
 }
 
-type Prepared = ReturnType<typeof prepare>;
+type Prepared = ReturnType<typeof prepare> & { policyError?: string };
+
+async function checkEvidence(ws: Workspace, data: CaptureDraft) {
+  const stamps = new Map<string, string>();
+  for (const { path, digest, route } of data.evidence ?? []) {
+    for (const via of route ?? []) stamps.set(via, requireNote(ws, via));
+    stamps.set(path, requireNote(ws, path));
+    if ((await readNote(ws, path)).digest !== digest)
+      throw new UserError("Verification source changed. Verify again.");
+  }
+  for (const [path, stamp] of stamps)
+    if (requireNote(ws, path) !== stamp)
+      throw new UserError("Verification source changed. Verify again.");
+}
 
 async function commitCapture(ws: Workspace, input: Prepared, signal?: AbortSignal): Promise<Receipt> {
   const { data, policy, key, template, id, title } = input;
@@ -93,6 +112,7 @@ async function commitCapture(ws: Workspace, input: Prepared, signal?: AbortSigna
     throw new Unconfirmed("Choose an approved template.");
   const { source: src, path, sha256: digest, execution: stamp } = data;
   const raw = Buffer.from(src.raw, "base64");
+  await checkEvidence(ws, data);
   const history = await versions(ws, id, signal);
   const contentHash = hash(src.content);
   const same = history.find(
@@ -141,7 +161,12 @@ async function commitCapture(ws: Workspace, input: Prepared, signal?: AbortSigna
     date_iso: localDate(now),
   };
   const pattern = template.body ?? "# {{title}}\n\n{{content}}";
-  const { body, defaults, warnings } = render(pattern, values, !!policy);
+  const { body, defaults, warnings } = render(pattern, values, !!policy, !!policy?.rules);
+  if (policy?.rules) {
+    const conflict = diagnose(policy.rules, path, { ...defaults, template: key }, true)[0];
+    if (conflict) throw new Unconfirmed(`Template default conflict: ${conflict.property}`);
+    if (Array.isArray(defaults.tags)) record.tags = defaults.tags;
+  }
   const custom = { ...defaults, ...template.fields, ...data.fields };
   if (
     policy &&
@@ -157,7 +182,7 @@ async function commitCapture(ws: Workspace, input: Prepared, signal?: AbortSigna
         ...stamp,
         ...custom,
         title,
-        tags: template.tags,
+        tags: record.tags,
         type: policy.templates[key]?.type,
         template: key,
         source_url: src.url,
@@ -181,10 +206,14 @@ async function commitCapture(ws: Workspace, input: Prepared, signal?: AbortSigna
     options: { git: input.git, execution: stamp },
     signal,
     prepare: async () => {
+      await checkEvidence(ws, data);
       await subdirectory(ws.vault, dirname(path));
       await archive(ws, record, raw);
+      if (policy?.digest && (await capturePolicy(ws))?.digest !== policy.digest)
+        throw new Unconfirmed("Rules or template changed.");
       authorize(ws, path, stamp);
     },
+    checkEvidence: data.evidence?.length ? () => checkEvidence(ws, data) : undefined,
   });
   return { ...receipt(record, true), warnings };
 }
@@ -195,14 +224,20 @@ async function stage(
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
+  let policyError: string | undefined;
   const policy = await capturePolicy(ws).catch((error) => {
-    if (error instanceof Unconfirmed) return null;
+    if (error instanceof Unconfirmed) {
+      policyError = error.message;
+      return null;
+    }
     throw error;
   });
   const input = prepare(ws, request.src, request.options, policy);
+  if (request.prior?.ruleDigest && request.prior.ruleDigest !== policy?.digest)
+    throw new Unconfirmed("Rules or template changed. Review again.");
   await authorizeDestination(ws, input.data.path, input.data.execution);
   if (request.prior?.policyRequired) input.data.policyRequired = true;
-  return input;
+  return { ...input, policyError };
 }
 
 async function submit(ws: Workspace, input: Prepared, id: string, signal?: AbortSignal) {
@@ -213,7 +248,10 @@ async function submit(ws: Workspace, input: Prepared, id: string, signal?: Abort
   } catch (error) {
     if (!(error instanceof Unconfirmed)) throw error;
     if (input.data.target) await saveDraft(ws, input.data, id);
-    throw new HeldDraftError(id);
+    throw new HeldDraftError(
+      id,
+      ws.config.knowledge ? (input.policyError ?? `${ruleLocation(ws)} ${error.message}`) : undefined,
+    );
   }
 }
 
@@ -243,6 +281,7 @@ export async function resumeDraft(
       reflection: changes.reflection ?? prior.reflection,
       fields: { ...prior.fields, ...changes.fields },
       execution: prior.execution ? stampExecution(prior.execution) : changes.execution,
+      evidence: prior.evidence,
     };
     const input = await stage(ws, { src, options, prior }, signal);
     await saveDraft(ws, input.data, id);

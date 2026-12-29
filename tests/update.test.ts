@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { hash } from "../src/safety.ts";
 import {
@@ -50,16 +50,54 @@ test("Update accepts only a verified, correctly sized asset on the expected repo
     assert.throws(() => parseRelease({ ...valid, assets: [{ ...asset, ...change }] }));
   }
 });
-test("Prefix detection requires the actual global command pointing at its package", async (t) => {
+test("Bun prefix detection requires both global links and rejects ambiguous PATH installs", async (t) => {
+  const { root } = await fixture(t);
+  const bun = join(root, ".bun");
+  const packageRoot = join(bun, "install/global/node_modules/@goberomsu/ata");
+  const bin = join(bun, "bin");
+  const cli = "../install/global/node_modules/@goberomsu/ata/dist/cli.js";
+  await mkdir(join(packageRoot, "dist"), { recursive: true });
+  await mkdir(bin);
+  await writeFile(join(packageRoot, "dist/cli.js"), "", { mode: 0o755 });
+  await symlink(cli, join(bin, "ata"));
+  await symlink(cli, join(bin, "ataraxia"));
+
+  const installation = await managedPrefix(packageRoot, `${bin}${delimiter}${bin}`);
+  assert.deepEqual(
+    { manager: installation?.manager, prefix: installation?.prefix },
+    { manager: "bun", prefix: root },
+  );
+  const linkedPackage = join(root, "linked-ata");
+  await symlink(packageRoot, linkedPackage, "dir");
+  assert.equal(await managedPrefix(linkedPackage, bin), undefined);
+
+  const otherBin = join(root, "other/bin");
+  const otherPackage = join(root, "other/install/global/node_modules/@goberomsu/ata");
+  await mkdir(join(otherPackage, "dist"), { recursive: true });
+  await mkdir(otherBin, { recursive: true });
+  await writeFile(join(otherPackage, "dist/cli.js"), "", { mode: 0o755 });
+  await symlink(join(otherPackage, "dist/cli.js"), join(otherBin, "ata"));
+  await symlink(join(otherPackage, "dist/cli.js"), join(otherBin, "ataraxia"));
+  await assert.rejects(managedPrefix(packageRoot, `${bin}${delimiter}${otherBin}`), /ambiguous PATH/);
+
+  await rm(join(bin, "ataraxia"));
+  assert.equal(await managedPrefix(packageRoot, bin), undefined);
+});
+test("npm prefix detection requires the actual global commands pointing at its package", async (t) => {
   const { root } = await fixture(t);
   assert.equal(await managedPrefix(), undefined);
   const folder = join(root, "lib/node_modules/@goberomsu/ata");
-  await mkdir(join(root, "bin"));
+  const bin = join(root, "bin");
+  await mkdir(bin);
   await mkdir(join(folder, "dist"), { recursive: true });
-  await writeFile(join(folder, "dist/cli.js"), "");
-  assert.equal(await managedPrefix(folder), undefined);
-  await symlink("../lib/node_modules/@goberomsu/ata/dist/cli.js", join(root, "bin/ata"));
-  assert.equal(await managedPrefix(folder), root);
+  await writeFile(join(folder, "dist/cli.js"), "", { mode: 0o755 });
+  await symlink("../lib/node_modules/@goberomsu/ata/dist/cli.js", join(bin, "ata"));
+  await symlink("../lib/node_modules/@goberomsu/ata/dist/cli.js", join(bin, "ataraxia"));
+  const installation = await managedPrefix(folder, bin);
+  assert.deepEqual(
+    { manager: installation?.manager, prefix: installation?.prefix },
+    { manager: "npm", prefix: root },
+  );
   assert.equal(await managedPrefix(join(root, "node_modules/@goberomsu/ata")), undefined);
 });
 test("Update policy defaults off, refuses checkout writes and can recover damaged preferences", async (t) => {

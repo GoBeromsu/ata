@@ -7,6 +7,43 @@ import {
 } from "@earendil-works/pi-tui";
 import type { Colors } from "./design.ts";
 
+// Senpi's StdinBuffer assembles paste frames. Observe only marker timing before
+// it does so: a completed editor event alone cannot reveal a stalled paste.
+export function pasteGuard() {
+  const start = "\x1b[200~",
+    end = "\x1b[201~";
+  let suffix = "",
+    opened: number | undefined;
+  const expired: boolean[] = [];
+  function observe(chunk: Buffer | string) {
+    let input = suffix + chunk.toString();
+    const now = performance.now();
+    for (;;) {
+      const marker = opened === undefined ? start : end;
+      const index = input.indexOf(marker);
+      if (index < 0) {
+        suffix = input.slice(1 - marker.length);
+        return;
+      }
+      if (opened === undefined) opened = now;
+      else {
+        expired.push(now - opened >= 1000);
+        opened = undefined;
+      }
+      input = input.slice(index + marker.length);
+    }
+  }
+  function accepts(event: string) {
+    if (!event.startsWith(start)) return true;
+    return (
+      !expired.shift() &&
+      event.endsWith(end) &&
+      Buffer.byteLength(event) <= 1024 * 1024 + start.length + end.length
+    );
+  }
+  return { observe, accepts };
+}
+
 export function composerInput(
   ui: TuiAltScreen,
   colors: () => Colors,

@@ -2,6 +2,7 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "outDir": "dist",
+    "tsBuildInfoFile": "node_modules/.cache/ata-build.tsbuildinfo",
     "rootDir": "src"
   },
   "include": [

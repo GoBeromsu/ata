@@ -459,7 +459,11 @@ export function conversation(
   if (!draft && chat.unanswered?.length) {
     for (const row of chat.unanswered) {
       user(row.query);
-      rows.push(`   ${p.quiet(`/resume turn ${row.id}`)}`, "");
+      const hint =
+        row.failureCode === "model_not_found"
+          ? t("/model 에서 다른 모델을 선택하세요.", "Choose another model with /model.")
+          : `/resume turn ${row.id}`;
+      rows.push(`   ${p.quiet(hint)}`, "");
     }
   } else if (draft || chat.pending) {
     user(draft || chat.pending || "");
@@ -883,7 +887,9 @@ const SHOWN_ROWS = 40;
 
 // earlier holds what the watcher already reported, since each audit reports a change only once.
 export function auditPage(report: AuditReport, earlier: AuditItem[], t: Translate): Page {
-  const notable = report.items.filter((item) => item.change === "external" || item.status !== "ok");
+  const notable = report.items.filter(
+    (item) => item.change === "external" || item.status !== "ok" || item.findings?.length,
+  );
   const seen = new Set(notable.map((item) => item.path));
   const found = [...notable, ...earlier.filter((item) => !seen.has(item.path))];
   const shown = found.slice(0, SHOWN_ROWS);
@@ -895,10 +901,11 @@ export function auditPage(report: AuditReport, earlier: AuditItem[], t: Translat
     ),
     rows: shown.map((item) => ({
       label: item.path,
-      detail: `${say(t, auditChanges[item.change])}  ·  ${say(t, auditStates[item.status])}`,
+      detail: `${say(t, auditChanges[item.change])}  ·  ${say(t, auditStates[item.status])}${item.findings?.map((f) => ` · ${f.property}: ${f.reason}`).join("") ?? ""}`,
     })),
     select: shown.map((item) => `/read ${item.path}`),
     notes: [
+      ...(report.policyError ? [report.policyError] : []),
       found.length
         ? t("ata는 바뀐 노트를 고치지 않습니다.", "ata reports outside edits and never fixes them.")
         : t("밖에서 바뀐 노트가 없습니다.", "No outside edits found."),

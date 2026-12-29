@@ -14,6 +14,7 @@ import { grantHost, openAccess, readPermissions, revokeHost } from "../src/permi
 import { exclude, saveProject } from "../src/project.ts";
 import { UserError } from "../src/safety.ts";
 import { withScope } from "../src/scope.ts";
+import { replyText, respondCore } from "../src/senpi.ts";
 import { approveSkill, listSkills, readSkill, revokeSkill, withSkills } from "../src/skills.ts";
 import { fixture, peerRuntime } from "./fixture.ts";
 import { provider } from "./provider.ts";
@@ -66,6 +67,84 @@ async function sweep(call: Call, paths: string[]) {
     failed: replies.filter((r) => r.failed).length,
   };
 }
+
+test("Failed tool registration allows only empty chat to continue without tools", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "그냥 답할 수 있는 대화입니다.";
+  const job = {
+    mode: "chat" as const,
+    query: "안녕하세요.",
+    model: f.ws.config.model ?? "",
+    items: [],
+    signal: options().signal,
+  };
+
+  const reply = await respondCore(f.ws, job, () => []);
+  assert.equal(replyText(reply), "그냥 답할 수 있는 대화입니다.");
+  assert.deepEqual(f.requests[0]?.tools ?? [], []);
+
+  const failedRegistration = async () => {
+    throw new Error("registration failed");
+  };
+  let partial = 0;
+  const stages: string[] = [];
+  const fallback = await respondCore(
+    f.ws,
+    {
+      ...job,
+      signal: options().signal,
+      onPartial: () => {
+        partial++;
+      },
+      onProgress: (stage) => stages.push(stage),
+    },
+    failedRegistration,
+  );
+  assert.equal(replyText(fallback), "그냥 답할 수 있는 대화입니다.");
+  assert.equal(partial, 1);
+  assert.equal(stages[0], "Knowledge tools unavailable · Continuing without tools");
+  assert.equal(f.requests.length, 2);
+  const packet = f.requests[1];
+  assert.ok(packet);
+  assert.deepEqual(packet.tools ?? [], []);
+  assert.match(
+    JSON.stringify(packet.messages.filter((m) => m.role === "system" || m.role === "developer")),
+    /Knowledge tools are disabled/,
+  );
+
+  const requests = f.requests.length;
+  for (const mode of ["ask", "verify", "compose"] as const) {
+    await assert.rejects(
+      respondCore(f.ws, { ...job, mode, signal: options().signal }, failedRegistration),
+      /Tool registration failed\. No model request was sent\./,
+    );
+  }
+  await assert.rejects(
+    respondCore(
+      f.ws,
+      {
+        ...job,
+        items: [
+          { path: "Evidence.md", title: "Evidence", line: 1, end: 1, text: "Note", digest: "fixture" },
+        ],
+        signal: options().signal,
+      },
+      failedRegistration,
+    ),
+    /Tool registration failed\. No model request was sent\./,
+  );
+
+  const controller = new AbortController();
+  const reason = new Error("Cancelled during registration");
+  await assert.rejects(
+    respondCore(f.ws, { ...job, signal: controller.signal }, () => {
+      controller.abort(reason);
+      return failedRegistration();
+    }),
+    (error) => error === reason,
+  );
+  assert.equal(f.requests.length, requests);
+});
 
 test("Two live hosts see shared notes and their own. Each revocation applies to its open connection only", async (t) => {
   const { ws, env } = await fixture(t);

@@ -24,6 +24,7 @@ import {
   exclusive,
   hash,
   publicUrl,
+  readBounded,
   redact,
   statIfPresent,
   UserError,
@@ -32,7 +33,7 @@ import { noteStamp } from "./scope.ts";
 import type { LocalEmbedding } from "./search-embedding.ts";
 import type { SearchMode } from "./search-index.ts";
 import { type Execution, synthesize, type Usage } from "./senpi.ts";
-import { buildIndex, type Evidence, readNote } from "./vault.ts";
+import { buildIndex, type Evidence, MAX_NOTE, readNote } from "./vault.ts";
 
 const reference = z.object({ path: z.string(), line: z.number(), digest: z.string() });
 const record = z.object({
@@ -64,6 +65,7 @@ const record = z.object({
 type Run = z.infer<typeof record>;
 export type Job = Run & { id: string };
 export type Answer = {
+  claims?: ReturnType<typeof verificationClaims>;
   job: Job;
   summary?: string;
   items: Evidence[];
@@ -73,6 +75,25 @@ export type Answer = {
   ranking?: Ranking[];
   fidelity?: Fidelity;
 };
+
+function verificationClaims(summary: string, items: Evidence[]) {
+  return summary
+    .split(/\r?\n/)
+    .filter((line) => line.trim())
+    .map((line) => {
+      const label = /^(supported|contradicted|unresolved):\s*(.+)$/i.exec(line.trim());
+      const ids = [...line.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1]));
+      const references = ids.flatMap((id) => {
+        const source = items[id - 1];
+        if (!source) return [];
+        const { path, line, end, digest } = source;
+        return [{ id, path, line, end, digest }];
+      });
+      const verdict =
+        references.length && references.length === ids.length ? label?.[1]?.toLowerCase() : undefined;
+      return { claim: label?.[2] ?? line, verdict: verdict ?? "unresolved", references };
+    });
+}
 
 // Not part of Job, JSON output or the session log. Only the actual returned Answer can be saved.
 const compositions = new WeakMap<
@@ -238,6 +259,10 @@ async function execute(
   const deadline = AbortSignal.timeout(ws.config.limits.seconds * 1000);
   const combined = AbortSignal.any([signal, deadline]);
   let evidence: Collected | undefined;
+  let validateFailure: (() => Promise<void>) | undefined;
+  const verificationChanged = new UserError(
+    "Verification evidence changed during this request. Retry it.",
+  );
   const recheck = ({ items, examples }: Collected) => {
     if (!reusable(ws, items) || !reusable(request?.styles ?? ws, examples))
       throw new UserError("Access to a selected note changed during this request. Retry it.");
@@ -254,16 +279,36 @@ async function execute(
     combined.throwIfAborted();
     let summary: string | undefined;
     let execution: Execution | undefined;
-    const paths =
-      run.mode === "compose"
-        ? items
-            .flatMap((item) => [item.path, ...(item.route ?? [])])
-            .map((path) => ({ path, stamp: noteStamp(ws, path) }))
-        : [];
+    const saveable = run.mode === "compose" || run.mode === "verify";
+    const paths = saveable
+      ? items
+          .flatMap((item) => [item.path, ...(item.route ?? [])])
+          .map((path) => ({ path, stamp: noteStamp(ws, path) }))
+      : [];
+    const checkVerificationEvidence = async () => {
+      const unchanged = () => paths.every(({ path, stamp }) => stamp && noteStamp(ws, path) === stamp);
+      if (!unchanged()) throw verificationChanged;
+      const matches = await Promise.all(
+        items.map(async ({ path, digest }) => {
+          try {
+            return hash(await readBounded(join(ws.vault, path), MAX_NOTE)) === digest;
+          } catch (error) {
+            if (error instanceof UserError || (error instanceof Error && "code" in error)) return false;
+            throw error;
+          }
+        }),
+      );
+      if (!matches.every(Boolean) || !unchanged()) throw verificationChanged;
+      combined.throwIfAborted();
+    };
     let fidelity: Fidelity | undefined;
     if (!items.length) notices.push("No matching evidence. Try a shorter query or another source.");
     else if (run.model) {
       onProgress?.("Reading evidence");
+      if (run.mode === "verify") {
+        validateFailure = checkVerificationEvidence;
+        await checkVerificationEvidence();
+      }
       summary = await synthesize(ws, {
         query: source
           ? `What is this page for? Summarize its key point and cite [1].\n${run.query}`
@@ -280,19 +325,33 @@ async function execute(
           run.usage = usage;
         },
       });
+      if (run.mode === "verify") await checkVerificationEvidence();
       recheck(evidence);
       if (run.mode === "compose") {
         fidelity = checkFidelity(summary, run.query, await originals(ws, items));
         const count = unverified(fidelity);
         if (count) notices.push(`${count} quotations or links do not match the evidence exactly.`);
       }
-    } else if (run.mode !== "research")
+    } else if (run.mode !== "research") {
+      if (run.mode === "verify") await checkVerificationEvidence();
       notices.push("Source excerpts only. Choose a model with ata model for synthesis.");
+    }
     combined.throwIfAborted();
     run.status = "completed";
     run.ended = new Date().toISOString();
-    const answer = { job: { id, ...run }, summary, items, notices, source, methods, ranking, fidelity };
-    if (run.mode === "compose" && execution && summary)
+    const claims = run.mode === "verify" && summary ? verificationClaims(summary, items) : undefined;
+    const answer = {
+      job: { id, ...run },
+      summary,
+      items,
+      notices,
+      source,
+      methods,
+      ranking,
+      fidelity,
+      claims,
+    };
+    if (saveable && execution && summary)
       compositions.set(answer, {
         base,
         workspace: ws,
@@ -312,7 +371,11 @@ async function execute(
       throw new UserError(
         `${signal.aborted && combined.reason?.name !== "TimeoutError" ? "Cancelled" : "Time limit reached"}. Retry explicitly with ata resume ${id.slice(0, 18)}.`,
       );
-    if (evidence?.items.length && run.model) {
+    if (error !== verificationChanged && evidence?.items.length && run.model) {
+      if (run.mode === "verify") {
+        if (!validateFailure) throw error;
+        await validateFailure();
+      }
       run.ended = new Date().toISOString();
       const { examples: _, ...answer } = evidence;
       const items = visibleEvidence(ws, evidence.items);

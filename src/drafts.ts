@@ -12,8 +12,8 @@ import { MAX_NOTE } from "./vault.ts";
 export class HeldDraftError extends UserError {
   readonly status = "held";
   readonly draftId: string;
-  constructor(id: string) {
-    super(`Draft held: ${id}`);
+  constructor(id: string, reason?: string) {
+    super(`Draft held: ${id}${reason ? ` — ${reason}` : ""}`);
     this.draftId = id;
   }
 }
@@ -25,6 +25,10 @@ const draft = z.discriminatedUnion("kind", [
     path: z.string(),
     target: z.string().optional(),
     policyRequired: z.boolean(),
+    ruleDigest: digest.optional(),
+    evidence: z
+      .array(z.strictObject({ path: z.string(), digest, route: z.array(z.string()).optional() }))
+      .optional(),
     source: z.strictObject({
       title: z.string(),
       raw: z.string(),
@@ -54,6 +58,10 @@ function encode(ws: Workspace, data: Draft) {
   authorize(ws, data.path);
   if (data.kind === "capture") {
     if (data.target) authorize(ws, data.target);
+    for (const ref of data.evidence ?? []) {
+      authorize(ws, ref.path);
+      for (const via of ref.route ?? []) authorize(ws, via);
+    }
     const raw = Buffer.from(data.source.raw, "base64");
     if (hash(raw) !== data.sha256) throw new UserError("Draft source digest mismatch.");
     checkSensitive(raw.toString(), data.source.content, data.reflection ?? "");

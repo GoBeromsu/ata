@@ -86,7 +86,7 @@ async function original(ws: Workspace, input: SaveSelection, context: SaveContex
   const { job, summary, items, notices } = structuredClone(input);
   if (
     !summary ||
-    job.mode !== "compose" ||
+    (job.mode !== "compose" && job.mode !== "verify") ||
     job.status !== "completed" ||
     job.project?.name !== context.project ||
     job.project?.revision !== access.project?.project.revision
@@ -302,6 +302,10 @@ export async function confirmSaveTurn(
     {
       git: approval.git,
       execution,
+      evidence:
+        !("chat" in input) && input.job.mode === "verify"
+          ? input.items.map(({ path, digest, route }) => ({ path, digest, route }))
+          : undefined,
       fields: {
         ...execution,
         description: title,

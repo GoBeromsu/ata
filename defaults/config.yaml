@@ -1,4 +1,6 @@
 version: 1
+# Optional for the saved vault only:
+# knowledge: {directory: Forms, rules: rules.yaml}
 defaultTemplate: reference
 templates:
   reference:

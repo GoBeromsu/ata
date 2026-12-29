@@ -17,7 +17,7 @@ import {
 } from "@earendil-works/pi-tui";
 import wordWrap from "wrap-ansi";
 import { type AuditItem, watchAudit } from "../audit.ts";
-import { DraftRequired } from "../auth.ts";
+import { AdmissionFailure, DraftRequired, ModelUnavailable } from "../auth.ts";
 import { capture, textSource } from "../capture.ts";
 import type { Chat } from "../chat.ts";
 import { failure, openKnowledge, openSearch, searchMode } from "../commands.ts";
@@ -40,7 +40,7 @@ import type { Answer, Job } from "../tasks.ts";
 import { passage, readNote } from "../vault.ts";
 import { type Panel, prompt, signIn } from "./choose.ts";
 import { clipped, cover, ends, hud, margin, palette, spaces, type Translate } from "./design.ts";
-import { composerInput } from "./editor.ts";
+import { composerInput, pasteGuard } from "./editor.ts";
 import {
   type Desk,
   options as flags,
@@ -146,6 +146,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     noMatch: (s) => color.quiet(s),
   };
   const catalog = commands(t);
+  const paste = pasteGuard();
   function makeEditor(side = false) {
     const available = catalog.filter(({ name }) => {
       if (side) return ["btw", "details", "help", "quit"].includes(name);
@@ -453,6 +454,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return wrap(rows);
     },
     handleInput(data) {
+      if (!paste.accepts(data)) return;
       if (matchesKey(data, Key.ctrl("d"))) return exit();
       if (loginLink && busy && (matchesKey(data, Key.ctrl("b")) || matchesKey(data, Key.ctrl("y")))) {
         const url = loginLink;
@@ -630,7 +632,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const stop = new AbortController();
     const until = AbortSignal.any([signal, stop.signal]);
     const done = (async () => {
-      if (!(await statIfPresent(join(folder.state, "policy.json")))) return;
+      if (!folder.config.knowledge && !(await statIfPresent(join(folder.state, "policy.json")))) return;
       if (!(await capturePolicy(folder))) return;
       await watchAudit(
         folder,
@@ -779,6 +781,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
             "전송하지 않았습니다. Senpi 계정을 확인한 뒤 새 대화에서 질문을 보내세요.",
             "Not sent. Check the selected account in Senpi, then send this draft in a new chat.",
           );
+          if (error instanceof AdmissionFailure)
+            message = `${t("전송하지 않았습니다.", "Not sent.")} [${error.code}] ${error.message}`;
           return;
         }
         const stopped = error instanceof Error && error.name === "AbortError";
@@ -794,7 +798,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
                 )
               : explain(error);
         const pending = target.chat.unanswered?.at(-1);
-        if (pending && !resumeId) target.notice += ` · /resume turn ${pending.id}`;
+        if (error instanceof ModelUnavailable) {
+          if (!target.editor.getText()) target.editor.setText(question);
+          else target.editor.addToHistory(question);
+        } else if (pending && !resumeId) target.notice += ` · /resume turn ${pending.id}`;
       })
       .finally(() => {
         clearInterval(timer);
@@ -933,7 +940,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
     );
     s.throwIfAborted();
     await chooseModel(s, "", provider);
-    if (thread.chat.pending && scope.config.model === thread.chat.model)
+    if (
+      thread.chat.pending &&
+      scope.config.model === thread.chat.model &&
+      !thread.chat.unanswered?.some((row) => row.failureCode === "model_not_found")
+    )
       message = t("질문을 보내려면 /resume", "Use /resume to retry the pending question.");
   }
   async function openSession(s: AbortSignal, which: boolean | string = true) {
@@ -1186,7 +1197,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
         if (
           options.local ||
           !scope.config.model ||
-          (pending.model && pending.model !== scope.config.model)
+          (pending.failureCode !== "model_not_found" &&
+            pending.model &&
+            pending.model !== scope.config.model)
         )
           throw new UserError("Select the original model with /model before retrying.");
         return talk(pending.query, thread, pending.id);
@@ -1332,7 +1345,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
           cmd === "resume" ? await resume(ws, arg || retry, hooks) : await runTask(ws, cmd, arg, hooks);
         retry = undefined;
         const shown = view(result, t);
-        if (result.job.mode === "compose" && result.summary) composed = { answer: result, page: shown };
+        if ((result.job.mode === "compose" || result.job.mode === "verify") && result.summary)
+          composed = { answer: result, page: shown };
         return navigate(shown);
       } catch (error) {
         if (!s.aborted && !/^(Cancelled|Time limit)/.test(explain(error))) retry = undefined;
@@ -1420,6 +1434,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         );
     }
     ui.start();
+    process.stdin.prependListener("data", paste.observe);
     watchNotes();
     if (!process.env.ATA_THEME) {
       ui.setTerminalColorSchemeNotifications(true);
@@ -1438,6 +1453,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     await Promise.all([current, thread.done, side?.done, watching?.done]);
   } finally {
     signal.removeEventListener("abort", exit);
+    process.stdin.off("data", paste.observe);
     ui.stop();
   }
 }

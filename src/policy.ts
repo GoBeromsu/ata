@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { checkSensitive, privateBytes, privateFolder } from "./capture-state.ts";
 import { extraFields, templateName, type Workspace } from "./config.ts";
+import { diagnose, loadRules, RuleError, type Rules } from "./rules.ts";
 import { hash, publicUrl, relativeName, statIfPresent, UserError } from "./safety.ts";
 import { allowed, requireNote } from "./scope.ts";
 import { MAX_NOTE, markdown, type Note, readNote } from "./vault.ts";
@@ -27,20 +28,48 @@ const policy = z.object({
     })
     .optional(),
 });
-export type CapturePolicy = z.infer<typeof policy>["capture"];
+export type CapturePolicy =
+  (NonNullable<z.infer<typeof policy>["capture"]> & { rules?: Rules; digest?: string }) | undefined;
 export class Unconfirmed extends UserError {}
+export function ruleLocation(ws: Workspace) {
+  const config = ws.config.knowledge;
+  if (!config) return "Cannot confirm capture policy.";
+  const paths = [config.rules, config.directory].filter((path) => allowed(ws, path));
+  return `Check config.yaml: knowledge${paths.length ? ` (${paths.join(", ")})` : ""}.`;
+}
 
 export async function capturePolicy(ws: Workspace): Promise<CapturePolicy> {
   const path = join(await privateFolder(ws), "policy.json");
   try {
-    if (!(await statIfPresent(path))) return;
-    const data = JSON.parse((await privateBytes(path, 262144)).toString());
-    const result = policy.safeParse(data);
-    if (result.success) return result.data.capture;
+    const local = (await statIfPresent(path))
+      ? policy.parse(JSON.parse((await privateBytes(path, 262144)).toString())).capture
+      : undefined;
+    const knowledge = await loadRules(ws);
+    if (knowledge) {
+      if (local) throw new Unconfirmed("Conflicting policy.");
+      const { rules, bodies, digest } = knowledge;
+      const templates = Object.fromEntries(
+        Object.entries(rules.templates).map(([key, { folder }]) => [
+          key,
+          {
+            folder,
+            type: key,
+            fields: {},
+            tags: [],
+            body: bodies[key],
+            requireStatus: false,
+            requireUrl: false,
+          },
+        ]),
+      );
+      return { mode: "ataraxia", templates, rules, digest };
+    }
+    return local;
   } catch (error) {
+    if (error instanceof RuleError) throw new Unconfirmed(error.message);
     if (!(error instanceof Error)) throw error;
   }
-  throw new Unconfirmed("Cannot confirm capture policy.");
+  throw new Unconfirmed(ruleLocation(ws));
 }
 
 const name = z.string().trim().min(1).max(180);
@@ -120,6 +149,41 @@ export function checkMetadata(
   const meta = note.meta;
   const prior = previous?.meta;
   if (!policy) return;
+  const contribution = stamp ? "agent" : "user";
+  const creator = prior?.created_by ?? contribution;
+  const authorship = prior?.authorship && prior.authorship !== contribution ? "mixed" : contribution;
+  if (policy.rules) {
+    if (
+      (meta.created_by !== undefined && meta.created_by !== creator) ||
+      (meta.authorship !== undefined &&
+        meta.authorship !== authorship &&
+        !(stamp && meta.authorship === "mixed"))
+    )
+      throw new Unconfirmed("Unverified author attribution.");
+    const issue = diagnose(policy.rules, note.path, meta)[0];
+    if (issue)
+      throw new Unconfirmed(
+        issue.reason === "required"
+          ? `Provide ${issue.property} before saving.`
+          : `${issue.property}: ${issue.reason}`,
+      );
+    if (
+      prior &&
+      ["template", "sourceIdentity", "source_url", "date_created", "created_by", "source"].some(
+        (key) => meta[key] !== prior[key],
+      )
+    )
+      throw new Unconfirmed("Source or template changed.");
+    if (provenanceKeys.some((key) => meta[key] !== (stamp ? stamp[key] : prior?.[key])))
+      throw new Unconfirmed("Invalid execution evidence.");
+    if (meta.source_url !== undefined) publicUrl(String(meta.source_url));
+    if (meta.source !== undefined) {
+      const internal = /^\[\[([^[\]|#]+)\]\]$/.exec(String(meta.source))?.[1];
+      if (!internal) throw new Unconfirmed("Expected a verified internal source.");
+      requireNote(ws, /\.md$/i.test(internal) ? internal : `${internal}.md`);
+    }
+    return;
+  }
   const parsed = facts.safeParse(meta);
   const rule =
     typeof meta.template === "string" && Object.hasOwn(policy.templates, meta.template)
@@ -128,9 +192,6 @@ export function checkMetadata(
   if (!parsed.success || !rule || !note.path.startsWith(`${rule.folder}/`))
     throw new Unconfirmed("Unconfirmed template or required metadata.");
   const f = parsed.data;
-  const creator = prior?.created_by ?? (stamp ? "agent" : "user");
-  const contribution = stamp ? "agent" : "user";
-  const authorship = prior && prior.authorship !== contribution ? "mixed" : contribution;
   if (
     f.type !== rule.type ||
     f.date_modified < f.date_created ||

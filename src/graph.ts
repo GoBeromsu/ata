@@ -20,7 +20,10 @@ export function relations(note: Note) {
 
 const stem = (path: string) => path.normalize().replace(/\.(md|markdown)$/i, "");
 
-export function graph(links: ReadonlyMap<string, readonly string[]>) {
+export function adjacency(
+  links: ReadonlyMap<string, readonly string[]>,
+  missing?: (from: string, target: string) => void,
+) {
   const names = new Map<string, string | undefined>();
   const edges = new Map<string, Set<string>>();
   for (const path of links.keys()) {
@@ -32,11 +35,19 @@ export function graph(links: ReadonlyMap<string, readonly string[]>) {
     for (const target of targets) {
       const key = stem(target);
       const to = names.get(stem(join(dirname(from), target))) ?? names.get(key);
-      if (!to || to === from) continue;
+      if (!to) {
+        missing?.(from, target);
+        continue;
+      }
+      if (to === from) continue;
       edges.get(from)?.add(to);
       edges.get(to)?.add(from);
     }
   }
+  return edges;
+}
+export function graph(links: ReadonlyMap<string, readonly string[]>) {
+  const edges = adjacency(links);
   return (seeds: string[], visible: (path: string) => boolean) => {
     const visited = new Set(seeds);
     const routes: string[][] = [];

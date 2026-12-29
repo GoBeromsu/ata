@@ -4,7 +4,12 @@ import { extraFields, templateName, type Workspace } from "./config.ts";
 import { type CapturePolicy, Unconfirmed } from "./policy.ts";
 import { UserError } from "./safety.ts";
 
-export function render(pattern: string, values: Record<string, string>, mapped: boolean) {
+export function render(
+  pattern: string,
+  values: Record<string, string>,
+  mapped: boolean,
+  standalone = false,
+) {
   const warnings = new Set<string>();
   const used = new Set<string>();
   const expand = (text: string) =>
@@ -26,6 +31,13 @@ export function render(pattern: string, values: Record<string, string>, mapped: 
       if (!fields || typeof fields !== "object" || Array.isArray(fields))
         throw new Unconfirmed("Invalid mapping.");
       for (const [key, value] of Object.entries(fields)) {
+        if (standalone && value === null) continue;
+        if (standalone && key === "tags") {
+          if (!Array.isArray(value) || !value.every((v) => typeof v === "string"))
+            throw new Unconfirmed("Invalid tags.");
+          defaults.tags = value;
+          continue;
+        }
         if (["title", "tags", "source_url"].includes(key)) continue;
         const parsed = extraFields.safeParse({
           [key]: typeof value === "string" ? expand(value) : value,
