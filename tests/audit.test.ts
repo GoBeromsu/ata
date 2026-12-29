@@ -58,9 +58,19 @@ test("standalone metadata refuses forged authors and reports broken rule locatio
     }),
     /attribution/,
   );
-  await writeFile(join(ws.vault, "rules.yaml"), "types: [");
-  assert.match((await audit(ws)).policyError ?? "", /rules.yaml/);
-  await assert.rejects(capture(ws, textSource("Book", "other")), /rules.yaml/);
+
+  for (const [yaml, location] of [
+    ["types: [", /rules\.yaml:\d+:\d+/],
+    ["types: {tags: Number}\ntemplates: {}", /rules\.yaml: types\.tags/],
+    [
+      "types: {rating: Number}\ntemplates: {book: {folder: Books, properties: {rating: {min: 5, max: 1}}}}",
+      /rules\.yaml: templates\.book\.properties\.rating/,
+    ],
+  ] as const) {
+    await writeFile(join(ws.vault, "rules.yaml"), yaml);
+    assert.match((await audit(ws)).policyError ?? "", location);
+    await assert.rejects(capture(ws, textSource("Book", "other")), location);
+  }
 });
 
 test("live audit inspects startup and a subsequent uncommitted external write", {

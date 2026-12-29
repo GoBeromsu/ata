@@ -77,7 +77,7 @@ test("empty rating asks for input, stale rules block recovery and invalid defaul
   await assert.rejects(resumeDraft(ws, draft.draftId, { fields: { rating: 3 } }), /changed/);
   await assert.rejects(
     capture(ws, input, { fields: { rating: 3, status: "finished" } }),
-    /default conflict/,
+    /Forms\/book\.md.*default conflict: status/,
   );
   await mkdir(join(ws.vault, "Books"));
   await writeFile(

@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { parse } from "yaml";
+import { LineCounter, parse, YAMLParseError } from "yaml";
 import { z } from "zod";
 import { templateName, type Workspace } from "./config.ts";
 import { hash, readBounded, relativeName, UserError } from "./safety.ts";
@@ -113,14 +113,26 @@ export async function loadRules(ws: Workspace) {
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   }
   const raw = await source(config.rules);
-  const parsed = schema.safeParse(parse(raw, { maxAliasCount: 0, prettyErrors: false }));
+  const lineCounter = new LineCounter();
+  let document: unknown;
+  try {
+    document = parse(raw, { lineCounter, maxAliasCount: 0, prettyErrors: false });
+  } catch (error) {
+    if (error instanceof YAMLParseError) {
+      const { line, col } = lineCounter.linePos(error.pos[0]);
+      throw new RuleError(`Check ${config.rules}:${line}:${col}: invalid YAML.`);
+    }
+    throw new RuleError(`Check ${config.rules}: invalid rule document.`);
+  }
+  const parsed = schema.safeParse(document);
   if (!parsed.success) {
     const keys = parsed.error.issues[0]?.path.filter((part) => templateName.safeParse(part).success);
     throw new RuleError(`Check ${config.rules}: ${keys?.join(".") || "schema"}.`);
   }
   const rules = parsed.data;
   for (const [key, type] of Object.entries(builtins)) {
-    if (rules.types[key] && rules.types[key] !== type) throw new UserError("Reserved property type.");
+    if (rules.types[key] && rules.types[key] !== type)
+      throw new RuleError(`Check ${config.rules}: types.${key} must be ${type}.`);
     rules.types[key] = type;
   }
   const seen = new Set<string>();
@@ -142,7 +154,9 @@ export async function loadRules(ws: Workspace) {
         (rule.min ?? -Infinity) > (rule.max ?? Infinity) ||
         rule.allowed?.some((v) => !matches(type, type === "List" || type === "Tags" ? [v] : v))
       )
-        throw new UserError("Invalid property constraint.");
+        throw new RuleError(
+          `Check ${config.rules}: templates.${key}.properties.${name} (invalid constraint).`,
+        );
     }
     bodies[key] = await source(`${config.directory}/${key}.md`);
   }

@@ -164,7 +164,10 @@ async function commitCapture(ws: Workspace, input: Prepared, signal?: AbortSigna
   const { body, defaults, warnings } = render(pattern, values, !!policy, !!policy?.rules);
   if (policy?.rules) {
     const conflict = diagnose(policy.rules, path, { ...defaults, template: key }, true)[0];
-    if (conflict) throw new Unconfirmed(`Template default conflict: ${conflict.property}`);
+    if (conflict)
+      throw new Unconfirmed(
+        `${ws.config.knowledge?.directory}/${key}.md: Template default conflict: ${conflict.property}`,
+      );
     if (Array.isArray(defaults.tags)) record.tags = defaults.tags;
   }
   const custom = { ...defaults, ...template.fields, ...data.fields };
