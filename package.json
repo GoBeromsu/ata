@@ -1,6 +1,6 @@
 {
   "name": "@goberomsu/ata",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Ataraxia · A conversational research agent for local Markdown folders.",
   "type": "module",
   "license": "MIT",
