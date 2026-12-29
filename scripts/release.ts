@@ -1,12 +1,14 @@
 // Cuts a stable release: npm run release -- 0.6.0
 import { execFileSync } from "node:child_process";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
+import { fold, pending, render } from "./changelog.ts";
 import { compareStable, parseStable } from "./release-metadata.ts";
 
 const text = (command: string, ...args: string[]) =>
   execFileSync(command, args, { encoding: "utf8" }).trim();
 const run = (command: string, ...args: string[]) => execFileSync(command, args, { stdio: "inherit" });
-const files = ["package.json", "npm-shrinkwrap.json"];
+const files = ["package.json", "npm-shrinkwrap.json", "CHANGELOG.md", "changelog.d"];
 
 const version = process.argv[2] ?? "";
 parseStable(version);
@@ -25,7 +27,14 @@ for (const line of text("git", "ls-remote", "--tags", "--refs", "origin", "v*").
     );
 }
 
+const fragments = pending();
+const date = new Date().toISOString().slice(0, 10);
+const body = render(fragments.map(({ notes }) => notes));
+const changelog = fold(readFileSync("CHANGELOG.md", "utf8"), version, date, body);
+
 try {
+  writeFileSync("CHANGELOG.md", changelog);
+  for (const { path } of fragments) rmSync(path);
   run("npm", "version", version, "--no-git-tag-version", "--ignore-scripts");
   run("npm", "run", "lint");
   run("npm", "run", "verify");

@@ -3,8 +3,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import semver from "semver";
 import { parse } from "yaml";
+import { fold, parseFragment, pending, released, render } from "../scripts/changelog.ts";
 import { type Run, resolveRelease } from "../scripts/release-metadata.ts";
-import { releaseNotes } from "../scripts/release-notes.ts";
 
 const sha = "0123456789abcdef0123456789abcdef01234567";
 const base: Run = {
@@ -56,11 +56,26 @@ test("pull requests, branch pushes and rehearsals never publish", () => {
     assert.equal(resolveRelease({ ...base, event, ref, mode, tagsAtCommit: [] }).channel, "none");
 });
 
-test("release notes list commits without notifying mentioned accounts", () => {
-  const notes = releaseNotes("GoBeromsu/ata", "v1.2.2", sha, ["Pin @types/node", "Fix search"]);
-  assert.match(notes, /Changes since v1\.2\.2/);
-  assert.match(notes, /- Fix search/);
-  assert.doesNotMatch(notes, /@types/);
+test("change notes merge by section and become the release entry without touching older ones", () => {
+  const body = render([
+    parseFragment("### Fixed\n\n- One\n  continued\n", "a.md"),
+    parseFragment("### Added\n- Two\n\n### Fixed\n- Three\n", "b.md"),
+  ]);
+  assert.equal(body, "### Added\n\n- Two\n\n### Fixed\n\n- One\n  continued\n- Three");
+  const first = fold("# Changelog\n\nIntro.\n", "1.0.0", "2026-12-01", "### Added\n\n- Start");
+  const second = fold(first, "1.0.1", "2026-12-29", body);
+  assert.ok(second.endsWith(first.slice(first.indexOf("## 1.0.0"))));
+  assert.equal(released(second, "1.0.1"), body);
+  assert.equal(released(second, "1.0.0"), "### Added\n\n- Start");
+  assert.throws(() => released(second, "1.0.2"), /no entry/);
+  assert.throws(() => fold(second, "1.0.1", "2026-12-29", body), /already describes/);
+  assert.throws(() => fold(second, "1.0.2", "2026-12-29", ""), /No change notes/);
+});
+
+test("malformed change notes are rejected and the pending ones are valid", () => {
+  for (const text of ["", "- No heading", "### Bug Fixes\n- X", "### Fixed\n", "### Fixed\nprose"])
+    assert.throws(() => parseFragment(text, "x.md"), /x\.md/);
+  pending();
 });
 
 type Step = { uses?: string; run?: string };

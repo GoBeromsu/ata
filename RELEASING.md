@@ -14,6 +14,25 @@ metadata → package (build once, seal) → verify (3 platforms, same bytes) →
 - `main` is the release line. Stable tags must point at a commit on `main`.
 - `dev`, when it exists, collects feature pull requests between releases. Merge it into `main` to release; the release script then opens the pull request that brings `main` back into `dev`.
 
+## Change notes
+
+A change that users will notice adds one file, `changelog.d/<short-name>.md`:
+
+```markdown
+### Fixed
+
+- Search finds notes in folders whose names contain spaces.
+```
+
+- Headings are `Breaking`, `Added`, `Changed`, `Fixed`, `Removed` and `Security`.
+- Say what the user can now do or no longer runs into, not which code changed. For `Breaking`, say what to do about it.
+- Put commands and `@names` in backticks; GitHub notifies anyone mentioned outside them.
+- Refactoring, tests and CI need no note.
+
+One file per change keeps parallel branches from conflicting. The release script moves the notes into `CHANGELOG.md`, and that entry becomes the GitHub release text. Do not edit `CHANGELOG.md` by hand or rewrite released entries.
+
+Commit subjects stay as they are: one plain sentence, such as `Keep vault notifications active while auditing`. They need no `feat:` or `fix:` prefix, because release text never comes from commits. Release commits are `Release Ataraxia X.Y.Z`.
+
 ## Stable release
 
 From a clean `main` that matches `origin/main`:
@@ -22,7 +41,7 @@ From a clean `main` that matches `origin/main`:
 npm run release -- 0.6.0
 ```
 
-The script bumps both manifests, runs lint and the full tests, commits, tags, pushes `main` and the tag atomically, and follows the run until the release is public. If the push is rejected, nothing is public: delete the local tag and commit, then start again.
+The script needs at least one change note. It bumps both manifests, folds the notes into `CHANGELOG.md`, runs lint and the full tests, commits, tags, pushes `main` and the tag atomically, and follows the run until the release is public. If the push is rejected, nothing is public: delete the local tag and commit, then start again.
 
 `ata update` and the README install link both follow `releases/latest`, so publication ends by downloading the release and comparing it with the tested bytes.
 
