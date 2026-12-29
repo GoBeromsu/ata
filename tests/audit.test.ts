@@ -2,11 +2,77 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { audit, watchAudit } from "../src/audit.ts";
+import { audit, formatFindings, watchAudit } from "../src/audit.ts";
 import { capture, textSource } from "../src/capture.ts";
 import { withScope } from "../src/scope.ts";
 import { MAX_NOTE } from "../src/vault.ts";
 import { fixture } from "./fixture.ts";
+
+test("lint rechecks template impact, deleted links and revoked targets without rewriting", async (t) => {
+  const { ws } = await fixture(t);
+  ws.config.knowledge = { directory: "Forms", rules: "rules.yaml" };
+  await mkdir(join(ws.vault, "Forms"));
+  const form = join(ws.vault, "Forms/book.md");
+  await writeFile(form, "{{content}}");
+  await writeFile(
+    join(ws.vault, "rules.yaml"),
+    "types: {rating: Number}\ntemplates: {book: {folder: Books, properties: {rating: {required: true}}}}",
+  );
+  const body = "---\ntemplate: book\n---\n[[B]]";
+  const a = join(ws.vault, "A.md");
+  await writeFile(a, body);
+  await writeFile(join(ws.vault, "B.md"), "target");
+  const report = await audit(ws);
+  assert.equal(report.items.length, 2);
+  assert.deepEqual(
+    report.items.find((x) => x.path === "A.md")?.findings?.map((x) => x.reason),
+    ["location", "required"],
+  );
+  await writeFile(form, "# changed\n{{content}}");
+  await audit(withScope(ws, { host: { exclude: ["A.md"] } }));
+  await audit(ws, undefined, { watching: true });
+  const changed = await audit(ws);
+  const affected = changed.items.find((x) => x.path === "A.md");
+  assert.ok(affected);
+  assert.ok(affected.findings?.some((x) => x.reason === "template-changed" && x.path === "A.md"));
+  assert.match(formatFindings(affected), /Forms\/book\.md: template: template-changed/);
+  const limited = await audit(withScope(ws, { host: { exclude: ["B.md"] } }));
+  assert.ok(!limited.items.some((x) => x.path === "B.md"));
+  await rm(join(ws.vault, "B.md"));
+  assert.ok(
+    (await audit(ws)).items
+      .find((x) => x.path === "A.md")
+      ?.findings?.some((x) => x.reason === "broken-link"),
+  );
+  assert.equal(await readFile(a, "utf8"), body);
+});
+
+test("standalone metadata refuses forged authors and reports broken rule locations", async (t) => {
+  const { ws } = await fixture(t);
+  ws.config.knowledge = { directory: "Forms", rules: "rules.yaml" };
+  await mkdir(join(ws.vault, "Forms"));
+  await writeFile(join(ws.vault, "Forms/book.md"), "{{content}}");
+  await writeFile(join(ws.vault, "rules.yaml"), "types: {}\ntemplates: {book: {folder: Books}}");
+  await assert.rejects(
+    capture(ws, textSource("Book", "original"), {
+      fields: { created_by: "agent", authorship: "agent" },
+    }),
+    /attribution/,
+  );
+
+  for (const [yaml, location] of [
+    ["types: [", /rules\.yaml:\d+:\d+/],
+    ["types: {tags: Number}\ntemplates: {}", /rules\.yaml: types\.tags/],
+    [
+      "types: {rating: Number}\ntemplates: {book: {folder: Books, properties: {rating: {min: 5, max: 1}}}}",
+      /rules\.yaml: templates\.book\.properties\.rating/,
+    ],
+  ] as const) {
+    await writeFile(join(ws.vault, "rules.yaml"), yaml);
+    assert.match((await audit(ws)).policyError ?? "", location);
+    await assert.rejects(capture(ws, textSource("Book", "other")), location);
+  }
+});
 
 test("live audit inspects startup and a subsequent uncommitted external write", {
   timeout: 10000,

@@ -1,1 +1,1 @@
-Break the statement into checkable claims. For each, report supported, contradicted or unresolved and cite the best passage. Flag conflicts and say what evidence would change the conclusion.
+Write one line per checkable claim, beginning with exactly `supported:`, `contradicted:` or `unresolved:` followed by the claim and passage numbers like [1]. For conflicting evidence repeat the claim on separate supported and contradicted lines citing each side. Never invent a citation. State what would resolve uncertainty on an unresolved line.

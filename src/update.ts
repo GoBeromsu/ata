@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import fetch from "node-fetch";
@@ -36,7 +37,10 @@ const preferences = z.strictObject({
 type Preferences = z.infer<typeof preferences>;
 const preferenceFile = (home: string) => join(home, "updates.json");
 const unmanaged =
-  "Automatic installation requires a global npm install of Ataraxia on macOS or Linux. No checkout or linked installation will be changed.";
+  "Automatic installation requires an unambiguous global npm or Bun install of Ataraxia on macOS or Linux. No checkout, linked, or local installation will be changed.";
+const commands = ["ata", "ataraxia"] as const;
+type Manager = "npm" | "bun";
+type Installation = { manager: Manager; prefix: string; packageRoot: string; binDirectory: string };
 
 export function parseRelease(data: unknown, current = version) {
   const result = metadata.safeParse(data);
@@ -73,15 +77,71 @@ export function verifyAsset(release: Release, bytes: Buffer) {
     throw new UserError("Release size or SHA-256 mismatch. Nothing was installed.");
 }
 
-export async function managedPrefix(base = project) {
+async function symlinkTarget(path: string) {
+  const entry = await lstat(path).catch(() => undefined);
+  if (!entry?.isSymbolicLink()) return;
+  return realpath(path).catch(() => undefined);
+}
+
+async function pathTargets(pathValue: string, name: (typeof commands)[number]) {
+  const directories = new Set<string>();
+  const targets = new Set<string>();
+  for (const entry of pathValue.split(delimiter)) {
+    const directory = await realpath(entry || process.cwd()).catch(() => undefined);
+    if (!directory || directories.has(directory)) continue;
+    directories.add(directory);
+    const executable = join(directory, name);
+    try {
+      await access(executable, constants.X_OK);
+      targets.add(await realpath(executable));
+    } catch {
+      // A PATH entry without this executable does not participate in command resolution.
+    }
+  }
+  return targets;
+}
+
+export async function managedPrefix(base = project, pathValue = process.env.PATH ?? "") {
   if (process.platform === "win32") return;
-  const root = await realpath(base).catch(() => undefined);
+  const requested = resolve(base);
+  const entry = await lstat(requested).catch(() => undefined);
+  if (!entry || entry.isSymbolicLink()) return;
+  const root = await realpath(requested).catch(() => undefined);
   if (!root) return;
-  const prefix = resolve(root, "../../../..");
-  if (join(prefix, "lib/node_modules/@goberomsu/ata") !== root) return;
-  const executable = await realpath(join(prefix, "bin", "ata")).catch(() => undefined);
-  if (executable !== join(root, "dist/cli.js")) return;
-  return prefix;
+  const candidates: Installation[] = [];
+  const npmPrefix = resolve(root, "../../../..");
+  if (join(npmPrefix, "lib/node_modules/@goberomsu/ata") === root)
+    candidates.push({
+      manager: "npm",
+      prefix: npmPrefix,
+      packageRoot: root,
+      binDirectory: join(npmPrefix, "bin"),
+    });
+  const bunPrefix = resolve(root, "../../../../../..");
+  const bunInstall = join(bunPrefix, ".bun");
+  if (join(bunInstall, "install/global/node_modules/@goberomsu/ata") === root)
+    candidates.push({
+      manager: "bun",
+      prefix: bunPrefix,
+      packageRoot: root,
+      binDirectory: join(bunInstall, "bin"),
+    });
+  if (candidates.length > 1) throw new UserError("Ambiguous global installation ownership.");
+  const installation = candidates[0];
+  if (!installation) return;
+  const target = await realpath(join(root, "dist/cli.js")).catch(() => undefined);
+  if (!target || target !== join(root, "dist/cli.js")) return;
+  for (const name of commands) {
+    if ((await symlinkTarget(join(installation.binDirectory, name))) !== target) return;
+  }
+  for (const targets of await Promise.all(commands.map((name) => pathTargets(pathValue, name)))) {
+    if (targets.size > 1 || [...targets].some((path) => path !== target))
+      throw new UserError(
+        "Cannot update with ambiguous PATH: ata or ataraxia resolves to another installation. Remove competing global commands from PATH before updating.",
+      );
+    if (!targets.has(target)) return;
+  }
+  return installation;
 }
 
 async function latestRelease(signal: AbortSignal, automatic: boolean) {
@@ -118,49 +178,97 @@ async function download(release: Release, signal: AbortSignal) {
   }
 }
 
-async function packageVersion(prefix: string) {
-  const manifest = join(prefix, "lib/node_modules/@goberomsu/ata/package.json");
+async function packageVersion(installation: Installation) {
+  const manifest = join(installation.packageRoot, "package.json");
   const data = JSON.parse((await readBounded(manifest, 65536)).toString());
   if (data.name !== "@goberomsu/ata" || typeof data.version !== "string") throw new UserError(unmanaged);
   return data.version;
 }
 
-async function install(release: Release, prefix: string, signal: AbortSignal) {
+function sameInstallation(left: Installation | undefined, right: Installation) {
+  return (
+    left?.manager === right.manager &&
+    left.prefix === right.prefix &&
+    left.packageRoot === right.packageRoot
+  );
+}
+
+async function verifyExecutables(installation: Installation, expected: string) {
+  await Promise.all(
+    commands.map(async (name) => {
+      const { stdout } = await promisify(execFile)(
+        join(installation.binDirectory, name),
+        ["--version"],
+        {
+          encoding: "utf8",
+          timeout: 10000,
+        },
+      );
+      if (stdout.trim() !== expected) throw new Error(`Unexpected ${name} version.`);
+    }),
+  );
+}
+
+async function install(release: Release, installation: Installation, signal: AbortSignal) {
   const bytes = await download(release, signal);
   verifyAsset(release, bytes);
+  const lockRoot =
+    installation.manager === "bun" ? join(installation.prefix, ".bun") : installation.prefix;
   return exclusive(
-    join(prefix, ".ata-update"),
+    join(lockRoot, ".ata-update"),
     async () => {
-      if ((await managedPrefix()) !== prefix || (await packageVersion(prefix)) !== version)
+      const current = await managedPrefix();
+      if (!sameInstallation(current, installation) || (await packageVersion(installation)) !== version)
         throw new UserError(
-          "The installed version or prefix changed. Restart Ataraxia before trying again.",
+          "The installed version, manager, or prefix changed. Restart Ataraxia before trying again.",
         );
       const temp = await mkdtemp(join(tmpdir(), "ata-update-"));
       try {
         const file = join(temp, "ata.tgz");
         await writeFile(file, bytes, { flag: "wx", mode: 0o600 });
         signal.throwIfAborted();
-        // Once npm starts, let its own reification/rollback settle before returning.
-        await promisify(execFile)(
-          "npm",
-          [
-            "install",
-            "--global",
-            "--prefix",
-            prefix,
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-            "--prefer-offline",
-            file,
-          ],
-          { cwd: temp, timeout: 300000 },
-        );
-        if ((await packageVersion(prefix)) !== release.latest || (await managedPrefix()) !== prefix)
+        const args =
+          installation.manager === "npm"
+            ? [
+                "install",
+                "--global",
+                "--prefix",
+                installation.prefix,
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+                "--prefer-offline",
+                file,
+              ]
+            : ["add", "--global", "--ignore-scripts", "--no-progress", file];
+        const env =
+          installation.manager === "bun"
+            ? {
+                ...Object.fromEntries(
+                  Object.entries(process.env).filter(([name]) => !name.startsWith("BUN_")),
+                ),
+                BUN_INSTALL: join(installation.prefix, ".bun"),
+                BUN_INSTALL_GLOBAL_DIR: join(installation.prefix, ".bun/install/global"),
+                BUN_INSTALL_CACHE_DIR: join(installation.prefix, ".bun/install/cache"),
+                BUN_INSTALL_BIN: join(installation.prefix, ".bun/bin"),
+              }
+            : process.env;
+        // Once a package manager starts, let its own reification/rollback settle before returning.
+        await promisify(execFile)(installation.manager, args, { cwd: temp, env, timeout: 300000 });
+        const updated = await managedPrefix();
+        if (
+          !sameInstallation(updated, installation) ||
+          (await packageVersion(installation)) !== release.latest
+        )
           throw new Error();
+        await verifyExecutables(installation, release.latest);
       } catch {
+        const recovery =
+          installation.manager === "bun"
+            ? "bun add --global @goberomsu/ata"
+            : "npm install --global @goberomsu/ata";
         throw new UserError(
-          "Could not verify an updated npm installation. Inspect ata --version and the prefix permissions. No elevation was attempted.",
+          `Could not verify an updated ${installation.manager} installation. Inspect both ata --version and ataraxia --version, fix the prefix permissions, then run \`${recovery}\`. No elevation was attempted.`,
         );
       } finally {
         await rm(temp, { recursive: true, force: true });
@@ -209,8 +317,8 @@ export async function update(
   const current = { current: version, ...pref };
   if (mode === "status")
     return { ...current, message: `Automatic updates ${pref.enabled ? "on" : "off"} · ata ${version}` };
-  const prefix = await managedPrefix();
-  if (mode === "install" && !prefix) throw new UserError(unmanaged);
+  const installation = await managedPrefix();
+  if (mode === "install" && !installation) throw new UserError(unmanaged);
   const release = await latestRelease(signal, automatic);
   if (mode === "check" || !release.available) {
     return {
@@ -222,9 +330,9 @@ export async function update(
         : `Ataraxia ${version} is current.`,
     };
   }
-  if (!prefix) throw new UserError(unmanaged);
-  onInstall?.(release.latest);
-  await install(release, prefix, signal);
+  if (!installation) throw new UserError(unmanaged);
+  if (installation.manager === "npm") onInstall?.(release.latest);
+  await install(release, installation, signal);
   return {
     ...pref,
     ...release,

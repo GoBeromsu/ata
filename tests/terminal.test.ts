@@ -171,6 +171,67 @@ test("Narrow paragraphs keep a citation with the preceding words", () => {
   }
 });
 
+test("PTY restores a rejected model draft without suggesting a same-model retry", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "unsupported";
+  const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "en"], 120, 28);
+  await term.see(/Type your message/);
+  await term.enter("Model probe");
+  const shown = await term.see(/unavailable for this account[\s\S]*› Model probe/);
+  assert.doesNotMatch(shown, /\/resume turn/);
+  assert.equal(f.requests.length, 1);
+  await term.close();
+});
+
+test("PTY buffers split bracketed paste frames without sending until Enter", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "Paste received";
+  const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "en"]);
+  await term.see(/Type your message/);
+
+  const text = "한글 질문\n두 번째 줄";
+  term.send("\x1b[20");
+  term.send("0~");
+  term.send("한글 질문\n");
+  term.send("두 번째 줄");
+  await wait(75);
+  assert.equal(f.requests.length, 0);
+  term.send("\x1b[20");
+  term.send("1~");
+  await wait(75);
+  assert.equal(f.requests.length, 0);
+
+  term.send("\r");
+  await term.see(/Paste received/);
+  assert.equal(f.requests.length, 1);
+  const parts = f.requests[0]?.messages.findLast((message) => message.role === "user")?.content;
+  assert.ok(Array.isArray(parts));
+  assert.deepEqual(parts.at(-1), { type: "text", text });
+
+  term.send("\x1b[200~");
+  term.send("닫히지 않은 붙여넣기\n");
+  await wait(1100);
+  assert.equal(f.requests.length, 1);
+  term.send("\x1b[201~");
+  term.send("\r");
+  await wait(75);
+  assert.equal(f.requests.length, 1);
+
+  term.send("\x1b[200~");
+  for (let i = 0; i < 256; i++) {
+    term.send("x".repeat(4096));
+    await wait(2);
+  }
+  term.send("x");
+  term.send("\x1b[201~");
+  term.send("\r");
+  await wait(75);
+  assert.equal(f.requests.length, 1);
+  term.send("still responsive");
+  await term.see(/still responsive/);
+  await term.close();
+});
+
 test("A real PTY opens Korean notes, follows a citation, resizes, handles the command palette and restores the terminal", async (t) => {
   const f = await fixture(t);
   await writeFile(

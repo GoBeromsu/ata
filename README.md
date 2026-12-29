@@ -15,6 +15,8 @@ ata
 
 Use `/login` to connect a provider through Senpi, then choose a model. **Enter** selects it for this session. **Ctrl+S** saves the folder and model as your defaults. `ata .` explicitly opens the current folder. For account-free search, use `/search` or start with `ata --local`.
 
+Alternatively, install with `bun add --global --ignore-scripts https://github.com/GoBeromsu/ata/releases/latest/download/ata.tgz`. Node is still required to run the CLI. Updates require both commands on PATH pointing to the same global npm installation or standard `~/.bun` installation. Remove competing installations before updating.
+
 For local browser sign-in, ata opens the authorization URL and keeps a manual link available. On SSH, use the manual link. If access expires, sign in again and use `/resume` to retry the pending question. Signing in alone does not send it. If ata cannot confirm the same account, review the restored text before starting a new conversation.
 
 ## In a conversation
@@ -63,6 +65,20 @@ By default `ata mcp` serves search and read. For a narrower connection, first re
 ## Per-folder settings
 
 `ata --json doctor` reports the folder's `state` directory outside the vault. Keep this directory private (0700) and its files owner-only (0600). It holds the local index, project preferences, drafts and recovery records. Do not add it to your vault or publish it. Keep existing `config.yaml` files at version 1.
+
+**Markdown templates.** After `ata init`, set `knowledge: {directory: Forms, rules: rules.yaml}` in the profile's `config.yaml`. These paths are relative to the saved vault. Switching the default vault clears this setting. Do not combine it with a private `capture` policy. Make both inputs visible to the active scope. For example, in `rules.yaml`:
+
+```yaml
+types: {status: Text, rating: Number}
+templates:
+  book:
+    folder: Books
+    properties:
+      status: {required: true, allowed: [reading, finished]}
+      rating: {required: true, min: 1, max: 5}
+```
+
+Create `Forms/book.md` with YAML frontmatter `status: reading` and a `{{content}}` body. Defaults apply only to new notes. Supply missing values such as `rating` with `--fields '{"rating":4}'`. Other types are `List`, `Checkbox`, `Date`, `DateTime`, and `Tags`; `aliases` and `cssclasses` are lists and `tags` is a tag list. Use `ata --json lint` or `/audit` to inspect issues and template changes without editing notes. A link with no visible target may be outside the active scope. Edits of existing notes under these rules stay in private drafts for manual application because external editors need not respect the lock. Use `/save` on a `/verify` result to review the original evidence before saving.
 
 **Optional metadata policy.** In `state/policy.json`, merge a `capture` section with your existing grants rather than replacing them. For example, for a vault with an `Inbox` folder:
 

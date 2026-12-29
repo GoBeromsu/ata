@@ -240,6 +240,109 @@ test("A 401 containing a 503-shaped synthetic identifier is never retried", asyn
   assert.equal(f.requests.length, 1);
 });
 
+test("Unsupported subscription model preserves the draft without retry or sign-in", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "unsupported";
+  const chat: Chat = { turns: [] };
+  await assert.rejects(converse(f.ws, chat, question, { signal: limit() }), (error) => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /\/model\b/);
+    assert.doesNotMatch(error.message, /login|\/resume/);
+    assert.ok(!error.message.includes(f.secret));
+    return true;
+  });
+  assert.equal(f.requests.length, 1);
+  assert.equal(chat.pending, question);
+  assert.ok(chat.id);
+  const restored = await restoreChat(f.ws, chat.id, limit());
+  const row = pendingTurn(restored);
+  assert.equal(row.failureCode, "model_not_found");
+  await assert.rejects(
+    converse(f.ws, restored, question, { signal: limit(), resumeId: row.id }),
+    /\/model\b/,
+  );
+  assert.equal(f.requests.length, 1);
+});
+
+test("Switching a rejected model resolves only the original draft and keeps account and scope checks", async (t) => {
+  const f = await provider(t, { alternate: true });
+  const chat: Chat = { turns: [] };
+  f.behavior.mode = "unsupported";
+  await assert.rejects(converse(f.ws, chat, question, { signal: limit() }), /\/model/);
+  assert.ok(chat.id);
+  const restored = await restoreChat(f.ws, chat.id, limit());
+  const row = pendingTurn(restored);
+  f.behavior.mode = "answer";
+  f.behavior.answer = "replacement answer";
+  await assert.rejects(converse(f.ws, restored, question, { signal: limit() }), /\/model/);
+  f.ws.config.model = "fixture/alternate";
+  const revision = row.revision;
+  row.revision = "changed";
+  await assert.rejects(converse(f.ws, restored, question, { signal: limit() }), /Permissions changed/);
+  row.revision = revision;
+  const original = row.binding;
+  row.binding = { account: "changed" };
+  await assert.rejects(converse(f.ws, restored, question, { signal: limit() }), /account/i);
+  assert.equal(row.failureCode, "model_not_found");
+  assert.equal(f.requests.length, 1);
+  row.binding = original;
+  const result = await converse(f.ws, restored, question, { signal: limit() });
+  assert.equal(result.turnId, row.id);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1]?.model, "alternate");
+  assert.equal(restored.pending, undefined);
+  const reopened = await restoreChat(f.ws, chat.id, limit());
+  assert.equal(reopened.turns.length, 1);
+  assert.equal(reopened.model, "fixture/alternate");
+  assert.equal(reopened.unanswered?.length, 0);
+});
+
+test("Subscription diagnostics prefer HTTP 401 over a model code, without exposing raw errors", () => {
+  const error = "private diagnostic";
+  const code = "model_not_found";
+  const unsupported = providerFailure("fixture", error, false, { httpStatus: 400, code });
+  const denied = providerFailure("fixture", error, false, { httpStatus: 401, code });
+  assert.match(unsupported.message, /\/model\b/);
+  assert.match(denied.message, /401/);
+  assert.doesNotMatch(unsupported.message + denied.message, /private diagnostic/);
+  assert.match(
+    providerFailure(
+      "fixture",
+      "The 'gpt-5.5' model is not supported when using Codex with a ChatGPT account.",
+      false,
+      { httpStatus: 400 },
+    ).message,
+    /\/model\b/,
+  );
+});
+
+for (const outcome of ["answer", "expired"]) {
+  test(`Replacement model retains one authenticated retry: ${outcome}`, async (t) => {
+    const f = await provider(t, { alternate: true });
+    const chat: Chat = { turns: [] };
+    f.behavior.mode = "unsupported";
+    await assert.rejects(converse(f.ws, chat, question, { signal: limit() }), /\/model/);
+    const id = pendingTurn(chat).id;
+    f.behavior.mode = "expired";
+    f.ws.config.model = "fixture/alternate";
+    await assert.rejects(converse(f.ws, chat, question, { signal: limit() }), /401.*login/);
+    assert.ok(chat.id);
+    const restored = await restoreChat(f.ws, chat.id, limit());
+    await login("fixture", true, limit(), { prompt: async () => f.secret, notify() {} });
+    f.behavior.mode = outcome;
+    f.behavior.answer = "ok";
+    const retry = () => converse(f.ws, restored, question, { signal: limit(), resumeId: id });
+    if (outcome === "answer") {
+      assert.equal((await retry()).turnId, id);
+      assert.equal(restored.pending, undefined);
+    } else {
+      await assert.rejects(retry(), /Access still denied/);
+      await assert.rejects(retry(), DraftRequired);
+    }
+    assert.equal(f.requests.length, 3);
+  });
+}
+
 test("Network and timeout guidance discard raw diagnostics", () => {
   const network = providerFailure("fixture", new Error("ECONNRESET private")).message;
   const timeout = providerFailure("fixture", new Error("ETIMEDOUT private")).message;

@@ -46,6 +46,7 @@ type Change = {
   restores?: string;
   options: EditOptions;
   prepare?: () => Promise<void>;
+  checkEvidence?: () => Promise<void>;
   signal?: AbortSignal;
 };
 export type ChangePreview = Readonly<{
@@ -210,7 +211,9 @@ async function transact(ws: Workspace, change: Change, approval?: ChangePreview)
     await validate(ws, change);
     const git = await prepareGit(ws, change, options.git);
     if (approval && approval.head !== git?.head) throw new Unconfirmed("Git HEAD changed.");
-    const policyDigest = hash(JSON.stringify((await capturePolicy(ws)) ?? null));
+    const activePolicy = await capturePolicy(ws);
+    if (approval && original && next && activePolicy?.rules && !restores) return hold(ws, change);
+    const policyDigest = hash(JSON.stringify(activePolicy ?? null));
     const { dir, row } = await begin(
       root,
       {
@@ -244,7 +247,8 @@ async function transact(ws: Workspace, change: Change, approval?: ChangePreview)
       await finish(dir, { status: "applied", commit });
       return { ...row, status: "applied" as const, commit };
     } catch (error) {
-      if (!installed && error instanceof Unconfirmed) throw error;
+      if (!installed && (error instanceof Unconfirmed || (!original && error instanceof UserError)))
+        throw error;
       const failure = new PartialChangeError(row.id);
       await finish(dir, { status: "partial" }).catch(() => {
         throw failure;
@@ -286,6 +290,7 @@ export async function publishCapture(
     next: Buffer;
     options: EditOptions;
     prepare: () => Promise<void>;
+    checkEvidence?: () => Promise<void>;
     signal?: AbortSignal;
   },
 ) {

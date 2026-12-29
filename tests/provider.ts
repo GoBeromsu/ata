@@ -14,13 +14,19 @@ type Packet = {
   reasoning_effort?: string;
 };
 const failures: Record<string, { status: number; message: string; type: string }> = {
+  unsupported: { status: 400, message: "model_not_found", type: "invalid_request_error" },
   expired: { status: 401, message: "unauthorized", type: "authentication_error" },
   limited: { status: 429, message: "rate limited", type: "rate_limit_error" },
   unavailable: { status: 503, message: "temporarily unavailable", type: "server_error" },
 };
 export async function provider(
   t: TestContext,
-  options: { contextWindow?: number; reasoning?: boolean; syntheticKey?: string } = {},
+  options: {
+    contextWindow?: number;
+    reasoning?: boolean;
+    syntheticKey?: string;
+    alternate?: boolean;
+  } = {},
 ) {
   const f = await fixture(t);
   const secret = options.syntheticKey ?? randomUUID();
@@ -51,7 +57,18 @@ export async function provider(
       const { status, message, type } = failure;
       res.writeHead(status, { "Content-Type": "application/json" });
       return res.end(
-        JSON.stringify({ error: { message: status === 401 ? `${message} ${bearer}` : message, type } }),
+        JSON.stringify({
+          error: {
+            code: status === 400 ? "model_not_found" : undefined,
+            message:
+              status === 401
+                ? `${message} ${bearer}`
+                : status === 400
+                  ? "The 'fixture' model is not supported when using Codex with a ChatGPT account."
+                  : message,
+            type,
+          },
+        }),
       );
     }
     res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -111,7 +128,12 @@ export async function provider(
         baseUrl,
         api: "openai-completions",
         authHeader: true,
-        models: [{ id: "fixture", contextWindow, maxTokens: 1024, reasoning: options.reasoning }],
+        models: (options.alternate ? ["fixture", "alternate"] : ["fixture"]).map((id) => ({
+          id,
+          contextWindow,
+          maxTokens: 1024,
+          reasoning: options.reasoning,
+        })),
       },
     },
   };

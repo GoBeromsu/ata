@@ -61,15 +61,14 @@ async function cached(file: string, identity: string) {
   }
 }
 
-export async function indexStore(ws: Workspace, chunkSize: number, model: string) {
+export async function indexStore(ws: Workspace, chunkSize: number, model: string, rules?: string) {
   const folder = await storage(ws);
   return async (path: string, stamp: string) => {
     const file = join(folder, `${hash(path)}${model ? ".vectors" : ""}.json`);
-    const identity = hash(JSON.stringify([2, ws.vault, path, stamp, chunkSize, model]));
+    const identity = hash(JSON.stringify([3, ws.vault, path, stamp, chunkSize, model, rules]));
     if (requireNote(ws, path) !== stamp || (await realpath(folder)).normalize() !== folder.normalize())
       throw new UserError("Search input changed.");
-    const hit = await cached(file, identity);
-    const note = await readNote(ws, path);
+    const [hit, note] = await Promise.all([cached(file, identity), readNote(ws, path)]);
     const { title, source, digest } = note;
     if (requireNote(ws, path) !== stamp) throw new UserError("Search input changed.");
     const reused = hit?.digest === digest;

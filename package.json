@@ -1,6 +1,6 @@
 {
   "name": "@goberomsu/ata",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Ataraxia · A conversational research agent for local Markdown folders.",
   "type": "module",
   "license": "MIT",
@@ -26,13 +26,15 @@
     "npm-shrinkwrap.json"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "check": "tsc --noEmit",
+    "build": "tsc -b tsconfig.build.json",
+    "check": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/ata-check.tsbuildinfo",
     "dev": "node src/cli.ts",
-    "test": "node --test tests/*.test.ts",
+    "test": "NODE_COMPILE_CACHE=node_modules/.cache/ata-test node --test tests/*.test.ts",
+    "bench": "node scripts/bench-retrieval.ts --fixture tests/fixtures/recall-ko.json && node scripts/bench-runtime.ts",
     "format": "biome format --write src tests scripts",
     "lint": "biome check src tests scripts",
-    "verify": "npm run check && npm run build && npm test"
+    "verify": "npm run check && npm run build && npm test",
+    "release": "node scripts/release.ts"
   },
   "dependencies": {
     "@code-yeongyu/senpi": "2026.12.20-2",

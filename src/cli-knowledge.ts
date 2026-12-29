@@ -1,5 +1,6 @@
 import chalk from "chalk";
 import type { Command } from "commander";
+import { formatFindings } from "./audit.ts";
 import {
   approveSkill,
   auditNotes,
@@ -438,13 +439,17 @@ export function registerKnowledge(context: CliContext) {
   });
   command
     .command("audit")
+    .alias("lint")
     .description("Report notes changed outside ata, without fixing them")
     .action(async () => {
       const access = await scoped();
       const report = await auditNotes(access, deadline(access.ws));
-      const notable = report.items.filter((i) => i.change === "external" || i.status !== "ok");
+      const notable = report.items.filter(
+        (i) => i.change === "external" || i.status !== "ok" || i.findings?.length,
+      );
       print({ ...report, project: access.project?.project.name }, [
-        ...notable.map((i) => `${i.change} · ${i.status} · ${redact(i.path)}`),
+        ...(report.policyError ? [redact(report.policyError)] : []),
+        ...notable.map((i) => `${i.change} · ${i.status} · ${redact(i.path)}${formatFindings(i)}`),
         chalk.dim(
           `${report.items.length} checked · ${report.excluded} excluded · ${report.incomplete} incomplete`,
         ),

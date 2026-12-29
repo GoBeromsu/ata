@@ -2,6 +2,7 @@ import { setImmediate as yieldEventLoop } from "node:timers/promises";
 import type { Workspace } from "./config.ts";
 import { graph } from "./graph.ts";
 import { indexStore } from "./index-store.ts";
+import { loadRules } from "./rules.ts";
 import { UserError } from "./safety.ts";
 import { inventory, noteStamp, requireNote } from "./scope.ts";
 import { type LocalEmbedding, localVectors, normalizeVector, vectorHits } from "./search-embedding.ts";
@@ -20,7 +21,8 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal, options: O
     options.embedding === "loopback"
       ? await loopbackVectors(ws)
       : options.embedding && localVectors(options.embedding);
-  const load = await indexStore(ws, chunkSize, vectors?.identity ?? "");
+  const rules = await loadRules(ws);
+  const load = await indexStore(ws, chunkSize, vectors?.identity ?? "", rules?.digest);
   const lexical = lexicalIndex();
   const stamps = new Map<string, string>();
   const links = new Map<string, string[]>();
@@ -30,20 +32,41 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal, options: O
     failed = 0,
     reused = 0,
     incomplete = 0;
-  for await (const { path, stamp } of inventory(ws, signal)) {
-    total++;
-    if (!stamp) {
-      excluded++;
-      continue;
-    }
-    let entry: Awaited<ReturnType<typeof load>>;
+  async function read(path: string, stamp: string) {
     try {
-      entry = await load(path, stamp);
+      const entry = await load(path, stamp);
+      if (!vectors && !entry.reused) {
+        try {
+          await entry.save();
+        } catch (error) {
+          if (!(error instanceof Error && "code" in error)) throw error;
+          incomplete++;
+        }
+      }
+      return { path, stamp, entry };
     } catch (error) {
       if (!(error instanceof UserError || (error instanceof Error && "code" in error))) throw error;
       failed++;
-      continue;
     }
+  }
+  async function* batches() {
+    const batch: { path: string; stamp: string }[] = [];
+    for await (const { path, stamp } of inventory(ws, signal)) {
+      total++;
+      if (!stamp || path.startsWith(`${ws.config.knowledge?.directory ?? ""}/`)) {
+        excluded++;
+        continue;
+      }
+      batch.push({ path, stamp });
+      if (batch.length === 8)
+        yield* await Promise.all(batch.splice(0).map((item) => read(item.path, item.stamp)));
+    }
+    yield* await Promise.all(batch.map((item) => read(item.path, item.stamp)));
+  }
+  for await (const loaded of batches()) {
+    if (!loaded) continue;
+    signal?.throwIfAborted();
+    const { path, stamp, entry } = loaded;
     const { title, source, digest, tags, parts } = entry.data;
     if (requireNote(ws, path) !== stamp) {
       failed++;
@@ -74,7 +97,7 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal, options: O
       }
     }
     if (entry.reused) reused++;
-    else {
+    else if (vectors) {
       try {
         await entry.save?.();
       } catch (error) {
@@ -100,6 +123,7 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal, options: O
   const traverse = graph(links);
   const coverage = { total, indexed: stamps.size, excluded, failed, incomplete, reused };
   function validate(mode: SearchMode, limit: number) {
+    rules?.check();
     if (
       !["lexical", "graph", "semantic", "hybrid"].includes(mode) ||
       !Number.isSafeInteger(limit) ||
@@ -107,8 +131,18 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal, options: O
     )
       throw new UserError("Invalid search mode or limit.");
   }
+  let previous:
+    | {
+        query: string;
+        mode: SearchMode;
+        limit: number;
+        paths: string[];
+        hits: Hit[];
+        methods: SearchMode[];
+      }
+    | undefined;
   function rank(query: string, mode: SearchMode, limit: number, target?: readonly number[]) {
-    const terms = searchTerms(query, "notes");
+    rules?.check();
     const folders = new Set<string>();
     const checked = new Map<string, boolean>();
     const visible = (path: string) => {
@@ -117,6 +151,15 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal, options: O
       checked.set(path, valid);
       return valid;
     };
+    if (
+      previous?.query === query &&
+      previous.mode === mode &&
+      previous.limit === limit &&
+      previous.paths.every(visible)
+    ) {
+      return { items: previous.hits.map(excerpt), methods: [...previous.methods], ...coverage };
+    }
+    const terms = searchTerms(query, "notes");
     const take = (hits: Hit[]) => {
       const result: Hit[] = [];
       for (const hit of hits) {
@@ -155,6 +198,16 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal, options: O
     }
     const hits = ranked.length > 1 ? fuse(ranked) : (ranked[0] ?? []);
     const stale = [...checked.values()].filter((valid) => !valid).length;
+    if (!vectors && !stale && checked.size <= 128 && query.length <= 4000) {
+      previous = {
+        query,
+        mode,
+        limit,
+        paths: [...checked.keys()],
+        hits: hits.slice(0, limit),
+        methods: [...methods],
+      };
+    }
     return {
       items: hits.slice(0, limit).map(excerpt),
       methods,

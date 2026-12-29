@@ -33,7 +33,12 @@ export function allowed(ws: Scoped, path: string) {
     for (const rules of [policy, project, host]) {
       if (!rules) continue;
       const { allow, exclude } = rules;
-      if (allow && !allow.some((p) => matches(p.normalize("NFC")) && relativeName(p))) return false;
+      if (
+        allow &&
+        !allow.includes(path) &&
+        !allow.some((p) => matches(p.normalize("NFC")) && relativeName(p))
+      )
+        return false;
       if (
         exclude?.some((p) => {
           const key = p.normalize("NFC").toLowerCase();
@@ -49,7 +54,10 @@ export function allowed(ws: Scoped, path: string) {
 
 const markdown = (name: string) => /\.(md|markdown)$/i.test(name);
 export function noteStamp(ws: Workspace, path: string, folders?: Set<string>) {
-  if (!ws.vault || !markdown(path) || !allowed(ws, path)) return;
+  if (markdown(path)) return fileStamp(ws, path, folders);
+}
+export function fileStamp(ws: Workspace, path: string, folders?: Set<string>) {
+  if (!ws.vault || !allowed(ws, path)) return;
   const file = `${ws.vault}${sep}${path}`;
   if (file === ws.home || file.startsWith(ws.home + sep)) return;
   try {

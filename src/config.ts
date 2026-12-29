@@ -88,6 +88,15 @@ export const configSchema = z
   .strictObject({
     version: z.literal(1),
     vault: z.string().min(1).optional(),
+    knowledge: z
+      .strictObject({
+        directory: z.string().refine(relativeName),
+        rules: z
+          .string()
+          .regex(/\.ya?ml$/i)
+          .refine(relativeName),
+      })
+      .optional(),
     model: modelName.optional(),
     defaultTemplate: templateName,
     templates: z.record(templateName, template),
@@ -186,6 +195,8 @@ export async function resolveWorkspace(
     throw new UserError("Keep your Ataraxia profile outside your vault.");
   }
   // A model configured for one default folder is not consent to transmit another.
+  if (config.knowledge && (!saved || vault !== (await realpath(saved).catch(() => undefined))))
+    delete config.knowledge;
   if (
     config.model &&
     !options.model &&
@@ -217,6 +228,7 @@ export async function updateSetting(
       : undefined;
     if ("vault" in change) {
       if (previous.model && saved !== change.vault) doc.delete("model");
+      if (previous.knowledge && saved !== change.vault) doc.delete("knowledge");
       doc.set("vault", change.vault);
       if (change.model) doc.set("model", modelName.parse(change.model));
     } else {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
@@ -9,6 +10,7 @@ import { grantHost, openAccess } from "../src/permissions.ts";
 import { exclude, saveProject } from "../src/project.ts";
 import { hash } from "../src/safety.ts";
 import { cancelSaveTurn, confirmSaveTurn, previewSaveTurn, type SavePreview } from "../src/save-turn.ts";
+import { withScope } from "../src/scope.ts";
 import { runTask } from "../src/tasks.ts";
 import { MAX_NOTE, readNote } from "../src/vault.ts";
 import { provider } from "./provider.ts";
@@ -22,6 +24,78 @@ const approve = (preview: SavePreview) => ({
 const quote = "Retrieval tests use spaced intervals.";
 const reply = `“${quote}” [1] 모델의 해석입니다.`;
 const query = "내 발화\n\n```\n/save\n```";
+
+test("Verification preserves both views and refuses cancellation or changed evidence", async (t) => {
+  const f = await provider(t);
+  f.behavior.servedModel = "actual-response";
+  await writeFile(join(f.ws.vault, "Other.md"), "Retrieval tests never use intervals.");
+  f.behavior.answer =
+    "supported: Retrieval tests use intervals [1]\ncontradicted: Retrieval tests use intervals [2]";
+  const answer = await runTask(f.ws, "verify", "Retrieval tests", { signal: signal() });
+  assert.deepEqual(
+    answer.claims?.map((c) => c.verdict),
+    ["supported", "contradicted"],
+  );
+  assert.equal(new Set(answer.claims?.flatMap((c) => c.references.map((r) => r.path))).size, 2);
+  const initial = await readdir(f.ws.vault);
+  const preview = await previewSaveTurn(f.ws, answer);
+  cancelSaveTurn(preview);
+  await assert.rejects(confirmSaveTurn(f.ws, answer, approve(preview)));
+  const next = await previewSaveTurn(f.ws, answer);
+  await writeFile(join(f.ws.vault, "Other.md"), "changed");
+  await assert.rejects(confirmSaveTurn(f.ws, answer, approve(next)));
+  assert.deepEqual(await readdir(f.ws.vault), initial);
+});
+
+for (const mode of ["answer", "expired"])
+  test(`Verification rejects evidence changed during provider ${mode}`, async (t) => {
+    const { ws, behavior, requests } = await provider(t);
+    behavior.mode = mode;
+    behavior.answer = "supported: Retrieval tests use intervals [1]";
+    behavior.onStart = () => {
+      writeFileSync(join(ws.vault, "Evidence.md"), "Retrieval tests do not use intervals.");
+    };
+    await assert.rejects(
+      runTask(ws, "verify", "Retrieval tests", {
+        signal: signal(),
+        onModelFailure: () => assert.fail("Changed evidence must not be shown as a fallback"),
+      }),
+      /evidence changed/i,
+    );
+    assert.equal(requests.length, 1);
+  });
+
+test("Verification rejects a captured excerpt changed before the provider request", async (t) => {
+  const { ws, requests } = await provider(t);
+  await assert.rejects(
+    runTask(ws, "verify", "Retrieval tests", {
+      signal: signal(),
+      onProgress(stage) {
+        if (stage === "Reading evidence")
+          writeFileSync(join(ws.vault, "Evidence.md"), "Retrieval tests do not use intervals.");
+      },
+    }),
+    /evidence changed/i,
+  );
+  assert.equal(requests.length, 0);
+});
+
+test("Verification rejects a revoked graph route even when the source is still authorized", async (t) => {
+  const { ws, behavior, requests } = await provider(t);
+  await writeFile(join(ws.vault, "Anchor.md"), "routeanchor\n\n[[Evidence]]");
+  const exclude: string[] = [];
+  const scoped = withScope(ws, () => ({ policy: { exclude } }));
+  behavior.answer = "supported: Retrieval tests use intervals [1]";
+  behavior.onStart = () => {
+    exclude.push("Anchor.md");
+  };
+  await assert.rejects(
+    runTask(scoped, "verify", "routeanchor", { signal: signal(), searchMode: "graph" }),
+    /evidence changed/i,
+  );
+  assert.equal(requests.length, 1);
+  assert.match(JSON.stringify(requests[0]?.messages), /Retrieval tests use spaced intervals/);
+});
 
 async function conversation(t: TestContext) {
   const f = await provider(t, { reasoning: true });

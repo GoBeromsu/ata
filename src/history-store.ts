@@ -115,7 +115,13 @@ export async function listHistory(ws: Workspace, path?: string): Promise<History
 // old inode even after success: an editor may still have a writable descriptor.
 export async function install(
   ws: Workspace,
-  change: { path: string; original: Original; next: Buffer | null },
+  change: {
+    path: string;
+    original: Original;
+    next: Buffer | null;
+    checkEvidence?: () => Promise<void>;
+    signal?: AbortSignal;
+  },
   dir: string,
 ) {
   const { path, original, next } = change;
@@ -143,7 +149,8 @@ export async function install(
       await chmod(displaced, 0o600);
     }
     await authorizeDestination(ws, path);
-    if (next && !(await publish(target, next))) throw new UserError("Target occupied.");
+    if (next && !(await publish(target, next, change.signal, change.checkEvidence)))
+      throw new UserError("Target occupied.");
   } catch (error) {
     if (original && (await lstat(displaced)).isFile()) {
       await authorizeDestination(ws, path);

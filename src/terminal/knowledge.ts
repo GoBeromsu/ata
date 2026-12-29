@@ -444,6 +444,7 @@ const handlers: Record<string, (desk: Desk, arg: string, raw: string) => Promise
   versions,
   restore,
   audit,
+  lint: audit,
   save,
 };
 export const knowledge = (cmd: string) => (Object.hasOwn(handlers, cmd) ? handlers[cmd] : undefined);

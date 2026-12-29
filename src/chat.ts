@@ -1,7 +1,14 @@
 import { realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { SessionManager } from "@code-yeongyu/senpi";
-import { AuthenticationFailed, type Binding, DraftRequired } from "./auth.ts";
+import {
+  AdmissionFailure,
+  type AdmissionFailureCode,
+  AuthenticationFailed,
+  type Binding,
+  DraftRequired,
+  ModelUnavailable,
+} from "./auth.ts";
 import type { Workspace } from "./config.ts";
 import { authorized, currentScope, type Omissions, type Origin } from "./context.ts";
 import { clean, directory, exclusive, redact, statIfPresent, UserError } from "./safety.ts";
@@ -35,6 +42,7 @@ export type PendingTurn = {
   attempt: number;
   binding?: Binding;
   denied?: boolean;
+  failureCode?: AdmissionFailureCode | "model_not_found";
   cancelled?: boolean;
   revision?: string;
 };
@@ -105,9 +113,11 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
       const row = unanswered.find((p) => p.id === data?.id);
       if (row && Number.isSafeInteger(data.attempt) && data.attempt >= row.attempt) {
         row.attempt = data.attempt;
+        if (data.model) row.model = data.model;
         row.thinking = data.thinking;
         row.binding = data.binding;
         row.denied = data.denied;
+        row.failureCode = data.failureCode;
         row.cancelled = data.cancelled;
         row.revision = data.revision;
       }
@@ -157,11 +167,18 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
   const side = hooks.background !== undefined;
   const { project, revision } = currentScope(ws);
   if (chat.project && chat.project !== project) throw new UserError("Different project. Start /new.");
-  const retry = hooks.resumeId !== undefined ? pendingTurn(chat, hooks.resumeId) : undefined;
-  if (retry && (!retry.binding?.account || retry.attempt !== 1)) throw new DraftRequired();
+  const retry =
+    hooks.resumeId !== undefined
+      ? pendingTurn(chat, hooks.resumeId)
+      : chat.unanswered?.findLast((p) => p.failureCode === "model_not_found" && p.query === query);
+  const replacement = retry?.failureCode === "model_not_found";
+  if (replacement && retry.model === model)
+    throw new ModelUnavailable("Choose another model with /model before sending the draft.");
+  if (retry && (!retry.binding?.account || (!replacement && retry.attempt !== 1)))
+    throw new DraftRequired();
   if (retry && retry.revision !== revision)
     throw new UserError("Permissions changed. Review the question in /new.");
-  if (retry && (side || retry.query !== query || retry.model !== model || !chat.file))
+  if (retry && (side || retry.query !== query || (!replacement && retry.model !== model) || !chat.file))
     throw new UserError("Select the original conversation and model with /model before retrying.");
   const at = retry?.at ?? Date.now();
   const signal = AbortSignal.any([hooks.signal, AbortSignal.timeout(ws.config.limits.seconds * 1000)]);
@@ -170,20 +187,22 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
     let row = retry;
     const record = () => {
       if (!sm || !row) return;
-      const { id, attempt, thinking, binding, denied, cancelled } = row;
+      const { id, attempt, thinking, binding, denied, failureCode, cancelled } = row;
       sm.appendCustomEntry("ata-attempt", {
         id,
+        model: row.model,
         attempt,
         thinking,
         binding,
         denied,
+        failureCode,
         cancelled,
         revision,
       });
       chat.leaf = sm.getLeafId();
     };
     if (sm) {
-      if (retry && (!chat.unanswered?.includes(retry) || retry.attempt !== 1))
+      if (retry && (!chat.unanswered?.includes(retry) || (!replacement && retry.attempt !== 1)))
         throw new UserError("This turn already resumed. Reopen it with /sessions.");
       if (chat.file && sm.getLeafId() !== chat.leaf)
         throw new UserError("This session changed in another terminal. Reopen it with /sessions.");
@@ -239,7 +258,10 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         onExecution(execution) {
           meta.execution = execution;
         },
-        thinking: retry ? retry.thinking : (hooks.thinking ?? (same ? previous?.thinking : undefined)),
+        thinking:
+          retry && !replacement
+            ? retry.thinking
+            : (hooks.thinking ?? (same ? previous?.thinking : undefined)),
         admission: {
           resume: !!retry,
           denied: retry?.denied,
@@ -247,9 +269,15 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
           accept(binding) {
             meta.binding = binding;
             if (!row) return;
-            if (retry) row.attempt++;
+            if (replacement) {
+              row.model = model;
+              sm?.appendCustomEntry("ata-model", model);
+            }
+            // Switching models keeps the original account check, not a consumed retry.
+            if (retry && !replacement) row.attempt++;
             meta.attempt = row.attempt;
             row.binding = binding;
+            row.failureCode = undefined;
             record();
           },
         },
@@ -298,6 +326,11 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       }
       if (row && error instanceof AuthenticationFailed) {
         row.denied = true;
+        record();
+      }
+      if (row && (error instanceof AdmissionFailure || error instanceof ModelUnavailable)) {
+        if (!replacement || row.failureCode !== "model_not_found")
+          row.failureCode = error instanceof AdmissionFailure ? error.code : "model_not_found";
         record();
       }
       const visible = items.filter(
