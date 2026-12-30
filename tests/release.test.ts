@@ -115,6 +115,8 @@ test("a red main stops the release command before it changes anything", (t) => {
   const env = {
     ...process.env,
     GIT_CONFIG_GLOBAL: "/dev/null",
+    // npm test sets a relative cache folder, which would show up as a change in this repository.
+    NODE_DISABLE_COMPILE_CACHE: "1",
     PATH: `${bin}${delimiter}${process.env.PATH}`,
   };
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, env, encoding: "utf8" });
