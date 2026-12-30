@@ -213,8 +213,8 @@ function sections(t: Translate) {
       "Ctrl+C stops a reply. On empty input, press twice within two seconds to quit. Ctrl+D saves the main draft and quits. Ctrl+Z suspends; run fg in the shell to return.",
     ),
     t(
-      "/로 명령을 열고 Tab으로 완성하세요. 후보가 하나일 때만 줄여 쓸 수 있습니다. 오타는 방향키로 고치거나 새로 입력하세요. 선택 목록이 보이면 Enter를 누르세요.",
-      "Open commands with / and complete with Tab. Only unique prefixes run. Use arrows to edit a typo or type to replace it. Press Enter once the picker shows your choice.",
+      "/로 명령을 열고 Tab으로 완성하세요. 후보가 하나일 때만 줄여 쓸 수 있습니다. 오타는 방향키로 고치거나 새로 입력하세요. 목록에서 Enter로 선택하고, 입력란에 내용이 보인 뒤 Enter를 다시 눌러 보내세요.",
+      "Open commands with / and complete with Tab. Only unique prefixes run. Use arrows to edit a typo or type to replace it. Press Enter to select a visible choice. To send, press Enter again once the draft appears.",
     ),
     "",
     `## ${t("예시", "Examples")}`,

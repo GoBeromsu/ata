@@ -3,6 +3,7 @@ import { basename, join } from "node:path";
 import {
   type Component,
   CURSOR_MARKER,
+  isKeyRepeat,
   Key,
   matchesKey,
   ProcessTerminal,
@@ -295,25 +296,21 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let retry: string | undefined;
   // Only the owning picker may consume its typeahead. Never replay sign-in into chat.
   let early: string[] | undefined;
-  let loadingPicker = false;
-  let replaying = false;
-  function replay(keys: string[] = []) {
-    const previous = replaying;
-    replaying = true;
-    try {
-      for (const key of keys) {
-        if (exiting) break;
-        composer.handleInput?.(key);
-      }
-    } finally {
-      replaying = previous;
-    }
-  }
+  // A synchronous choice (including a queue edit) can share a read with
+  // another Enter. Do not accept it until the resulting editor has drawn.
+  let awaitingDraft = false;
+  let displayed: { room: Room; text: string } | undefined;
   const choose = prompt(t, listTheme, (next) => {
+    // finish() unmounts synchronously. The finally cleanup after finish
+    // or Esc must not start a second handoff after the editor has appeared.
+    if (!next && !panel) return;
     panel = next;
+    displayed = undefined;
     if (next) {
-      loadingPicker = false;
-      replay(early?.splice(0));
+      for (const key of early?.splice(0) ?? []) next.handleInput(key);
+    } else {
+      awaitingDraft = true;
+      early ??= [];
     }
     refresh();
   });
@@ -550,6 +547,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const inner = Math.max(2, w - 6);
       editorWidth = inner;
       const editing = ui.draft(room.editor, inner);
+      if (!busy) awaitingDraft = false;
       const end = room.editor.isShowingAutocomplete()
         ? editing.findLastIndex((s) => /^─+$/.test(stripTerminalSequences(s)))
         : editing.length - 1;
@@ -663,6 +661,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
           }),
         );
       const cursor = room.editor.getText();
+      if (awaitingDraft) displayed = { room, text: cursor };
       const label = hint();
       const tips = shortcuts(inner - visibleWidth(label) - 2, last?.reasoning);
       const placeholder = ends(CURSOR_MARKER + p.quiet(clipped(label, inner)), p.mist(tips), inner);
@@ -695,19 +694,37 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return wrap(rows);
     },
     handleInput(data) {
-      if (!replaying) {
+      if (data.startsWith("\x1b[200~")) {
         const keys = paste.decode(
           data,
           busy || answers || room === side || thread.stop || side?.stop
             ? undefined
             : room.editor.getText(),
+          !!panel || room.queue.selected !== undefined || (!!page?.tasks && !room.editor.getText()),
         );
         if (!keys) return;
-        if (Array.isArray(keys)) return replay(keys);
+        if (Array.isArray(keys)) {
+          // Unframed input split into individual characters, not stored events.
+          for (const key of keys) {
+            if (exiting) break;
+            composer.handleInput?.(key);
+          }
+          return;
+        }
+        if (typeof keys !== "string") {
+          message = t(
+            "로그인 자동 입력을 차단했습니다. 키는 가려진 입력란에만 입력하세요.",
+            "Login macro blocked. Enter keys only in the masked prompt.",
+          );
+          return refresh();
+        }
       }
+      const enter = matchesKey(data, Key.enter);
+      const interrupt = matchesKey(data, Key.ctrl("c"));
+      if ((enter || interrupt) && isKeyRepeat(data)) return;
+      if (awaitingDraft && !panel && (enter || data === "\n")) return;
       const isEscape = matchesKey(data, Key.escape);
       room.expansion = undefined;
-      const interrupt = matchesKey(data, Key.ctrl("c"));
       if (!interrupt && quit) {
         resetQuit();
         refresh();
@@ -760,13 +777,21 @@ export async function terminal(options: Options, signal: AbortSignal) {
       }
       if (!busy && !answers) {
         const queue = room.queue;
-        if (!(isEscape && room.stop) && queue.handle(data, (text) => restoreText(room, text, true)))
+        if (queue.selected !== undefined && data === "\n") return;
+        if (
+          !(isEscape && room.stop) &&
+          queue.handle(data, (text) => {
+            awaitingDraft = true;
+            restoreText(room, text, true);
+          })
+        )
           return refresh();
         if (queue.size && !room.editor.getText() && matchesKey(data, Key.up)) {
+          awaitingDraft = true;
           room.editor.setText(queue.take(queue.size - 1) ?? "");
           return refresh();
         }
-        if (matchesKey(data, Key.enter) && !room.editor.getText()) {
+        if (enter && data !== "\n" && !room.editor.getText()) {
           if (room.countdown) return room.countdown.now();
           if (!room.stop && queue.size) return sendNext(room);
         }
@@ -800,10 +825,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (busy) {
         if (isEscape || interrupt) {
           early = [];
-          loadingPicker = false;
           busy.abort();
-        } else if (!loadingPicker || !(matchesKey(data, Key.enter) || matchesKey(data, Key.ctrl("s"))))
-          early?.push(data);
+        } else if (!enter && data !== "\n" && !matchesKey(data, Key.ctrl("s"))) early?.push(data);
         return;
       }
       if (interrupt) {
@@ -826,6 +849,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (
         page?.tasks &&
         !room.editor.getText() &&
+        data !== "\n" &&
         [Key.up, Key.down, Key.enter].some((key) => matchesKey(data, key))
       ) {
         page.tasks.list.handleInput(data);
@@ -860,7 +884,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         return refresh();
       }
       if (paged(data)) return;
-      if (!answers && matchesKey(data, Key.f1)) {
+      if (!answers && (matchesKey(data, Key.f1) || data === "\x1b[P")) {
         navigate(help(t));
         return;
       }
@@ -1658,7 +1682,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
       t,
       s,
       scope.home,
-    );
+    ).finally(() => {
+      // Keys following the masked input belong neither to the model filter
+      // nor to the composer. Esc has already started a fresh buffer.
+      if (!busy?.signal.aborted) early = [];
+    });
     s.throwIfAborted();
     await chooseModel(s, "", provider);
     const pending = room.chat.pending ? pendingTurn(room.chat) : undefined;
@@ -1793,6 +1821,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   }
 
   function editQuestion(job: Job) {
+    awaitingDraft = true;
     home();
     restoreText(room, `/${job.mode} ${redact(job.query)}`, true);
   }
@@ -2176,11 +2205,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
     )
       history.remember(text, !text.trim().startsWith("/"));
     message = "";
-    const controller = new AbortController();
-    busy = controller;
-    const login = /^\/login\b/i.test(text.trim());
-    loadingPicker =
-      login ||
+    busy = new AbortController();
+    const loadingPicker =
+      /^\/login\b/i.test(text.trim()) ||
       /^\/(?:thinking|model|sessions?|resume|project|prompts)$/i.test(text.trim()) ||
       /^\/model\s+(?!off$)[^/]+$/i.test(text.trim()) ||
       restore !== undefined;
@@ -2241,8 +2268,16 @@ export async function terminal(options: Options, signal: AbortSignal) {
         current = undefined;
         const keys = early;
         early = undefined;
+        // Only text crosses back to the editor. Never dispatch stored keys
+        // through the composer: its target may now be a different draft.
+        if (!exiting && keys) {
+          for (const key of keys) if (startsText(key)) edit(room.editor, key);
+        }
+        // A recovery panel can expose the unchanged question before its
+        // promise settles. That frame counts; an old room or draft does not.
+        if (displayed?.room === room && displayed.text === room.editor.getText()) awaitingDraft = false;
+        displayed = undefined;
         dispatchRecovery();
-        if (!exiting && (!login || controller.signal.aborted)) replay(keys);
         if (!exiting) refresh();
       });
   }

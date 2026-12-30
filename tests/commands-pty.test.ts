@@ -195,6 +195,262 @@ const empty = /Type your message/;
 const up = "\x1b[A";
 const draftText = /│ › Harbor draft/;
 
+const kittyEnter = "\x1b[13;1:1u";
+const heldEnter = "\x1b[13;1:2u";
+const releasedEnter = "\x1b[13;1:3u";
+
+for (const route of ["A", "B"]) {
+  test(`Handoff ${route}: a conversation picker cannot send an unseen saved draft`, async (t) => {
+    const f = await provider(t);
+    f.behavior.answer = "Alpha answer";
+    const seed = await launch(t, f, chatArgs);
+    await seed.see(empty);
+    await seed.enter("alpha question one");
+    await seed.see(/Alpha answer[\s\S]*Type your message/);
+    seed.send("UNSENT private draft text");
+    await seed.see(/│ › UNSENT private draft text/);
+    await seed.close();
+    assert.equal(f.requests.length, 1);
+    f.requests.length = 0;
+    f.behavior.answer = "Unintended send";
+    const slow = route === "B";
+    const preload = join(f.root, "pause-store.mjs");
+    if (slow)
+      await writeFile(
+        preload,
+        `
+      import { ModelRuntime } from ${JSON.stringify(import.meta.resolve("@code-yeongyu/senpi"))};
+      import { existsSync,writeFileSync } from "node:fs";
+      const create=ModelRuntime.create;
+      ModelRuntime.create=async function(...args){
+        if(existsSync("hold") && !existsSync("waiting")){
+          const input=new Promise(resolve=>process.stdin.once("data",resolve));
+          writeFileSync("waiting","");
+          await input;
+        }
+        return create.apply(this,args);
+      }`,
+      );
+    const term = await launch(
+      t,
+      f,
+      slow ? [...chatArgs, "-r"] : chatArgs,
+      slow ? { node: ["--import", preload] } : {},
+    );
+    if (!slow) {
+      await term.see(empty);
+      term.send("\x12");
+    }
+    await term.see(/Resume session[\s\S]*alpha question one/);
+    if (slow) {
+      await writeFile(join(f.root, "hold"), "");
+      term.send("\r");
+      await fileState(f.root, async () => ((await present(join(f.root, "waiting"))) ? true : undefined));
+      assert.ok(!term.bytes().includes("UNSENT"));
+      term.send("hello\r");
+    } else term.send("\r\r");
+    const draft = slow ? /│ › UNSENT private draft texthello +│/ : /│ › UNSENT private draft text +│/;
+    const shown = await term.see(new RegExp(`Unintended send|${draft.source}`));
+    assert.equal(f.requests.length, 0);
+    assert.match(shown, draft);
+    await term.close();
+    assert.equal(f.requests.length, 0);
+  });
+}
+
+for (const [route, key, title] of [
+  ["C", "\x10", /Earlier prompts/],
+  ["D", "\x0c", /Choose a model/],
+] as const) {
+  test(`Handoff ${route}: double Enter cannot send the recalled or live text`, async (t) => {
+    const f = await provider(t);
+    f.behavior.answer = "Unintended send";
+    const term = await launch(t, f, chatArgs);
+    await term.see(empty);
+    term.send(`Half typed${route === "C" ? "\x03" : ""}${key}`);
+    await term.see(title);
+    term.send("\r\r");
+    const shown = await term.see(/Unintended send|^(?![\s\S]*Esc)[\s\S]*│ › Half typed +│/);
+    assert.equal(f.requests.length, 0);
+    assert.match(shown, /│ › Half typed +│/);
+    await term.close();
+    assert.equal(f.requests.length, 0);
+  });
+}
+
+test("Handoff Kitty: preserve letters only and ignore held Enter after paint", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  term.send("\x1b[?7uDraft\x0c");
+  await term.see(/Choose a model/);
+  term.send(`${kittyEnter}a${kittyEnter}b\nc${heldEnter}d${releasedEnter}e`);
+  await term.see(/│ › Draftabcde +│/);
+  term.send(`${heldEnter}${releasedEnter}f`);
+  await term.see(/│ › Draftabcdef +│/);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Handoff burst: keep letters after a choice without replaying submission or editing keys", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  term.send("Draft\x0c");
+  await term.see(/Choose a model/);
+  term.send("\rabc\x15def\r");
+  await term.see(/│ › Draftabcdef +│/);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Handoff queue: a second Enter does not enqueue text opened for editing", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "stall";
+  const started = Promise.withResolvers<void>();
+  f.behavior.onStart = started.resolve;
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("Working");
+  await bounded(started.promise, () => "queue request did not start");
+  await term.see(/Queue a message/);
+  await term.enter("Waiting");
+  await term.see(/↳ 1 +Waiting/);
+  term.send("\x1b[1;3B");
+  await term.see(/› 1 +Waiting/);
+  term.send("\r\r");
+  await term.see(/│ › Waiting +│/);
+  await term.close();
+  assert.equal(f.requests.length, 1);
+});
+
+test("Handoff project: double Enter cannot send the new project's draft", async (t) => {
+  const f = await provider(t);
+  await mkdir(join(f.ws.vault, "Work"));
+  await createProject(f.ws, "alpha", ["Work"]);
+  const first = await launch(t, f, [...chatArgs, "--project", "alpha"]);
+  await first.see(empty);
+  first.send("Private project draft");
+  await first.see(/│ › Private project draft/);
+  await first.close();
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("/project");
+  await term.see(/Choose a project/);
+  term.send("alpha");
+  await term.see(/→ alpha/);
+  term.send("\r\r");
+  await term.see(/│ › Private project draft +│/);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+
+for (const [protocol, key] of [
+  ["legacy", "\x1b\r"],
+  ["Kitty", "\x1b[13;3u"],
+] as const) {
+  test(`Handoff Option+Enter ${protocol} splits lines in both rooms and during a reply`, async (t) => {
+    const f = await provider(t);
+    const term = await launch(t, f, chatArgs);
+    await term.see(empty);
+    if (protocol === "Kitty") term.send("\x1b[?7u");
+    term.send(`abc def${"\x1b[D".repeat(4)}${key}`);
+    await term.see(/│ › abc +│[\s\S]*│ {4}def +│/);
+    term.send(`한글${key}둘`);
+    await term.see(/│ › abc +│[\s\S]*│ +한글 +│[\s\S]*│ +둘 def/);
+    term.send("\x03\x14");
+    await term.see(/Ask on the side/);
+    term.send(`side${key}line`);
+    await term.see(/│ › side +│[\s\S]*│ +line/);
+    term.send("\x03\x14");
+    await term.see(empty);
+    assert.equal(f.requests.length, 0);
+    f.behavior.mode = "stall";
+    const started = Promise.withResolvers<void>();
+    f.behavior.onStart = started.resolve;
+    await term.enter("Working");
+    await bounded(started.promise, () => "newline request did not start");
+    await term.see(/Queue a message/);
+    term.send(`next${key}line`);
+    await term.see(/│ › next +│[\s\S]*│ +line/);
+    await term.close();
+    assert.equal(f.requests.length, 1);
+  });
+}
+
+test("Handoff quit: another key cancels the hint in the first frame with text", async (t) => {
+  const term = await launch(t, await fixture(t), []);
+  await term.see(empty);
+  term.send("\x03");
+  await term.see(/again to quit/);
+  term.send("X");
+  assert.doesNotMatch(await term.see(/│ › X/), /again to quit/);
+  await term.close();
+});
+
+test("Handoff LF does not choose in a picker", async (t) => {
+  const term = await launch(t, await provider(t), chatArgs);
+  await term.see(empty);
+  term.send("\x0c");
+  await term.see(/Choose a model/);
+  term.send("\n\x1b[200~fixture\x1b[201~");
+  await term.see(/Choose a model[\s\S]*› fixture[\s\S]*→ fixture/);
+  await term.close();
+});
+
+test("Handoff replacement leaves the old command in history", async (t) => {
+  const term = await launch(t, await fixture(t), []);
+  await term.see(empty);
+  term.send("/modle\r");
+  await term.see(/Did you mean/);
+  term.send("new");
+  await term.see(/│ › new +│/);
+  term.send(`\x01${up}`);
+  await term.see(/│ › \/modle +│/);
+  await term.close();
+});
+
+test("Handoff repeat Ctrl+C cannot quit and CSI P opens help", async (t) => {
+  const term = await launch(t, await fixture(t), []);
+  await term.see(empty);
+  term.send("\x1b[?7u\x1b[99;5:1u");
+  await term.see(/again to quit/);
+  term.send("\x1b[99;5:2u\x1b[P");
+  await term.see(/Commands/);
+  term.send("Draft");
+  await term.see(/│ › Draft +│/);
+  term.send("\x1b[99;5:2uX");
+  await term.see(/│ › DraftX +│/);
+  await term.close();
+});
+
+test("Handoff login: masked typeahead stays private, subsequent model choice keeps letters", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, []);
+  await term.see(empty);
+  await term.enter("/login fixture --api-key");
+  await term.see(/Hidden input/);
+  term.send(`\x1b[200~${f.secret}\x1b[201~`);
+  await term.see(/› \*+/);
+  term.send("\r\x1b[200~private-tail\x1b[201~");
+  await term.see(/Choose a model/);
+  assert.ok(!term.bytes().includes("private-tail"));
+  term.send("\rhello\r");
+  await term.see(/│ › hello +│/);
+  await term.close();
+  assert.ok(!term.bytes().includes(f.secret));
+  assert.equal(f.requests.length, 0);
+});
+
+test("Handoff unframed login macro never displays the key", async (t) => {
+  const term = await launch(t, await provider(t), chatArgs);
+  await term.see(empty);
+  term.send("/login\rfixture\rsynthetic-private\r");
+  await term.see(/masked prompt/);
+  await term.close();
+  assert.ok(!term.bytes().includes("synthetic-private"));
+});
+
 for (const cols of [50, 120]) {
   test(`Typing: visible cursor in English, Hangul and wrapped rows at ${cols}`, async (t) => {
     const f = await provider(t);

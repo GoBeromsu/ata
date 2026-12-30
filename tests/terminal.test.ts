@@ -1357,7 +1357,7 @@ test("/ask, /compose and /verify send the shown level, and a saved draft records
   ]);
 });
 
-test("Keys typed while a level is chosen or saved are kept, and Enter waits for the new level", async (t) => {
+test("Handoff effort: keep typing during save but send only on a fresh Enter at the new level", async (t) => {
   const f = await reasoning(t);
   const { exclusive } = await import("../src/safety.ts");
   const term = await launch(t, f, []);
@@ -1370,10 +1370,11 @@ test("Keys typed while a level is chosen or saved are kept, and Enter waits for 
     term.send("\r\x1b[200~One\x1b[201~");
     await term.see(/^(?![\s\S]*Reasoning effort)/);
     term.send("\r");
-    term.send("\x1b[200~next draft\x1b[201~");
-    await wait(75);
     assert.equal(f.requests.length, 0);
   });
+  await term.see(/◢ reasoner +· +high[\s\S]*│ › One +│/);
+  assert.equal(f.requests.length, 0);
+  term.send("\r\x1b[200~next draft\x1b[201~");
   await term.see(/Plain reply[\s\S]*◢ reasoner +· +high[\s\S]*│ › next draft/);
   term.send("\x03");
   await term.close();

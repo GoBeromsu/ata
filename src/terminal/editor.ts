@@ -60,8 +60,9 @@ export function viewportKeys() {
 export function edit(editor: Editor, data: string) {
   const undo = matchesKey(data, Key.ctrl("_")) || matchesKey(data, Key.ctrlShift("-"));
   if (undo) return editor.handleInput("\x1b[45;5u");
-  // Legacy LF matches both Enter and Ctrl+J. Use unambiguous Shift+Enter.
-  editor.handleInput(data === "\n" ? "\x1b[13;2u" : data);
+  // LF overlaps legacy Enter; Kitty reports Option+Enter separately.
+  const newline = data === "\n" || matchesKey(data, Key.alt("enter"));
+  editor.handleInput(newline ? "\x1b[13;2u" : data);
 }
 
 // Senpi's StdinBuffer assembles paste frames. Observe only marker timing before
@@ -90,8 +91,7 @@ export function pasteGuard() {
       input = input.slice(index + marker.length);
     }
   }
-  function decode(event: string, draft?: string) {
-    if (!event.startsWith(start)) return event;
+  function decode(event: string, draft: string | undefined, choosing: boolean) {
     const framed = expired.shift();
     if (
       framed ||
@@ -101,8 +101,13 @@ export function pasteGuard() {
       return;
     // StdinBuffer also wraps unframed CR bursts as paste. Split only a
     // picker opener and its filter, never a message, argument or real paste.
-    if (framed === undefined && draft !== undefined) {
+    if (framed === undefined) {
       const body = event.slice(start.length, -end.length);
+      if (choosing && body.startsWith("\r")) return Array.from(body);
+      if (draft === undefined) return event;
+      // A macro cannot know which login method is going to be selected.
+      // Never display or remember a third line as an ordinary draft.
+      if (/^\/login\r[^\r]*\r.+/i.test(draft + body)) return { unsafeLogin: true };
       if (["\x0c", "\x12", "\x10"].includes(body.charAt(0)) && !body.includes("\n"))
         return Array.from(body);
       const cr = body.indexOf("\r");
