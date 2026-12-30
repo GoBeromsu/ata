@@ -48,11 +48,15 @@ If access expires, choose **Sign in** or **Not now**. For browser sign-in, ata o
 
 **Ctrl+C** stops a running reply first. **Esc** closes a command list or stops a reply without clearing your text. To type `/new`, `/project`, `/init` or `/quit` over a draft, clear it first with **Ctrl+C**. The next chat keeps your draft. If it has a pending sign-in question or a saved draft, that takes priority; find the other text in **↑** history. Changing models moves a closing side chat's draft to main history.
 
-Use **Tab** to complete a command. Only unique prefixes run automatically. After a typo, move the cursor to edit or type to replace it. You can filter a picker immediately, but press **Enter** after the choice appears. To send a message after choosing, wait until you see the draft and press **Enter** again. Enter pressed during the switch is never saved for later.
+Use **Tab** to complete a command. Only unique prefixes run automatically. After a typo, move the cursor to edit or type to replace it. You can filter a picker immediately, but press **Enter** after the choice appears. Enter pressed during the switch is never saved for later.
+
+If a list, a chat switch, `ata -c` or `ata -r` brings different text into the box, release **Enter**, pause for half a second and press **Enter** to send. Each extra press restarts the pause. Edit the draft to send immediately. Ordinary typing, **↑** recall, sign-in recovery and retrying a failed question need no pause.
 
 **입력과 단축키** · 줄바꿈은 **Shift+Enter**, **Option+Enter** 또는 **Ctrl+J**입니다. Shift+Enter로 전송되는 터미널에서는 Ctrl+J를 쓰세요. **Home/End**는 줄 처음과 끝으로 이동하고, 입력이 비었거나 Ctrl을 함께 누르면 대화를 스크롤합니다. **Ctrl+K**로 줄 끝까지 잘라내고 **Ctrl+Y**로 복원하세요.
 
-`/`로 명령 목록을 열고 **Tab**으로 완성하세요. 후보가 하나일 때만 줄여 쓸 수 있습니다. 오타는 방향키로 고치거나 새로 입력해 바꾸세요. 목록이 열리는 동안 검색어를 입력해도 됩니다. 선택할 항목이 보이면 **Enter**를 누르세요. 메시지를 보내려면 입력란에 내용이 보인 뒤 **Enter**를 다시 누르세요. 전환 중에 누른 Enter로는 전송되지 않습니다.
+`/`로 명령 목록을 열고 **Tab**으로 완성하세요. 후보가 하나일 때만 줄여 쓸 수 있습니다. 오타는 방향키로 고치거나 새로 입력해 바꾸세요. 목록이 열리는 동안 검색어를 입력해도 됩니다. 선택할 항목이 보이면 **Enter**를 누르세요. 전환 중에 누른 Enter로는 전송되지 않습니다.
+
+목록에서 선택하거나 대화를 전환할 때, 또는 `ata -c`나 `ata -r`로 입력란에 다른 글이 나타나면 **Enter**에서 손을 떼고 0.5초 뒤에 다시 눌러 보내세요. 그 전에 누르면 마지막으로 누른 때부터 0.5초를 다시 셉니다. 직접 입력하거나 고친 글, **↑**로 불러온 글, 로그인 후 다시 보내는 질문과 실패한 질문은 바로 보낼 수 있습니다.
 
 **Ctrl+C**는 응답 중이면 응답을 멈추고, 그 외에는 입력을 지웁니다. **↑**로 복원할 수 있습니다. 빈 입력란에서 2초 안에 두 번 누르면 종료합니다. **Ctrl+D** 또는 `/quit`은 본 대화 초안을 저장하고 종료합니다. 민감한 입력은 저장되지 않으며 경고 후 한 번 더 확인해야 합니다. 작업 제어가 가능한 셸에서는 **Ctrl+Z**로 일시 중단하고 `fg`로 돌아오세요.
 

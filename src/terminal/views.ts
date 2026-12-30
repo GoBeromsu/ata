@@ -213,8 +213,12 @@ function sections(t: Translate) {
       "Ctrl+C stops a reply. On empty input, press twice within two seconds to quit. Ctrl+D saves the main draft and quits. Ctrl+Z suspends; run fg in the shell to return.",
     ),
     t(
-      "/로 명령을 열고 Tab으로 완성하세요. 후보가 하나일 때만 줄여 쓸 수 있습니다. 오타는 방향키로 고치거나 새로 입력하세요. 목록에서 Enter로 선택하고, 입력란에 내용이 보인 뒤 Enter를 다시 눌러 보내세요.",
-      "Open commands with / and complete with Tab. Only unique prefixes run. Use arrows to edit a typo or type to replace it. Press Enter to select a visible choice. To send, press Enter again once the draft appears.",
+      "/로 명령을 열고 Tab으로 완성하세요. 후보가 하나일 때만 줄여 쓸 수 있습니다. 오타는 방향키로 고치거나 새로 입력하세요. 목록에서 Enter로 선택하세요.",
+      "Open commands with / and complete with Tab. Only unique prefixes run. Use arrows to edit a typo or type to replace it. Press Enter to select a visible choice.",
+    ),
+    t(
+      "목록 선택, 대화 전환, ata -c 또는 ata -r로 다른 글이 나타나면 마지막 Enter 입력 후 0.5초 뒤에 Enter로 보내세요. 직접 입력하거나 고친 글, ↑로 불러온 글, 로그인 후 재전송과 실패한 질문 재시도는 바로 됩니다.",
+      "After a list, chat switch, ata -c or ata -r fills the box with different text, pause 0.5 s after the last Enter, then press Enter to send. Typing, edits, ↑ recall, sign-in recovery and retries need no pause.",
     ),
     "",
     `## ${t("예시", "Examples")}`,

@@ -7,6 +7,7 @@ import { TerminalScreen, TerminalSession } from "@earendil-works/pi-pty";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { cover, hud, palette } from "../src/terminal/design.ts";
 import { show } from "../src/terminal/views.ts";
+import { draftClock } from "./draft-clock.ts";
 import { fixture } from "./fixture.ts";
 import { provider } from "./provider.ts";
 
@@ -1028,7 +1029,9 @@ test("Continue, picker and ID reopen editable questions with no automatic model 
   await last.see(/Type your message/);
   await last.close();
 
-  const picker = await launch(t, f, ["--resume", ...options], 52, 22);
+  const clock = await draftClock(f.root);
+  const timed = { ...f, env: { ...f.env, NODE_OPTIONS: clock.node.join(" ") } };
+  const picker = await launch(t, timed, ["--resume", ...options], 52, 22);
   const view = await picker.see(/Recent conversations[\s\S]*› \[1\][\s\S]*Enter edit/);
   assert.doesNotMatch(view, /completed|tokens/);
   picker.send("\x1b[B");
@@ -1038,6 +1041,7 @@ test("Continue, picker and ID reopen editable questions with no automatic model 
   picker.send("\r");
   await picker.see(/Ataraxia[\s\S]*› \/ask retrieval first/);
   assert.equal(f.requests.length, 0);
+  await clock.at(500);
   picker.send("\r");
   await picker.see(/Retrieved evidence/);
   assert.equal(f.requests.length, 1);
@@ -1067,7 +1071,9 @@ test("Slash login, model selection, chat, citations and reopening the same sessi
   const unlinked = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
   await unlink(unlinked);
   const before = await readdir(f.ws.vault);
-  const term = await launch(t, f, [], 77, 28);
+  const clock = await draftClock(f.root);
+  const timed = { ...f, env: { ...f.env, NODE_OPTIONS: clock.node.join(" ") } };
+  const term = await launch(t, timed, [], 77, 28);
   await term.see(/Type your message/);
   await term.enter("안녕");
   const setup = await term.see(/\/login[\s\S]*\/model/);
@@ -1086,6 +1092,7 @@ test("Slash login, model selection, chat, citations and reopening the same sessi
   assert.ok(!term.bytes().includes(f.secret));
   assert.equal(f.requests.length, 0);
   f.behavior.answer = "만나서 반가워요.";
+  await clock.at(500);
   term.send("\r");
   const hello = await term.see(/만나서 반가워요[\s\S]*Type your message/);
   assert.doesNotMatch(hello, /PRIVATE_PASSAGE|\.md|search_notes|results/);

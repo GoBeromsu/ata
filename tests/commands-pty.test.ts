@@ -15,6 +15,7 @@ import type { Workspace } from "../src/config.ts";
 import { palette } from "../src/terminal/design.ts";
 import { commands, heldPage, help, type Page, show } from "../src/terminal/views.ts";
 import { readNote } from "../src/vault.ts";
+import { draftClock } from "./draft-clock.ts";
 import { fixture } from "./fixture.ts";
 import { provider } from "./provider.ts";
 
@@ -199,6 +200,152 @@ const kittyEnter = "\x1b[13;1:1u";
 const heldEnter = "\x1b[13;1:2u";
 const releasedEnter = "\x1b[13;1:3u";
 
+test("Deliberate: held Enter restarts the quiet period and exactly 500 ms sends once", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "Accepted once";
+  const clock = await draftClock(f.root);
+  const term = await launch(t, f, chatArgs, clock);
+  await term.see(empty);
+  term.send("Private\x03\x10");
+  await term.see(/→ Private/);
+  term.send("\r");
+  await term.see(/Press Enter to send[\s\S]*│ › Private +│/);
+  for (const [ms, key, x] of [
+    [499, "\r", 6],
+    [900, heldEnter, 13],
+    [1399, "\r", 6],
+  ] as const) {
+    await clock.at(ms);
+    term.send(key + (x === 6 ? "\x1b[H" : "\x1b[F"));
+    await term.see(/Press Enter to send[\s\S]*│ › Private +│/, { row: "Private", x });
+    assert.equal(f.requests.length, 0);
+  }
+  await clock.at(1899);
+  term.send("\r");
+  await term.see(/Accepted once[\s\S]*Type your message/);
+  await term.close();
+  assert.equal(f.requests.length, 1);
+});
+
+test("Deliberate: editing a recall, ordinary typing, Up and an unchanged model draft send immediately", async (t) => {
+  const f = await provider(t);
+  const clock = await draftClock(f.root);
+  const term = await launch(t, f, chatArgs, clock);
+  await term.see(empty);
+  term.send("Private\x03\x10");
+  await term.see(/→ Private/);
+  term.send("\r");
+  await term.see(/│ › Private +│/);
+  for (const [index, key] of ["!\r", "Normal\r", `${up}\r`, "Draft"].entries()) {
+    f.behavior.answer = `Accepted ${index}`;
+    term.send(key);
+    if (key === "Draft") {
+      await term.see(/│ › Draft/);
+      term.send("\x0c");
+      await term.see(/Choose a model/);
+      term.send("\r");
+      await term.see(/^(?![\s\S]*Esc)[\s\S]*│ › Draft +│/);
+      term.send("\r");
+    }
+    await term.see(new RegExp(`Accepted ${index}[\\s\\S]*Type your message`));
+    assert.equal(f.requests.length, index + 1);
+  }
+  await term.close();
+});
+
+for (const flag of ["-c", "-r"]) {
+  test(`Deliberate: ${flag} protects a restored draft until edited`, async (t) => {
+    const f = await provider(t);
+    const seed = await launch(t, f, chatArgs);
+    await seed.see(empty);
+    f.behavior.answer = "Seeded";
+    await seed.enter("First message");
+    await seed.see(/Seeded[\s\S]*Type your message/);
+    seed.send("Private");
+    await seed.see(/│ › Private/);
+    await seed.close();
+    const clock = await draftClock(f.root);
+    const term = await launch(t, f, [...chatArgs, flag], clock);
+    if (flag === "-r") {
+      await term.see(/Resume session/);
+      term.send("\r");
+    }
+    await term.see(/│ › Private/);
+    await clock.at(200);
+    term.send("\r\x1b[H");
+    await term.see(/Press Enter to send[\s\S]*│ › Private/, { x: 6, row: "Private" });
+    assert.equal(f.requests.length, 1);
+    f.behavior.answer = "Edited";
+    term.send("\x1b[F\x7f\r");
+    await term.see(/Edited[\s\S]*Type your message/);
+    await term.close();
+    assert.equal(f.requests.length, 2);
+  });
+}
+
+test("Deliberate: room switch cannot send the other draft in the same frame", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  term.send("Main draft\x14");
+  await term.see(/Ask on the side/);
+  term.send("\x14\r");
+  await term.see(/│ › Main draft +│/);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Deliberate: queue Up blocks same-frame Enter but accepts the first visible Enter", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "stall";
+  const term = await launch(t, f, chatArgs, await draftClock(f.root));
+  await term.see(empty);
+  await term.enter("Working");
+  await term.see(/Waiting for fixture/);
+  await term.enter("Waiting");
+  await term.see(/↳ 1 +Waiting/);
+  term.send(`${up}\r`);
+  await term.see(/│ › Waiting +│/);
+  term.send("\r");
+  await term.see(/↳ 1 +Waiting[\s\S]*Queue a message/);
+  await term.close();
+  assert.equal(f.requests.length, 1);
+});
+
+test("Deliberate: /history double Enter only opens the old question", async (t) => {
+  const f = await provider(t);
+  const { runTask } = await import("../src/tasks.ts");
+  await runTask({ ...f.ws, config: { ...f.ws.config, model: undefined } }, "ask", "retrieval first", {
+    signal: AbortSignal.timeout(9000),
+  });
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("/history");
+  await term.see(/Recent conversations[\s\S]*Enter edit/);
+  term.send("\r\r");
+  await term.see(/│ › \/ask retrieval first +│/);
+  term.send("\r\x1b[H");
+  await term.see(/Pause for 0\.5 s\. Press Enter to send[\s\S]*│ › \/ask retrieval first/);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Deliberate: editing keys during model save keep their order without submitting", async (t) => {
+  const f = await provider(t);
+  const { exclusive } = await import("../src/safety.ts");
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  term.send("\x0c");
+  await term.see(/Choose a model/);
+  await exclusive(join(f.ws.home, "config.yaml"), async () => {
+    term.send("\rteh\x7f\x7fhe\x1b[13;2unext\x1b[13;3u한글\x1b\rend\x1b[106;5ufinal\r");
+    await term.see(/^(?![\s\S]*Choose a model)[\s\S]*│ › /);
+  });
+  await term.see(/│ › the +│[\s\S]*│ +next +│[\s\S]*│ +한글 +│[\s\S]*│ +end +│[\s\S]*│ +final +│/);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+
 for (const route of ["A", "B"]) {
   test(`Handoff ${route}: a conversation picker cannot send an unseen saved draft`, async (t) => {
     const f = await provider(t);
@@ -320,6 +467,14 @@ test("Handoff queue: a second Enter does not enqueue text opened for editing", a
   await term.see(/› 1 +Waiting/);
   term.send("\r\r");
   await term.see(/│ › Waiting +│/);
+  term.send("\r\x1b[H");
+  await term.see(/Pause for 0\.5 s\. Press Enter to send[\s\S]*│ › Waiting/);
+  term.send("Edited \r");
+  await term.see(/↳ 1 +Edited Waiting/);
+  term.send("\x1b[1;3B");
+  await term.see(/› 1 +Edited Waiting/);
+  term.send("\r\x1b[F!\r");
+  await term.see(/↳ 1 +Edited Waiting!/);
   await term.close();
   assert.equal(f.requests.length, 1);
 });
@@ -341,6 +496,8 @@ test("Handoff project: double Enter cannot send the new project's draft", async 
   await term.see(/→ alpha/);
   term.send("\r\r");
   await term.see(/│ › Private project draft +│/);
+  term.send("\r\x1b[H");
+  await term.see(/Pause for 0\.5 s\. Press Enter to send[\s\S]*│ › Private project draft/);
   await term.close();
   assert.equal(f.requests.length, 0);
 });

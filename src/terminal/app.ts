@@ -63,7 +63,7 @@ import { type Panel, prompt, signIn } from "./choose.ts";
 import { resolveCommand, startsText } from "./commands.ts";
 import { clipped, cover, ends, hud, margin, palette, spaces, type Translate } from "./design.ts";
 import { type Draft, safe, saveDraft, takeDraft } from "./drafts.ts";
-import { ChatScreen, composerInput, edit, pasteGuard, viewportKeys } from "./editor.ts";
+import { ChatScreen, composerInput, draftEnter, edit, pasteGuard, viewportKeys } from "./editor.ts";
 import {
   type Desk,
   options as flags,
@@ -212,6 +212,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   };
   const catalog = commands(t);
   const paste = pasteGuard();
+  const deliberate = draftEnter(Date.now);
   const privateHistory = new Map<string, string[]>();
   let history = prompts(scope, privateHistory);
   let exitWarning = "";
@@ -244,6 +245,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const browse = navigator(editor, (text) => history.remember(text));
     editor.onChange = (text) => {
       browse.finish();
+      if (room.editor === editor) deliberate.clear();
       // Submit clears the editor before invoking input(). A replacement does not inherit its identity.
       if (text && room.editor === editor) room.repeat = undefined;
       if (
@@ -302,6 +304,21 @@ export async function terminal(options: Options, signal: AbortSignal) {
   // another Enter. Do not accept it until the resulting editor has drawn.
   let awaitingDraft = false;
   let displayed: { room: Room; text: string } | undefined;
+  function protectDraft(before: string, target = room) {
+    deliberate.clear();
+    const text = target.editor.getExpandedText();
+    if (!text || text === before || target.repeat || recoveryFor(target, normalizeQuestion(text)))
+      return;
+    if (target !== room) deliberate.begin();
+    deliberate.protect();
+  }
+  function selectDraft(text: string) {
+    const before = room.editor.getExpandedText();
+    restoreText(room, text, true);
+    awaitingDraft = true;
+    deliberate.begin();
+    protectDraft(before);
+  }
   const choose = prompt(t, listTheme, (next) => {
     // finish() unmounts synchronously. The finally cleanup after finish
     // or Esc must not start a second handoff after the editor has appeared.
@@ -311,6 +328,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (next) {
       for (const key of early?.splice(0) ?? []) next.handleInput(key);
     } else {
+      deliberate.begin();
       awaitingDraft = true;
       early ??= [];
     }
@@ -576,6 +594,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
         rows.push(...menu.map((s) => `  ${s}`), "");
       }
       if (room.expansion) rows.push(p.accent(room.expansion));
+      const reminder = deliberate.hint(t);
+      if (reminder && !exitWarning) rows.push(...wrapTextWithAnsi(p.accent(reminder), w));
       if (status)
         rows.push(
           ...wordWrap(redact(status), w, { hard: true })
@@ -742,9 +762,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
           return refresh();
         }
       }
-      const enter = matchesKey(data, Key.enter);
+      const enter = data !== "\n" && matchesKey(data, Key.enter);
       const interrupt = matchesKey(data, Key.ctrl("c"));
-      if ((enter || interrupt) && isKeyRepeat(data)) return;
+      const repeat = isKeyRepeat(data);
+      if (enter && !panel && room.queue.selected === undefined && deliberate.press(repeat))
+        return refresh();
+      if ((enter || interrupt) && repeat) return;
       if (awaitingDraft && !panel && (enter || data === "\n")) return;
       const isEscape = matchesKey(data, Key.escape);
       room.expansion = undefined;
@@ -801,20 +824,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (!busy && !answers) {
         const queue = room.queue;
         if (queue.selected !== undefined && data === "\n") return;
-        if (
-          !(isEscape && room.stop) &&
-          queue.handle(data, (text) => {
-            awaitingDraft = true;
-            restoreText(room, text, true);
-          })
-        )
-          return refresh();
+        if (!(isEscape && room.stop) && queue.handle(data, selectDraft)) return refresh();
         if (queue.size && !room.editor.getText() && matchesKey(data, Key.up)) {
           awaitingDraft = true;
           room.editor.setText(queue.take(queue.size - 1) ?? "");
           return refresh();
         }
-        if (enter && data !== "\n" && !room.editor.getText()) {
+        if (enter && !room.editor.getText()) {
           if (room.countdown) return room.countdown.now();
           if (!room.stop && queue.size) return sendNext(room);
         }
@@ -930,7 +946,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const list = room.editor.isShowingAutocomplete();
       if (list && matchesKey(data, Key.enter) && !room.choseCompletion) room.editor.handleInput("\x1b");
       room.choseCompletion = list && (matchesKey(data, Key.up) || matchesKey(data, Key.down));
+      const unseen = awaitingDraft ? room.editor.getText() : undefined;
       edit(room.editor, data);
+      if (unseen !== undefined && unseen !== room.editor.getText()) awaitingDraft = false;
       refresh();
     },
   };
@@ -1595,6 +1613,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   }
 
   function changeRoom(next: Room) {
+    protectDraft(room.editor.getExpandedText(), next);
     room = next;
     home();
     dispatchRecovery();
@@ -1876,9 +1895,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
   }
 
   function editQuestion(job: Job) {
-    awaitingDraft = true;
     home();
-    restoreText(room, `/${job.mode} ${redact(job.query)}`, true);
+    selectDraft(`/${job.mode} ${redact(job.query)}`);
   }
 
   async function previous(ws: Workspace, s: AbortSignal, which: boolean | string = true) {
@@ -2252,6 +2270,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   ) {
     if (busy || exiting) return;
     const text = typeof command === "string" ? command : "";
+    const before = room.editor.getExpandedText();
     if (
       text &&
       raw !== undefined &&
@@ -2323,10 +2342,19 @@ export async function terminal(options: Options, signal: AbortSignal) {
         current = undefined;
         const keys = early;
         early = undefined;
+        if (awaitingDraft || restore !== undefined) protectDraft(before);
         // Only text crosses back to the editor. Never dispatch stored keys
         // through the composer: its target may now be a different draft.
         if (!exiting && keys) {
-          for (const key of keys) if (startsText(key)) edit(room.editor, key);
+          for (const key of keys)
+            if (
+              startsText(key) ||
+              matchesKey(key, Key.backspace) ||
+              matchesKey(key, Key.shift("enter")) ||
+              matchesKey(key, Key.alt("enter")) ||
+              matchesKey(key, Key.ctrl("j"))
+            )
+              edit(room.editor, key);
         }
         // A recovery panel can expose the unchanged question before its
         // promise settles. That frame counts; an old room or draft does not.

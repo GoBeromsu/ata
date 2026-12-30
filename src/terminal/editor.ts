@@ -8,7 +8,46 @@ import {
   type SlashCommand,
   TuiAltScreen,
 } from "@earendil-works/pi-tui";
-import type { Colors } from "./design.ts";
+import type { Colors, Translate } from "./design.ts";
+
+// Legacy terminals report a held Enter as separate presses. Measure the
+// quiet interval between events, including those during an async restore.
+export function draftEnter(now: () => number) {
+  let previous: number | undefined;
+  let guarded = false;
+  let ignored = false;
+  function clear() {
+    guarded = false;
+    ignored = false;
+  }
+  return {
+    clear,
+    begin() {
+      previous = now();
+    },
+    protect() {
+      previous ??= now();
+      guarded = true;
+      ignored = false;
+    },
+    press(repeat: boolean) {
+      const time = now();
+      const gap = time - (previous ?? time);
+      previous = time;
+      if (guarded && (repeat || gap < 500)) {
+        ignored = true;
+        return true;
+      }
+      return false;
+    },
+    hint(t: Translate) {
+      if (!guarded) return "";
+      return ignored
+        ? t("0.5초 쉬고 Enter로 보내세요.", "Pause for 0.5 s. Press Enter to send.")
+        : t("Enter로 보내세요.", "Press Enter to send.");
+    },
+  };
+}
 
 // This pi-tui emits mid-run markers only when it splits out a cursor glyph.
 // The outer hardware renderer strips that glyph's inverse styling at the marker.
