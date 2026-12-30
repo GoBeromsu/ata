@@ -19,7 +19,7 @@ import { fixture } from "./fixture.ts";
 import { provider } from "./provider.ts";
 
 type Environment = { root: string; env: Record<string, string | undefined> };
-type Launch = { cols?: number; rows?: number; cwd?: string; node?: string[] };
+type Launch = { cols?: number; rows?: number; cwd?: string; node?: string[]; shell?: boolean };
 const LIMIT = 10_000;
 // No wait is open-ended: it settles on the observed state or fails with what was last seen.
 async function bounded<T>(wait: Promise<T>, describe: () => string) {
@@ -51,14 +51,15 @@ async function launch(t: TestContext, { root, env }: Environment, args: string[]
   const { cols = 80, rows = 30, cwd = root, node = [] } = options;
   const screen = new TerminalScreen({ cols, rows });
   const pty = new TerminalSession({
-    command: process.execPath,
-    args: [...node, resolve("src/cli.ts"), ...args],
+    command: options.shell ? "/bin/bash" : process.execPath,
+    args: options.shell ? ["--noprofile", "--norc", "-i"] : [...node, resolve("src/cli.ts"), ...args],
     cwd,
     cols,
     rows,
     timeoutMs: 60_000,
     env: {
       ...env,
+      PS1: "shell-ready> ",
       TMPDIR: root,
       TERM: "xterm-256color",
       COLORTERM: "truecolor",
@@ -95,22 +96,36 @@ async function launch(t: TestContext, { root, env }: Environment, args: string[]
     screen.dispose();
   });
   assert.equal(pty.backend, "native");
-  function see(pattern: RegExp) {
+  function see(pattern: RegExp, at?: { x: number; row: string }) {
     const { promise, resolve: found, reject } = Promise.withResolvers<string>();
     const check = () => {
-      if (pattern.test(display)) found(display);
+      const { cursor, visibleGrid } = screen.snapshot();
+      if (
+        pattern.test(display) &&
+        (!at ||
+          (cursor.x === at.x &&
+            visibleGrid[cursor.y]?.includes(at.row) &&
+            bytes.lastIndexOf("\x1b[?25h") > bytes.lastIndexOf("\x1b[?25l")))
+      )
+        found(display);
       else if (pty.exited) reject(new Error(`The terminal exited before ${pattern}\n${display}`));
     };
     waiting.add(check);
     check();
-    return bounded(promise, () => `Screen did not match ${pattern}\n${display}`).finally(() =>
-      waiting.delete(check),
-    );
+    return bounded(
+      promise,
+      () =>
+        `Screen did not match ${pattern} ${JSON.stringify(at)}; cursor ${JSON.stringify(screen.snapshot().cursor)}\n${display}`,
+    ).finally(() => waiting.delete(check));
   }
   const send = (value: string) => assert.ok(pty.write(value).ok);
   return {
     see,
     send,
+    async resize(width: number) {
+      await screen.resize(width, rows);
+      assert.ok(pty.resize(width, rows).ok);
+    },
     signal(name: NodeJS.Signals) {
       assert.ok(pty.pid);
       process.kill(pty.pid, name);
@@ -179,6 +194,186 @@ const chatArgs = ["--model", "fixture/fixture"];
 const empty = /Type your message/;
 const up = "\x1b[A";
 const draftText = /│ › Harbor draft/;
+
+for (const cols of [50, 120]) {
+  test(`Typing: visible cursor in English, Hangul and wrapped rows at ${cols}`, async (t) => {
+    const f = await provider(t);
+    const term = await launch(t, f, chatArgs, { cols });
+    const x = cols === 50 ? 5 : 9;
+    await term.see(empty);
+    term.send(`hello world${"\x1b[D".repeat(5)}`);
+    await term.see(/hello world/, { x: x + 6, row: "world" });
+    term.send("\x03한글 문장\x1b[D");
+    await term.see(/한글 문장/, { x: x + 7, row: "문장" });
+    term.send("\x05\n둘째 줄\x1b[D");
+    await term.see(/한글 문장[\s\S]*둘째 줄/, { x: x + 5, row: "둘째" });
+    term.send(`\x03${"가".repeat(56)}나다\x1b[D`);
+    const wrapped = (width: number) =>
+      term.see(/나다/, { x: width === 50 ? 5 + 34 : 9 + 12, row: "나다" });
+    await wrapped(cols);
+    const next = cols === 50 ? 120 : 50;
+    await term.resize(next);
+    await wrapped(next);
+    await term.close();
+    assert.equal(f.requests.length, 0);
+  });
+}
+
+test("Typing: empty Ctrl+C warns, intervening input disarms and second press exits", async (t) => {
+  const term = await launch(t, await fixture(t), []);
+  await term.see(empty);
+  term.send("\x03");
+  await term.see(/Press Ctrl\+C again to quit/);
+  await term.see(/^(?![\s\S]*again to quit)[\s\S]*Type your message/);
+  term.send("\x03");
+  await term.see(/Press Ctrl\+C again to quit/);
+  term.send("text");
+  await term.see(/^(?![\s\S]*again to quit)[\s\S]*│ › text/);
+  term.send("\x03\x03");
+  await term.see(/Press Ctrl\+C again to quit/);
+  term.send("\x03");
+  assert.equal(await term.exitCode(), 0);
+});
+
+test("Typing: picker filters same-write keys without confirming an unseen choice", async (t) => {
+  const f = await provider(t);
+  const preload = join(f.root, "slow-models.mjs");
+  await writeFile(
+    preload,
+    `
+    import { watch,existsSync } from "node:fs";
+    import { ModelRuntime } from ${JSON.stringify(import.meta.resolve("@code-yeongyu/senpi"))};
+    const available = ModelRuntime.prototype.getAvailable;
+    ModelRuntime.prototype.getAvailable = async function(...args) {
+      await new Promise(resolve=>{
+        const release=()=>{if(existsSync("release")){watcher.close();resolve()}};
+        const watcher=watch(".",release);
+        release();
+      });
+      return available.apply(this,args);
+    };`,
+  );
+  const term = await launch(t, f, chatArgs, { node: ["--import", preload] });
+  await term.see(empty);
+  term.send("\x0cthink\r");
+  await term.see(/Loading models/);
+  term.send("\x7fK");
+  await writeFile(join(f.root, "release"), "");
+  await term.see(/› thinK[\s\S]*No matches/);
+  term.send("\x7fk");
+  await term.see(/› think[\s\S]*No matches/);
+  term.send("\x15\r");
+  await term.see(/› Filter[\s\S]*→ fixture/);
+  term.send("\x1b");
+  await term.see(empty);
+  term.send("\x0cfix\rture");
+  await term.see(/Choose a model[\s\S]*› fixture[\s\S]*→ fixture/);
+  term.send("\x1b");
+  await term.see(empty);
+  term.send("/login\rfixture\r");
+  await term.see(/Sign in[\s\S]*› fixture[\s\S]*API key/);
+  term.send("\r");
+  await term.see(/Hidden input/);
+  term.send("masked\x1b[D");
+  await term.see(/› \*{6}/, { x: 9, row: "******" });
+  term.send("\x1b");
+  await term.see(empty);
+  term.send("\x0cabc\x1b[27uAfter");
+  await term.see(/│ › After +│/);
+  term.send("\x03\x1b[200~/login\rfixture\r\x1b[201~");
+  await term.see(/│ › \/login +│[\s\S]*│ +fixture +│/);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Typing: Ctrl+J splits, Home and End edit the line and Ctrl+K only kills", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  term.send("First\n둘째\x1b[HA\x1b[FB");
+  await term.see(/│ › First +│[\s\S]*│ +A둘째B +│/);
+  term.send("\x01\x0b");
+  await term.see(/^(?![\s\S]*A둘째B)[\s\S]*│ › First +│/);
+  term.send("\x19");
+  await term.see(/A둘째B/);
+  term.send("\x03\x0bNext");
+  await term.see(/│ › Next +│/);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Typing: Ctrl+Home and Ctrl+End scroll over a draft, plain keys scroll when empty", async (t) => {
+  const term = await launch(t, await fixture(t), []);
+  await term.see(empty);
+  await term.enter("/help");
+  await term.see(/Commands/);
+  term.send("Draft\x1b[1;5F");
+  await term.see(/\/drafts recover[\s\S]*│ › Draft/);
+  term.send("\x1b[1;5H");
+  await term.see(/Commands[\s\S]*│ › Draft/);
+  term.send("\x03\x1b[F");
+  await term.see(/\/drafts recover[\s\S]*Type your message/);
+  term.send("\x1b[H");
+  await term.see(/Commands/);
+  await term.close();
+});
+
+test("Typing: Ctrl+Z without job control leaves the editor usable", async (t) => {
+  const term = await launch(t, await fixture(t), []);
+  await term.see(empty);
+  term.send("Draft\x1a");
+  await term.see(/│ › Draft/);
+  term.send(" restored");
+  await term.see(/│ › Draft restored/);
+  await term.close();
+});
+
+test("Typing: commands keep typos editable, replace on typing, reject ambiguity and announce prefixes", async (t) => {
+  const term = await launch(t, await fixture(t), []);
+  await term.see(empty);
+  term.send("/modle\r");
+  await term.see(/Unknown command \/modle\. Did you mean \/model\?[\s\S]*│ › \/modle/);
+  term.send("\x7f");
+  await term.see(/│ › \/modl +│/);
+  term.send("e\r");
+  await term.see(/Did you mean/);
+  term.send("/h");
+  await term.see(/Tab complete[\s\S]*│ › \/h +│/);
+  term.send("\r");
+  await term.see(/Ambiguous[\s\S]*│ › \/h +│/);
+  term.send("/version\r");
+  await term.see(/\/version → \/versions/);
+  await term.close();
+});
+
+test("Typing: suspend restores shell and fg resumes a live reply with its draft", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "stall";
+  const started = Promise.withResolvers<void>();
+  f.behavior.onStart = started.resolve;
+  const term = await launch(t, f, chatArgs, { shell: true });
+  await term.see(/shell-ready>/);
+  term.send(`"${process.execPath}" "${resolve("src/cli.ts")}" ${chatArgs.join(" ")}\r`);
+  await term.see(empty);
+  await term.enter("In flight");
+  await bounded(started.promise, () => "reply did not start");
+  term.send("/new\r");
+  await term.see(/Wait for the reply[\s\S]*│ › \/new/);
+  term.send("Draft\x1b[D");
+  await term.see(/│ › Draft/, { x: 10, row: "Draft" });
+  term.send("\x1a");
+  await term.see(/Stopped[\s\S]*shell-ready>/i);
+  assert.ok(term.bytes().includes("\x1b[?1049l"));
+  term.send("fg\r");
+  await term.see(/Thinking[\s\S]*│ › Draft/);
+  term.send("\x03");
+  await term.see(/Cancelled[\s\S]*│ › Draft/);
+  term.send("\x04");
+  await term.see(/shell-ready>/);
+  term.send("exit\r");
+  assert.equal(await term.exitCode(), 0);
+  assert.equal(f.requests.length, 1);
+});
 
 const sensitiveText = "Budget token: abc123XYZ per call";
 const sensitiveEditor = /│ › Budget token: abc123XYZ per call +│/;
@@ -768,7 +963,7 @@ test("Composer: Esc closes completion, expires after 800ms and clears once into 
   );
   const term = await launch(t, f, chatArgs, { node: ["--import", clock] });
   await term.see(empty);
-  term.send("\x0b");
+  term.send("/");
   await term.see(/Tab complete/);
   term.send("\x1b");
   await term.see(/^(?![\s\S]*Tab complete)[\s\S]*│ › \//);
@@ -797,6 +992,8 @@ test("Composer: Esc closes completion, expires after 800ms and clears once into 
   await term.see(/│ › \//);
   term.send("\x03");
   await term.see(empty);
+  term.send("\x03");
+  await term.see(/Press Ctrl\+C again to quit/);
   term.send("\x03");
   assert.equal(await term.exitCode(), 0);
   assert.equal(f.requests.length, 0);

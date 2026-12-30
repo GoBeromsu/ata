@@ -25,23 +25,34 @@ If access expires, choose **Sign in** or **Not now**. For browser sign-in, ata o
 
 ## In a conversation
 
-| Action                                         | Keys                                                                                  |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------- |
-| Switch model or reasoning effort               | **Ctrl+L** or `/model` · **Shift+Tab** or `/thinking`                                 |
-| Start a side conversation, even mid-reply      | `/btw …` · **Ctrl+T** switches either way · **Esc** returns from an empty side editor |
-| Clear and recall text                          | **Esc** twice within 800 ms or **Ctrl+C** · **↑** brings it back                      |
-| Find an earlier prompt                         | **Ctrl+P** or `/prompts` · type to filter · **Enter** recalls without sending         |
-| Undo an edit                                   | **Ctrl+-** or **Ctrl+_**                                                              |
-| Open commands or delete to the end of the line | **Ctrl+K** opens commands only in an empty editor                                     |
-| Copy the last answer                           | `/copy` copies its Markdown: a chat reply, or the `/ask` or `/compose` result on screen |
-| Inspect citations and usage                    | **Ctrl+O** · `/read 1` previews · `/open 1` opens in the system editor                |
-| Start fresh or return to a chat                | `/new` · **Ctrl+R** or `/sessions`                                                    |
-| Stop a reply or retry it                       | **Esc** · `/resume`                                                                   |
-| See commands or exit                           | `/` · **Ctrl+D**                                                                      |
+| Action                                    | Keys                                                                                    |
+| ----------------------------------------- | --------------------------------------------------------------------------------------- |
+| Switch model or reasoning effort          | **Ctrl+L** or `/model` · **Shift+Tab** or `/thinking`                                   |
+| Start a side conversation, even mid-reply | `/btw …` · **Ctrl+T** switches either way · **Esc** returns from an empty side editor   |
+| Clear and recall text                     | **Esc** twice within 800 ms or **Ctrl+C** · **↑** brings it back                        |
+| Find an earlier prompt                    | **Ctrl+P** or `/prompts` · type to filter · **Enter** recalls without sending           |
+| Undo an edit                              | **Ctrl+-** or **Ctrl+_**                                                                |
+| Start a new line                          | **Shift+Enter**, **Option+Enter** or **Ctrl+J** (use Ctrl+J if Shift+Enter sends)       |
+| Cut to the end of the line and restore it | **Ctrl+K** · **Ctrl+Y**                                                                 |
+| Move to line start or end                 | **Home/End** · with **Ctrl** or empty input, scroll the conversation                    |
+| Suspend and return in a job-control shell | **Ctrl+Z** · `fg`                                                                       |
+| Copy the last answer                      | `/copy` copies its Markdown: a chat reply, or the `/ask` or `/compose` result on screen |
+| Inspect citations and usage               | **Ctrl+O** · `/read 1` previews · `/open 1` opens in the system editor                  |
+| Start fresh or return to a chat           | `/new` · **Ctrl+R** or `/sessions`                                                      |
+| Stop a reply or retry it                  | **Esc** · `/resume`                                                                     |
+| See commands or exit                      | `/` · **Ctrl+D** or `/quit` · **Ctrl+C** twice within two seconds on empty input        |
 
 `/copy` leaves out the question and the source list. Over SSH or without a desktop clipboard, ata can only ask your terminal to copy, so paste to check.
 
-**Esc** closes a command list or stops a reply without clearing your text. To type `/new`, `/project`, `/init` or `/quit` over a draft, clear it first with **Ctrl+C**. The next chat keeps your draft. If it has a pending sign-in question or a saved draft, that takes priority; find the other text in **↑** history. Changing models moves a closing side chat's draft to main history.
+**Ctrl+C** stops a running reply first. **Esc** closes a command list or stops a reply without clearing your text. To type `/new`, `/project`, `/init` or `/quit` over a draft, clear it first with **Ctrl+C**. The next chat keeps your draft. If it has a pending sign-in question or a saved draft, that takes priority; find the other text in **↑** history. Changing models moves a closing side chat's draft to main history.
+
+Use **Tab** to complete a command. Only unique prefixes run automatically. After a typo, move the cursor to edit or type to replace it. You can filter a picker immediately, but press **Enter** after the choice appears.
+
+**입력과 단축키** · 줄바꿈은 **Shift+Enter**, **Option+Enter** 또는 **Ctrl+J**입니다. Shift+Enter로 전송되는 터미널에서는 Ctrl+J를 쓰세요. **Home/End**는 줄 처음과 끝으로 이동하고, 입력이 비었거나 Ctrl을 함께 누르면 대화를 스크롤합니다. **Ctrl+K**로 줄 끝까지 잘라내고 **Ctrl+Y**로 복원하세요.
+
+`/`로 명령 목록을 열고 **Tab**으로 완성하세요. 후보가 하나일 때만 줄여 쓸 수 있습니다. 오타는 방향키로 고치거나 새로 입력해 바꾸세요. 목록이 열리는 동안 검색어를 입력해도 됩니다. 선택할 항목이 보이면 **Enter**를 누르세요.
+
+**Ctrl+C**는 응답 중이면 응답을 멈추고, 그 외에는 입력을 지웁니다. **↑**로 복원할 수 있습니다. 빈 입력란에서 2초 안에 두 번 누르면 종료합니다. **Ctrl+D** 또는 `/quit`은 본 대화 초안을 저장하고 종료합니다. 민감한 입력은 저장되지 않으며 경고 후 한 번 더 확인해야 합니다. 작업 제어가 가능한 셸에서는 **Ctrl+Z**로 일시 중단하고 `fg`로 돌아오세요.
 
 **↑** at the start of the first line recalls the newest prompt. In a recalled prompt, **↑** and **↓** move between screen rows first, including wrapped lines. At the first or last row they browse history. Main and side chats share the current folder and project's questions, cleared text and displaced drafts, including side drafts on exit. Recalling a prompt keeps the displaced draft in history. Press **Enter** again to send.
 

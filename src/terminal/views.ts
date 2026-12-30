@@ -194,6 +194,20 @@ function sections(t: Translate) {
     ]),
     ...(other.length ? ["", `## ${t("그 밖에", "Other")}`, ...other.map(line)] : []),
     "",
+    `## ${t("입력과 이동", "Editing and navigation")}`,
+    t(
+      "Home/End는 줄 처음과 끝으로 이동합니다. 입력이 비었거나 Ctrl을 함께 누르면 대화를 스크롤합니다.",
+      "Home/End move within the line. With Ctrl or an empty input they scroll the conversation.",
+    ),
+    t(
+      "응답 중 Ctrl+C는 응답을 멈춥니다. 빈 입력란에서 2초 안에 두 번 누르면 종료합니다. Ctrl+D는 본 대화 초안을 저장하고 종료합니다. Ctrl+Z로 일시 중단하고 셸에서 fg로 돌아옵니다.",
+      "Ctrl+C stops a reply. On empty input, press twice within two seconds to quit. Ctrl+D saves the main draft and quits. Ctrl+Z suspends; run fg in the shell to return.",
+    ),
+    t(
+      "/로 명령을 열고 Tab으로 완성하세요. 후보가 하나일 때만 줄여 쓸 수 있습니다. 오타는 방향키로 고치거나 새로 입력하세요. 선택 목록이 보이면 Enter를 누르세요.",
+      "Open commands with / and complete with Tab. Only unique prefixes run. Use arrows to edit a typo or type to replace it. Press Enter once the picker shows your choice.",
+    ),
+    "",
     `## ${t("예시", "Examples")}`,
     ...examples.map(([usage, ko, en]) => `- \x60${usage}\x60  ${t(ko, en)}`),
   ];
@@ -221,8 +235,8 @@ export function help(t: Translate): Page {
         "Ctrl+T switches side chats. Ctrl+- or Ctrl+_ undoes an edit. Esc twice or Ctrl+C clears text; ↑ recalls it.",
       ),
       t(
-        "Ctrl+K는 빈 입력란에서 명령을 열고, 글이 있으면 줄 끝까지 지웁니다. Ctrl+D는 본 대화 초안을 저장하고 종료합니다.",
-        "Ctrl+K opens commands on an empty line or deletes to the end of the line. Ctrl+D saves the main draft and exits.",
+        "줄바꿈: Shift+Enter, Option+Enter 또는 Ctrl+J. Ctrl+K로 줄 끝까지 지우고 Ctrl+Y로 복원합니다.",
+        "New line: Shift+Enter, Option+Enter or Ctrl+J. Ctrl+K cuts to the line end. Ctrl+Y restores it.",
       ),
       t(
         "일상 대화는 그대로 입력하세요. /open 1 로 인용한 노트를 편집기에서 엽니다.",

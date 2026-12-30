@@ -59,8 +59,13 @@ async function launch(t: TestContext, { root, env }: Environment, args: string[]
   }
   const send = (value: string) => assert.ok(pty.write(value).ok);
   const enter = async (value: string) => {
+    // Before the composer starts raw mode the tty translates CR to LF (Ctrl+J).
+    if (!bytes.includes("\x1b[?1049h")) await see(/│ › /);
+    const masked = screen.snapshot().visibleGrid.some((line) => line.includes("Hidden input"));
     send(`\x1b[200~${value}\x1b[201~`);
-    await wait(75);
+    await see(
+      masked ? /› \*+/ : new RegExp(`│ › ${value.slice(0, 8).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
+    );
     send("\r");
   };
   return {
@@ -375,7 +380,7 @@ else {console.error("PRIVATE_DIAGNOSTIC"); console.log(JSON.stringify({outcome:"
   await term.enter("/ask retrieval");
   await term.see(/Retrieved evidence/);
   await term.enter("/history");
-  const history = await term.see(/Recent tasks/);
+  const history = await term.see(/Recent conversations/);
   assert.doesNotMatch(history, /PRIVATE_BROWSER_RESULT|이 페이지|ses_42/);
   assert.equal(f.requests.length, 1);
   assert.doesNotMatch(JSON.stringify(f.requests), /PRIVATE_BROWSER_RESULT|이 페이지|ses_42/);
@@ -687,7 +692,7 @@ test("Continue, picker and ID reopen editable questions with no automatic model 
   await last.close();
 
   const picker = await launch(t, f, ["--resume", ...options], 52, 22);
-  const view = await picker.see(/Recent tasks[\s\S]*› \[1\][\s\S]*Enter edit/);
+  const view = await picker.see(/Recent conversations[\s\S]*› \[1\][\s\S]*Enter edit/);
   assert.doesNotMatch(view, /completed|tokens/);
   picker.send("\x1b[B");
   await picker.see(/› \[2\] {2}retrieval first/);
@@ -711,12 +716,12 @@ test("Continue, picker and ID reopen editable questions with no automatic model 
 test("An empty task picker and a missing ID stay in the current folder", async (t) => {
   const f = await fixture(t);
   const picker = await launch(t, f, ["-r"]);
-  await picker.see(/No tasks yet/);
+  await picker.see(/No conversations yet/);
   picker.send("\x1b");
   await picker.see(/Ataraxia/);
   await picker.close();
   const unknown = await launch(t, f, ["--resume=absent"]);
-  await unknown.see(/No matching task in this folder/);
+  await unknown.see(/No matching conversation in this folder/);
   await unknown.close();
 });
 
@@ -771,8 +776,8 @@ test("Slash login, model selection, chat, citations and reopening the same sessi
   await term.enter("/new");
   const fresh = await term.see(/Ataraxia[\s\S]*Type your message/);
   assert.doesNotMatch(fresh, /Learning|만나서/);
-  term.send("\x12");
-  await term.see(/Resume session[\s\S]*안녕/);
+  term.send("\x12안녕\r");
+  await term.see(/Resume session[\s\S]*› 안녕[\s\S]*안녕/);
   term.send("\r");
   await term.see(/uses spaced intervals/);
   assert.equal(f.requests.length, 4);
@@ -1171,7 +1176,7 @@ test("Without a new choice a pending question shows and keeps its own level acro
   f.behavior.onStart = started.resolve;
   f.behavior.mode = "stall";
   await next.enter("/resume");
-  await started.promise;
+  await requestStarted(started.promise, "/resume");
   await next.see(/Thinking[\s\S]*Queue a message/);
   assert.match(await next.see(/Queue a message/), /◢ reasoner +· +high/);
   next.send("\x1b");
@@ -1266,13 +1271,26 @@ async function use(term: Terminal, model: string, shown: string) {
   await term.enter(`/model fixture/${model}`);
   await term.see(on(model, shown));
 }
+async function requestStarted(started: Promise<void>, action: string) {
+  const deadline = AbortSignal.timeout(9500);
+  const timeout = Promise.withResolvers<never>();
+  const fail = () =>
+    timeout.reject(new assert.AssertionError({ message: `${action}: model request did not start` }));
+  deadline.addEventListener("abort", fail, { once: true });
+  try {
+    await Promise.race([started, timeout.promise]);
+  } finally {
+    deadline.removeEventListener("abort", fail);
+  }
+}
+
 // Sends again without answering yet, and returns the screen while the question is being answered.
 async function answering(f: Awaited<ReturnType<typeof reasoning>>, term: Terminal, send: () => unknown) {
   const started = Promise.withResolvers<void>();
   f.behavior.onStart = started.resolve;
   f.behavior.mode = "stall";
   await send();
-  await started.promise;
+  await requestStarted(started.promise, "answering");
   const shown = await term.see(/Thinking[\s\S]*Queue a message/);
   f.behavior.onStart = () => {};
   f.behavior.mode = "answer";

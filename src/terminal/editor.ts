@@ -1,11 +1,66 @@
 import {
   CombinedAutocompleteProvider,
   Editor,
+  getKeybindings,
+  Key,
+  matchesKey,
   type SelectListTheme,
   type SlashCommand,
-  type TuiAltScreen,
+  TuiAltScreen,
 } from "@earendil-works/pi-tui";
 import type { Colors } from "./design.ts";
+
+// This pi-tui emits mid-run markers only when it splits out a cursor glyph.
+// The outer hardware renderer strips that glyph's inverse styling at the marker.
+export class ChatScreen extends TuiAltScreen {
+  private marking = false;
+
+  override getShowHardwareCursor() {
+    return !this.marking && super.getShowHardwareCursor();
+  }
+
+  draft(editor: Editor, width: number) {
+    this.marking = true;
+    try {
+      return editor.render(width);
+    } finally {
+      this.marking = false;
+    }
+  }
+
+  suspend() {
+    if (process.platform === "win32") return false;
+    this.stop({ preserveScreen: true });
+    try {
+      // Self-delivery returns on continuation, or immediately for an orphan
+      // process group. Don't signal the shell or wait for a missing SIGCONT.
+      process.kill(process.pid, "SIGTSTP");
+      return true;
+    } finally {
+      this.start();
+      this.requestRender(true);
+    }
+  }
+}
+
+// The alternate screen handles viewport bindings before the focused component.
+export function viewportKeys() {
+  const bindings = getKeybindings();
+  const saved = bindings.getUserBindings();
+  bindings.setUserBindings({
+    ...saved,
+    "tui.altScreen.top": "ctrl+home",
+    "tui.altScreen.bottom": "ctrl+end",
+  });
+  return () => bindings.setUserBindings(saved);
+}
+
+export function edit(editor: Editor, data: string) {
+  const undo = matchesKey(data, Key.ctrl("_")) || matchesKey(data, Key.ctrlShift("-"));
+  if (undo) return editor.handleInput("\x1b[45;5u");
+  // Legacy LF matches both Enter and Ctrl+J. Use unambiguous Shift+Enter.
+  editor.handleInput(data === "\n" ? "\x1b[13;2u" : data);
+}
 
 // Senpi's StdinBuffer assembles paste frames. Observe only marker timing before
 // it does so: a completed editor event alone cannot reveal a stalled paste.
@@ -33,15 +88,33 @@ export function pasteGuard() {
       input = input.slice(index + marker.length);
     }
   }
-  function accepts(event: string) {
-    if (!event.startsWith(start)) return true;
-    return (
-      !expired.shift() &&
-      event.endsWith(end) &&
-      Buffer.byteLength(event) <= 1024 * 1024 + start.length + end.length
-    );
+  function decode(event: string, draft?: string) {
+    if (!event.startsWith(start)) return event;
+    const framed = expired.shift();
+    if (
+      framed ||
+      !event.endsWith(end) ||
+      Buffer.byteLength(event) > 1024 * 1024 + start.length + end.length
+    )
+      return;
+    // StdinBuffer also wraps unframed CR bursts as paste. Split only a
+    // picker opener and its filter, never a message, argument or real paste.
+    if (framed === undefined && draft !== undefined) {
+      const body = event.slice(start.length, -end.length);
+      if (["\x0c", "\x12", "\x10"].includes(body.charAt(0)) && !body.includes("\n"))
+        return Array.from(body);
+      const cr = body.indexOf("\r");
+      if (
+        cr >= 0 &&
+        /^[^\r\n]*\r[^\r\n]*\r?$/.test(body) &&
+        /^\/(?:login|model|sessions|thinking|project|prompts)$/i.test(draft + body.slice(0, cr)) &&
+        (!draft || cr === 0)
+      )
+        return Array.from(body);
+    }
+    return event;
   }
-  return { observe, accepts };
+  return { observe, decode };
 }
 
 export function composerInput(

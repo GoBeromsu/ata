@@ -45,6 +45,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
     if (choices && filter) input.setValue(filter);
     const cancel = () => reject(new DOMException("Cancelled", "AbortError"));
     let list: SelectList | undefined;
+    let shown: string | undefined;
     let current = 8;
     function update() {
       if (!choices) return;
@@ -76,6 +77,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
         const tips = save
           ? t("Ctrl+S 기본 폴더와 모델로 저장", "Ctrl+S set default folder and model")
           : "";
+        shown = list?.getSelectedItem()?.value;
         return [
           ...wrapTextWithAnsi(p.ink.bold(redact(title)), w),
           ...(fixed ? [] : input.render(w)),
@@ -90,11 +92,12 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
       },
       handleInput(data) {
         if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) return cancel();
+        if (data === "\n") return;
         if (list && choices) {
           const pin = Boolean(save && matchesKey(data, Key.ctrl("s")));
           if (pin || matchesKey(data, Key.enter)) {
             const item = list.getSelectedItem();
-            if (item) finish({ value: item.value, save: pin });
+            if (item && item.value === shown) finish({ value: item.value, save: pin });
             return;
           }
           if ([Key.up, Key.down, Key.pageUp, Key.pageDown].some((key) => matchesKey(data, key)))
