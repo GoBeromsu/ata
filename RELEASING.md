@@ -46,7 +46,7 @@ npm run release -- 0.6.0
 
 The script needs at least one change note. It checks the newest push CI run for `origin/main` and stops unless it succeeded, showing the run URL and why. It bumps both manifests, folds the notes into `CHANGELOG.md`, runs `npm run verify`, commits, tags, pushes `main` and the tag atomically, and follows the run until the release is public. If `vX.Y.Z` is already on origin and is the newest stable tag, the same command follows its release instead and needs no clean tree.
 
-If anything interrupts the command, run it again; never delete a tag to retry. A rejected push leaves nothing public: the script prints the `git tag -d`, `git fetch` and `git reset --keep` commands to undo the local commit and tag, then asks you to run the same command again.
+If anything interrupts the command, run it again; never delete a tag to retry. Ctrl-C before the commit restores the files. If the process was killed instead, first run `git restore package.json npm-shrinkwrap.json CHANGELOG.md changelog.d`. A rejected push leaves nothing public: the script prints the `git tag -d`, `git fetch` and `git reset --keep` commands to undo the local commit and tag, then asks you to run the same command again.
 
 Exit codes:
 
