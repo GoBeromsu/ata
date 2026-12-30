@@ -155,3 +155,25 @@ test("workflow actions are pinned and write access never meets repository code",
     "ci.yml publish": ["contents"],
   });
 });
+
+test("the four Senpi packages stay on one version", () => {
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const names = [
+    "@code-yeongyu/senpi",
+    "@earendil-works/pi-ai",
+    "@earendil-works/pi-tui",
+    "@earendil-works/pi-pty",
+  ];
+  const installed = { ...manifest.dependencies, ...manifest.devDependencies };
+  // Aliases read npm:<name>@<version>, so the version follows the last @.
+  const versions = names.map((name) => {
+    const spec = installed[name];
+    assert.equal(typeof spec, "string", `${name} is missing from package.json`);
+    return spec.slice(spec.lastIndexOf("@") + 1);
+  });
+  assert.equal(
+    new Set(versions).size,
+    1,
+    `Packages disagree: ${names.map((name, i) => `${name}@${versions[i]}`).join(", ")}`,
+  );
+});
