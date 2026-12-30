@@ -55,6 +55,7 @@ import type { Answer, Job } from "../tasks.ts";
 import { passage, readNote } from "../vault.ts";
 import { type Panel, prompt, signIn } from "./choose.ts";
 import { clipped, cover, ends, hud, margin, palette, spaces, type Translate } from "./design.ts";
+import { type Draft, saveDraft, takeDraft } from "./drafts.ts";
 import { composerInput, pasteGuard } from "./editor.ts";
 import {
   type Desk,
@@ -235,6 +236,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     stream?: string;
     progress?: string;
     queued?: string;
+    cleared?: string;
     notice?: string;
     expanded?: boolean;
     stop?: AbortController;
@@ -270,7 +272,20 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let current: Promise<void> | undefined;
   const done = Promise.withResolvers<void>();
   let exiting = false;
+  let armed: { text: string; time: number; timer: NodeJS.Timeout } | undefined;
   const refresh = () => ui.requestRender();
+  function disarm() {
+    clearTimeout(armed?.timer);
+    armed = undefined;
+  }
+  function clearComposer() {
+    const text = room.editor.getExpandedText();
+    room.editor.addToHistory(text);
+    room.cleared = text;
+    room.editor.setText("");
+    disarm();
+    refresh();
+  }
   const main = box((w) => {
     if (pendingQuestion) return show({ title: pendingQuestion }, w, color, t);
     if (page) return show(page, w, color, t);
@@ -340,7 +355,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
     navigate(undefined, false);
   }
   function exit() {
+    if (exiting) return;
     exiting = true;
+    disarm();
     watching?.stop.abort();
     busy?.abort();
     thread.stop?.abort();
@@ -386,13 +403,18 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return fit(t("1 ↵ 열기   ^O 상세", "1 ↵ open   ^O details"), "1 ↵  ^O", "1 ↵");
     if (page?.select?.length) return fit(t("1 ↵ 열기", "1 ↵ open"), "1 ↵");
     if (page?.tasks) return fit(t("^O 상세", "^O details"), "^O");
-    if (room.stop) return fit("/btw");
-    if (room === side) return fit("Esc  ↩", "Esc");
+    if (room.stop) return fit("Ctrl+T /btw", "/btw");
+    if (room === side) return fit("Ctrl+T  ↩", "Esc");
     if (options.local) return fit("/ commands", "/");
     if (!scope.config.model)
       return fit(ws ? "/login   /model   /search" : "/login   /init", "/login", "/");
-    const actions = reasoning ? "⇧Tab think" : "/btw";
-    return fit(`${actions}   ^L model   ^R sessions   /`, "^L model   ^R sessions", "^L  ^R", "/");
+    const actions = reasoning ? "⇧Tab think   " : "";
+    return fit(
+      `${actions}Ctrl+T /btw   ^L model   ^R sessions   /`,
+      "Ctrl+T /btw   ^L  ^R",
+      "Ctrl+T /btw",
+      "/",
+    );
   }
 
   const composer: Component = {
@@ -431,6 +453,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const last =
         recent && model === `${recent.reply.provider}/${recent.reply.model}` ? recent : undefined;
       const status =
+        (armed && t("Esc를 한 번 더 누르면 지웁니다", "Press Esc again to clear")) ||
         message ||
         room.notice ||
         (outside
@@ -463,9 +486,15 @@ export async function terminal(options: Options, signal: AbortSignal) {
         : menu.length
           ? [t("Tab 완성   Esc 닫기", "Tab complete   Esc close"), "Tab  Esc", "Esc"]
           : room === side
-            ? [thread.stop ? "BTW  ·  main working" : "BTW  ·  Esc return", "BTW  Esc", "BTW"]
+            ? [
+                thread.stop
+                  ? t("BTW  ·  본 대화 응답 중", "BTW  ·  main working")
+                  : t("BTW  ·  Ctrl+T 복귀", "BTW  ·  Ctrl+T return"),
+                "BTW  Ctrl+T",
+                "BTW",
+              ]
             : side?.deferred
-              ? [t("BTW · Ctrl+_ 로 돌아가기", "BTW · Ctrl+_ to return"), "BTW"]
+              ? [t("BTW · Ctrl+T 로 돌아가기", "BTW · Ctrl+T to return"), "BTW"]
               : undefined;
       const folder = [projectName(), ws && basename(ws.vault).normalize("NFC")]
         .flatMap((name) => (name ? [redact(name).replace(/\s+/g, " ")] : []))
@@ -515,6 +544,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     },
     handleInput(data) {
       if (!paste.accepts(data)) return;
+      const isEscape = matchesKey(data, Key.escape);
+      if (!isEscape) disarm();
       if (matchesKey(data, Key.ctrl("d"))) return exit();
       if (loginLink && busy && (matchesKey(data, Key.ctrl("b")) || matchesKey(data, Key.ctrl("y")))) {
         const url = loginLink;
@@ -549,18 +580,17 @@ export async function terminal(options: Options, signal: AbortSignal) {
         return refresh();
       }
       if (!busy && !answers) {
-        if (matchesKey(data, Key.ctrl("_")) || data === "\x1f") return asideChat();
+        if (matchesKey(data, Key.ctrl("t"))) return asideChat();
         if (!thread.stop && !side?.stop && room !== side) {
           if (matchesKey(data, Key.ctrl("l"))) return run("/model");
           if (matchesKey(data, Key.ctrl("r"))) return run("/sessions");
           if (matchesKey(data, Key.shift("tab"))) return run("/thinking");
         }
-        if ((matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) && room.stop) {
-          if (room.editor.isShowingAutocomplete()) {
-            room.editor.handleInput(data);
-            room.editor.setText("");
-            return refresh();
-          }
+        if (
+          room.stop &&
+          ((isEscape && !room.editor.isShowingAutocomplete()) ||
+            (matchesKey(data, Key.ctrl("c")) && !room.editor.getText()))
+        ) {
           message = "";
           room.stop.abort();
           return refresh();
@@ -568,10 +598,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       }
       if (matchesKey(data, Key.ctrl("c"))) {
         if (busy) return busy.abort();
-        if (room.editor.getText()) {
-          room.editor.setText("");
-          return refresh();
-        }
+        if (room.editor.getText()) return clearComposer();
         return exit();
       }
       if (busy) {
@@ -587,12 +614,22 @@ export async function terminal(options: Options, signal: AbortSignal) {
         return refresh();
       }
       if (!answers && matchesKey(data, Key.ctrl("o"))) return details();
-      if (matchesKey(data, Key.escape)) {
+      if (isEscape) {
         if (room.editor.isShowingAutocomplete()) {
           room.editor.handleInput(data);
-          room.editor.setText("");
         } else if (room.editor.getText()) {
-          room.editor.setText("");
+          const text = room.editor.getText();
+          const time = Date.now();
+          if (armed?.text === text && time - armed.time < 800) return clearComposer();
+          disarm();
+          armed = {
+            text,
+            time,
+            timer: setTimeout(() => {
+              disarm();
+              if (!exiting) refresh();
+            }, 800).unref(),
+          };
         } else if (room === side) return changeRoom(thread);
         else if (room.notice) room.notice = "";
         else if (message) message = "";
@@ -609,24 +646,52 @@ export async function terminal(options: Options, signal: AbortSignal) {
         navigate(help(t));
         return;
       }
-      if (!answers && matchesKey(data, Key.ctrl("k"))) {
+      if (!answers && !room.editor.getText() && matchesKey(data, Key.ctrl("k"))) {
         room.editor.setText("/");
         room.editor.openAutocomplete();
         return refresh();
       }
       message = "";
-      room.editor.handleInput(data);
+      // Kitty may report underscore as Shift+minus; legacy terminals share 0x1f.
+      const undo = matchesKey(data, Key.ctrl("_")) || matchesKey(data, Key.ctrlShift("-"));
+      room.editor.handleInput(undo ? "\x1b[45;5u" : data);
       refresh();
     },
   };
 
-  function reset(chat: Chat = { turns: [] }, editor = makeEditor()) {
-    thread = { chat, editor };
+  function closeSide() {
+    if (side) thread.editor.addToHistory(side.editor.getExpandedText());
     side = undefined;
     room = thread;
+  }
+
+  function reset(chat: Chat = { turns: [] }, editor = thread.editor, saved?: Draft) {
+    const carried = thread.editor.getExpandedText() || thread.cleared;
+    thread = { chat, editor };
+    closeSide();
+    if (editor.getText() && (saved || chat.pending)) editor.setText("");
+    const pending = chat.pending && !options.local ? pendingTurn(chat) : undefined;
+    if (pending && needsRecovery(pending)) restoreText(thread, pending.query);
+    if (saved?.text) restoreText(thread, saved.text);
+    if (saved?.queued) restoreText(thread, saved.queued);
+    if (carried) restoreText(thread, carried);
+    if (unsent) restoreText(thread, unsent);
     unsent = "";
     retry = undefined;
     home();
+  }
+
+  async function restoreDraft(chat: Chat, editor = thread.editor) {
+    let saved: Draft | undefined;
+    let warning: string | undefined;
+    try {
+      saved = await takeDraft(scope, chat.id);
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      warning = t("초안을 복원하지 못했습니다.", "Could not restore a draft.");
+    }
+    reset(chat, editor, saved);
+    thread.notice = warning;
   }
 
   async function selectProject(name?: string) {
@@ -642,7 +707,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     // Text read under the previous project must not reach the next one.
     composed = undefined;
-    reset();
+    await restoreDraft({ turns: [] }, makeEditor());
     message = now
       ? t(`프로젝트 ${now} · 새 대화를 시작합니다.`, `Project ${now} · new chat`)
       : t("프로젝트 없음 · 새 대화를 시작합니다.", "No project · new chat");
@@ -652,8 +717,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   async function reopen(s: AbortSignal) {
     if (!ws) return;
     adopt(await openKnowledge(ws, { project: projectName() }));
-    side = undefined;
-    room = thread;
+    closeSide();
     const { id } = thread.chat;
     if (!id) return;
     const { restoreChat } = await import("../chat.ts");
@@ -771,11 +835,14 @@ export async function terminal(options: Options, signal: AbortSignal) {
     };
   }
 
-  function restoreText(target: Room, text: string) {
-    if (target.editor.getText()) {
+  function restoreText(target: Room, text: string, priority = false) {
+    const editing = target.editor.getExpandedText();
+    if (editing === text) return false;
+    if (editing && !priority) {
       target.editor.addToHistory(text);
       return false;
     }
+    if (editing) target.editor.addToHistory(editing);
     target.editor.setText(text);
     return true;
   }
@@ -856,7 +923,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (action === "notice") return;
     target.deferred = () => {
       if (action === "fresh") {
-        if (!restored) return;
+        if (!restored || target.editor.getExpandedText() !== question) return;
         target.editor.setText("");
         return talk(question, target, { recovery, automatic: true });
       }
@@ -901,11 +968,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
             s.throwIfAborted();
           }
           target.deferred = () => {
-            if (restored) target.editor.setText("");
+            if (restored && target.editor.getExpandedText() === question) target.editor.setText("");
             if (value === "continue") return resumeQuestion(target, recovery, true);
             // The stopped reply may already have returned its queue to editor history.
-            const editing = target === side ? target.editor.getText() : "";
-            reset({ turns: [] }, thread.editor);
+            const editing = target === side ? target.editor.getExpandedText() : "";
+            reset();
             if (editing) restoreText(room, editing);
             talk(question, room, { recovery, automatic: true });
           };
@@ -1020,7 +1087,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         target.stop = undefined;
         target.done = undefined;
         const next = target.queued;
-        target.queued = undefined;
+        if (!exiting) target.queued = undefined;
         if (!exiting && next) {
           if (ok) talk(next, target);
           else restoreText(target, next);
@@ -1046,7 +1113,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return;
     }
     if (room === thread && question && side?.deferred) {
-      thread.editor.setText(`/btw ${question}`);
+      restoreText(thread, `/btw ${question}`);
       return changeRoom(side);
     }
     if (!side || (room === thread && question && !side.stop))
@@ -1142,12 +1209,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
       () => undefined,
       (error: unknown) => localized(explain(error), t),
     );
-    if (pick.value !== scope.config.model) side = undefined;
+    if (pick.value !== scope.config.model) closeSide();
     scope.config.model = pick.value;
     if (pick.value !== current) thinking = undefined;
     home();
-    if (unsent && !room.editor.getText()) {
-      room.editor.setText(unsent);
+    if (unsent) {
+      restoreText(room, unsent);
       unsent = "";
     }
     if (unsaved)
@@ -1182,7 +1249,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       pending.model === scope.config.model &&
       pending.failureCode !== "model_not_found"
     ) {
-      room.editor.setText(pending.query);
+      restoreText(room, pending.query);
     }
     if (recoveryFor(room, normalizeQuestion(room.editor.getText()))) {
       room.notice = "";
@@ -1227,13 +1294,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         explicit && explicit.split("/")[0] === chat.model.split("/")[0] ? explicit : chat.model;
       thinking = scope.config.model === chat.model ? chat.turns.at(-1)?.thinking : undefined;
     }
-    reset(chat);
-    if (chat.pending && !options.local) {
-      const pending = pendingTurn(chat);
-      if (needsRecovery(pending)) {
-        room.editor.setText(pending.query);
-      }
-    }
+    await restoreDraft(chat);
     if (!scope.config.model)
       message = t(
         "대화를 계속하려면 /model 에서 모델을 고르세요.",
@@ -1245,6 +1306,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const value = text.trim();
     room.notice = "";
     message = "";
+    if (!/^\/(?:new|clear|project|init|model|sessions?|resume|quit|exit)\b/i.test(value))
+      room.cleared = undefined;
     if (answers) return run(text);
     if (/^\/(btw|side)(?:\s|$)/i.test(value)) return asideChat(value.replace(/^\/\S+\s*/, ""));
     if (room === side && /^\/(back|main|close)$/.test(value)) return changeRoom(thread);
@@ -1260,12 +1323,16 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (room !== side) room.editor.addToHistory(redact(value));
       return talk(value);
     }
+    if (/^\/(?:quit|exit)$/i.test(value)) {
+      if (room.cleared) restoreText(room, room.cleared);
+      return exit();
+    }
     if (thread.stop || side?.stop) {
       message = t("응답을 기다리거나 Esc 로 중단하세요.", "Wait for the reply or press Esc to cancel.");
-      room.editor.setText(text);
+      restoreText(room, text);
       return refresh();
     }
-    if (room === side && !/^\/(quit|exit|help|details)$/.test(value)) {
+    if (room === side && !/^\/(help|details)$/.test(value)) {
       message = saving
         ? t(
             "별도 대화는 저장하지 않습니다. Esc 로 본 대화로 돌아가세요.",
@@ -1279,7 +1346,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
 
   function editQuestion(job: Job) {
     home();
-    room.editor.setText(`/${job.mode} ${redact(job.query)}`);
+    restoreText(room, `/${job.mode} ${redact(job.query)}`, true);
   }
 
   async function previous(ws: Workspace, s: AbortSignal, which: boolean | string = true) {
@@ -1398,10 +1465,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const arg = match ? (match[2] ?? "").trim() : text;
     const definition = catalog.find((c) => c.name === cmd);
     if (definition?.requiresArguments && !arg) {
-      room.editor.setText(`/${cmd} `);
+      restoreText(room, `/${cmd} `, true);
       throw new UserError(`/${cmd} ${definition.argumentHint}`);
     }
-    if (cmd === "quit" || cmd === "exit") return exit();
     if (cmd === "help") return navigate(help(t));
     if (cmd === "home") return home();
     if (cmd === "details") return details();
@@ -1469,7 +1535,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       adopt({ ws, check() {} });
       composed = undefined;
       thinking = undefined;
-      reset();
+      await restoreDraft({ turns: [] }, makeEditor());
       watchNotes();
       return;
     }
@@ -1697,6 +1763,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
           `Project ${name} is paired with this folder · /project to change`,
         );
     }
+    if (!options.continue && !options.resume) {
+      const launchMessage = message;
+      await restoreDraft(thread.chat);
+      message = launchMessage;
+    }
     ui.start();
     process.stdin.prependListener("data", paste.observe);
     watchNotes();
@@ -1719,5 +1790,16 @@ export async function terminal(options: Options, signal: AbortSignal) {
     signal.removeEventListener("abort", exit);
     process.stdin.off("data", paste.observe);
     ui.stop();
+    const text = thread.editor.getExpandedText() || unsent;
+    if (text || thread.queued) {
+      const saved = await saveDraft(scope, thread.chat.id, { text, queued: thread.queued });
+      if (!saved)
+        process.stderr.write(
+          t(
+            "민감한 내용이 있거나 저장할 수 없어 초안 일부를 저장하지 않았습니다.\n",
+            "Draft not saved in full: sensitive text or storage unavailable.\n",
+          ),
+        );
+    }
   }
 }

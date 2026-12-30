@@ -280,7 +280,7 @@ test("A real PTY opens Korean notes, follows a citation, resizes, handles the co
   await term.see(/› \/aside[\s\S]*│ › \/asi\s/);
   term.send("\t");
   await term.see(/│ › \/aside\s/);
-  term.send("\x1b");
+  term.send("\x03");
   await term.see(/무엇을 찾을까요/);
   await term.enter("다시 읽기");
   await term.see(/다시 읽기보다/);
@@ -537,6 +537,8 @@ test("Bare launch opens ordinary Markdown with English controls and a Korean que
   term.send("/");
   await term.see(/\/login +Sign in[\s\S]*\/model[\s\S]*Tab complete/);
   term.send("\x1b");
+  await term.see(/^(?![\s\S]*Tab complete)[\s\S]*│ › \//);
+  term.send("\x03");
   await term.see(/Type your message/);
   await term.enter("안녕");
   const welcome = await term.see(/안녕하세요[\s\S]*\/login/);
@@ -561,6 +563,8 @@ test("The home directory opens a quiet start screen and never an implicit vault 
   await term.see(/Choose a folder/);
   assert.ok(!(await readdir(f.root)).includes("first-run"));
   await term.enter("/init ./new notes");
+  await term.see(/new notes[\s\S]*│ › My private question/);
+  term.send("\x03");
   await term.see(/new notes[\s\S]*Type your message/);
   await term.close();
   assert.deepEqual(await readdir(join(f.root, "new notes")), []);
@@ -678,7 +682,7 @@ test("Continue, picker and ID reopen editable questions with no automatic model 
   const last = await launch(t, f, ["-c", ...options]);
   await last.see(/› \/ask \/note Hidden/);
   assert.equal(f.requests.length, 0);
-  last.send("\x1b");
+  last.send("\x03");
   await last.see(/Type your message/);
   await last.close();
 
@@ -830,7 +834,7 @@ test("A live main turn can be sidelined, resumed and cancelled without leaking /
   await term.see(/Retry worked[\s\S]*Type your message/);
   assert.equal(f.requests.length, 5);
   assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /Side |Second aside/);
-  term.send("\x1f");
+  term.send("\x14");
   await term.see(/Second aside[\s\S]*Ask on the side/);
   term.send("\x1b");
   await term.see(/Retry worked[\s\S]*Type your message/);
@@ -870,7 +874,7 @@ test("Switching conversations preserves unsent text and separates editor histori
   await term.see(/Choose a model/);
   term.send("\x1b");
   await term.see(/Draft for the main/);
-  term.send("\x1f");
+  term.send("\x14");
   const side = await term.see(/Ask on the side/);
   assert.doesNotMatch(side, /Draft for the main|Main history/);
   term.send("\x1b[A");
@@ -878,12 +882,12 @@ test("Switching conversations preserves unsent text and separates editor histori
   term.send("Side draft");
   const typed = await term.see(/Side draft/);
   assert.doesNotMatch(typed, /Main history/);
-  term.send("\x1f");
+  term.send("\x14");
   const main = await term.see(/Draft for the main/);
   assert.doesNotMatch(main, /Side draft/);
-  term.send("\x1f");
+  term.send("\x14");
   await term.see(/Side draft/);
-  term.send("\x1f");
+  term.send("\x14");
   await term.see(/Draft for the main/);
   assert.equal(f.requests.length, 1);
   await term.close();

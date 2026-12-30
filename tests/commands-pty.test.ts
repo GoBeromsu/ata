@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { watch } from "node:fs";
-import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { type TestContext, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { TerminalScreen, TerminalSession } from "@earendil-works/pi-pty";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { restoreChat, sessions } from "../src/chat.ts";
+import { normalizeQuestion, restoreChat, sessions } from "../src/chat.ts";
 import { createProject, editProject, loadProject } from "../src/commands.ts";
 import type { Workspace } from "../src/config.ts";
 import { palette } from "../src/terminal/design.ts";
@@ -111,6 +111,10 @@ async function launch(t: TestContext, { root, env }: Environment, args: string[]
   return {
     see,
     send,
+    signal(name: NodeJS.Signals) {
+      assert.ok(pty.pid);
+      process.kill(pty.pid, name);
+    },
     bytes: () => bytes,
     // Paste, wait until the composer shows the text, then press Enter.
     async enter(value: string) {
@@ -170,6 +174,362 @@ const ready = /메시지를 입력하세요/;
 const done = (pattern: RegExp, prompt = ready) =>
   new RegExp(`${pattern.source}[\\s\\S]*${prompt.source}`);
 const asking = /→ 취소[\s\S]*Enter 확인/;
+
+const chatArgs = ["--model", "fixture/fixture"];
+const empty = /Type your message/;
+const up = "\x1b[A";
+const draftText = /│ › Harbor draft/;
+
+test("Composer: NFC after removing invisible separators", () => {
+  assert.equal(normalizeQuestion("ᄀ\u200bᅡ"), "가");
+});
+
+test("Composer: Esc closes completion, expires after 800ms and clears once into history", async (t) => {
+  const f = await provider(t);
+  const clock = join(f.root, "clock.mjs");
+  await writeFile(
+    clock,
+    `import {existsSync} from "node:fs";
+    const start = Date.now(); Date.now = () => start + (existsSync("advance") ? 801 : 0);`,
+  );
+  const term = await launch(t, f, chatArgs, { node: ["--import", clock] });
+  await term.see(empty);
+  term.send("\x0b");
+  await term.see(/Tab complete/);
+  term.send("\x1b");
+  await term.see(/^(?![\s\S]*Tab complete)[\s\S]*│ › \//);
+  term.send("\x03");
+  await term.see(empty);
+  term.send("Harbor draft");
+  await term.see(draftText);
+  term.send("\x1b");
+  await term.see(/Press Esc again to clear[\s\S]*│ › Harbor draft/);
+  await writeFile(join(f.root, "advance"), "");
+  term.send("\x1b[27u\x1b[116;5u");
+  await term.see(/Ask on the side/);
+  term.send("\x14");
+  await term.see(draftText);
+  term.send("\x1b");
+  await term.see(/Press Esc again to clear/);
+  term.send("\x1b");
+  await term.see(empty);
+  term.send(up);
+  await term.see(draftText);
+  term.send("\x03");
+  await term.see(empty);
+  term.send(up);
+  await term.see(draftText);
+  term.send(up);
+  await term.see(/│ › \//);
+  term.send("\x03");
+  await term.see(empty);
+  term.send("\x03");
+  assert.equal(await term.exitCode(), 0);
+  assert.equal(f.requests.length, 0);
+});
+
+for (const key of ["\x1f", "\x1b[45;5u", "\x1b[95;5u", "\x1b[45;6u"])
+  test(`Composer: Ctrl+K deletes the suffix and undo restores it (${JSON.stringify(key)})`, async (t) => {
+    const f = await provider(t);
+    const term = await launch(t, f, chatArgs);
+    await term.see(empty);
+    term.send("Harbor draft");
+    await term.see(draftText);
+    term.send("\x1b[D\x0b");
+    await term.see(/│ › Harbor draf +│/);
+    term.send(key);
+    await term.see(draftText);
+    await term.close();
+    assert.equal(f.requests.length, 0);
+  });
+
+for (const command of ["/new", "/init Second", "/project alpha"]) {
+  test(`Composer: ${command} carries cleared input`, async (t) => {
+    const f = await provider(t);
+    if (command.startsWith("/project")) {
+      await mkdir(join(f.ws.vault, "Work"));
+      await createProject(f.ws, "alpha", ["Work"]);
+    }
+    const term = await launch(t, f, chatArgs);
+    await term.see(empty);
+    term.send("Harbor draft");
+    await term.see(draftText);
+    term.send("\x03");
+    await term.see(empty);
+    await term.enter(command);
+    const shown = await term.see(draftText);
+    if (command.startsWith("/init")) assert.match(shown, /Second/);
+    if (command.startsWith("/project")) assert.match(shown, /alpha · vault/);
+    await term.close();
+    assert.equal(f.requests.length, 0);
+  });
+}
+
+test("Composer: provider switch carries main input and moves side text to history", async (t) => {
+  const f = await provider(t);
+  const path = join(f.env.SENPI_CODING_AGENT_DIR, "models.json");
+  const { providers } = JSON.parse(await readFile(path, "utf8"));
+  const other = { ...providers.fixture, apiKey: "synthetic", models: [{ id: "second" }] };
+  await writeFile(path, JSON.stringify({ providers: { ...providers, other } }));
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  f.behavior.answer = "Harbor ready";
+  await term.enter("Earlier");
+  await term.see(/Harbor ready[\s\S]*Type your message/);
+  assert.equal(f.requests.length, 1);
+  term.send("Harbor draft\x14");
+  await term.see(/Ask on the side/);
+  term.send("Only side");
+  await term.see(/│ › Only side/);
+  term.send("\x14");
+  await term.see(draftText);
+  term.send("\x0c");
+  await term.see(/Choose a model/);
+  term.send("second");
+  await term.see(/→ second/);
+  term.send("\r");
+  await term.see(/Switch provider/);
+  await term.accept("Start a new chat");
+  await term.see(/◢ second[\s\S]*│ › Harbor draft/);
+  term.send(`\x01${up}`);
+  await term.see(/│ › Only side/);
+  await term.close();
+  assert.equal(f.requests.length, 1);
+});
+
+test("Composer: same-provider model change closes the side draft into main history", async (t) => {
+  const f = await provider(t, { alternate: true });
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  term.send("\x14");
+  await term.see(/Ask on the side/);
+  term.send("Only side");
+  await term.see(/│ › Only side/);
+  term.send("\x14");
+  await term.see(empty);
+  await term.enter("/model fixture/alternate");
+  await term.see(/◢ alternate[\s\S]*Type your message/);
+  term.send(up);
+  await term.see(/│ › Only side/);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Composer: reopening a session without a saved draft carries the live editor", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "Earlier reply";
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("Earlier turn");
+  await term.see(/Earlier reply[\s\S]*Type your message/);
+  await term.enter("/new");
+  await term.see(/Ataraxia[\s\S]*Type your message/);
+  term.send("Harbor draft");
+  await term.see(draftText);
+  term.send("\x12");
+  await term.see(/Resume session/);
+  term.send("\r");
+  await term.see(/Earlier reply[\s\S]*│ › Harbor draft/);
+  await term.close();
+  assert.equal(f.requests.length, 1);
+});
+
+for (const action of ["Ctrl+D", "/quit", "SIGTERM", "SIGHUP"] as const)
+  test(`Composer: ${action} restores one private folder draft without sending`, async (t) => {
+    const f = await provider(t);
+    const before = await tree(f.ws.vault);
+    const term = await launch(t, f, chatArgs);
+    await term.see(empty);
+    term.send("Harbor draft");
+    await term.see(draftText);
+    if (action === "/quit") {
+      term.send("\x03");
+      await term.see(empty);
+      await term.enter(action);
+    } else if (action === "Ctrl+D") term.send("\x04");
+    else term.signal(action);
+    assert.equal(await term.exitCode(), 0);
+    const folder = join(f.ws.state, "composer");
+    const files = await readdir(folder);
+    assert.equal(files.length, 1);
+    assert.equal((await stat(folder)).mode & 0o777, 0o700);
+    assert.equal((await stat(join(folder, files.join()))).mode & 0o777, 0o600);
+    assert.deepEqual(await tree(f.ws.vault), before);
+    const next = await launch(t, f, chatArgs);
+    await next.see(draftText);
+    assert.deepEqual(await readdir(folder), []);
+    await next.close();
+    assert.equal(f.requests.length, 0);
+  });
+
+test("Composer: two terminals restore separate drafts; side text stays private", async (t) => {
+  const f = await provider(t);
+  const start = () => launch(t, f, chatArgs);
+  const a = await start(),
+    b = await start();
+  await Promise.all([a.see(empty), b.see(empty)]);
+  a.send("First draft");
+  b.send("Second draft");
+  await Promise.all([a.see(/First draft/), b.see(/Second draft/)]);
+  b.send("\x14");
+  await b.see(/Ask on the side/);
+  b.send("Private side");
+  await b.see(/Private side/);
+  await Promise.all([a.close(), b.close()]);
+  const folder = join(f.ws.state, "composer");
+  const files = await readdir(folder);
+  assert.equal(files.length, 2);
+  for (const name of files)
+    assert.doesNotMatch(await readFile(join(folder, name), "utf8"), /Private side/);
+  const [c, d] = await Promise.all([start(), start()]);
+  const restored = await Promise.all(
+    [c, d].map(
+      async (term) => (await term.see(/│ › (First|Second) draft/)).match(/│ › (\w+) draft/)?.[1],
+    ),
+  );
+  assert.deepEqual(restored.sort(), ["First", "Second"]);
+  await Promise.all([c.close(), d.close()]);
+  assert.equal(f.requests.length, 0);
+});
+
+test("Composer: failed saves warn without leaking a credential or blocking exit", async (t) => {
+  const f = await provider(t);
+  const folder = join(f.ws.state, "composer");
+  await mkdir(folder, { mode: 0o700 });
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  term.send("password=synthetic");
+  await term.see(/password=synthetic/);
+  await term.close();
+  assert.match(term.bytes().split("\x1b[?1049l").at(-1) ?? "", /not saved/);
+  assert.deepEqual(await readdir(folder), []);
+  const other = await launch(t, f, chatArgs);
+  await other.see(empty);
+  await chmod(folder, 0o500);
+  f.cleanup.defer(() => chmod(folder, 0o700));
+  other.send("Harbor draft");
+  await other.see(draftText);
+  await other.close();
+  assert.match(other.bytes(), /not saved/);
+  assert.deepEqual(await readdir(folder), []);
+  assert.equal(f.requests.length, 0);
+});
+
+test("Composer: broken draft does not block startup or overwrite another file", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  term.send("Harbor draft");
+  await term.see(draftText);
+  await term.close();
+  const folder = join(f.ws.state, "composer");
+  const [name] = await readdir(folder);
+  assert.ok(name);
+  await writeFile(join(folder, name), "{broken");
+  const next = await launch(t, f, chatArgs);
+  await next.see(/restore[\s\S]*Type your message/);
+  await next.close();
+  assert.equal(await readFile(join(folder, name), "utf8"), "{broken");
+  assert.equal(f.requests.length, 0);
+});
+
+test("Composer: reopen restores editor ahead of queue and carried text, never into transcript", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "stall";
+  const started = Promise.withResolvers<void>();
+  f.behavior.onStart = started.resolve;
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("Running");
+  await bounded(started.promise, () => "request did not start");
+  await term.enter("Queued only");
+  await term.see(/↳ +Queued only/);
+  term.send("Harbor draft");
+  await term.see(draftText);
+  await term.close();
+  const [session] = await sessions(f.ws, AbortSignal.timeout(LIMIT));
+  assert.ok(session);
+  assert.doesNotMatch(await readFile(session.path, "utf8"), /Queued only|Harbor draft/);
+  const next = await launch(t, f, chatArgs);
+  await next.see(empty);
+  next.send("Carried only");
+  await next.see(/│ › Carried only/);
+  next.send("\x12");
+  await next.see(/Resume session/);
+  next.send("\r");
+  await next.see(draftText);
+  next.send(`\x01${up}`);
+  await next.see(/│ › Carried only/);
+  next.send(up);
+  await next.see(/│ › Queued only/);
+  await next.close();
+  assert.equal(f.requests.length, 1);
+});
+
+test("Composer: Esc stops a reply without clearing the editor", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "stall";
+  const started = Promise.withResolvers<void>();
+  f.behavior.onStart = started.resolve;
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("In flight");
+  await bounded(started.promise, () => "request did not start");
+  term.send("Harbor draft");
+  await term.see(draftText);
+  term.send("\x1b");
+  await term.see(/Cancelled[\s\S]*│ › Harbor draft/);
+  await term.close();
+  assert.equal(f.requests.length, 1);
+});
+
+test("Composer: masked sign-in never enters a saved draft or history", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("/login fixture --api-key");
+  await term.see(/Hidden input/);
+  term.send("masked-synthetic\x1b");
+  await term.see(empty);
+  term.send(`${up}Harbor draft`);
+  await term.see(/│ › Harbor draft +│/);
+  await term.close();
+  const folder = join(f.ws.state, "composer");
+  const [file] = await readdir(folder);
+  assert.ok(file);
+  assert.doesNotMatch(await readFile(join(folder, file), "utf8"), /masked-synthetic/);
+  assert.equal(f.requests.length, 0);
+});
+
+test("Composer: refused question wins over saved draft and carried input", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "expired";
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("Refused question");
+  await term.see(/Not now/);
+  await term.accept("Not now");
+  await term.see(/│ › Refused question/);
+  term.send("\x03");
+  await term.see(empty);
+  term.send("Harbor draft");
+  await term.see(draftText);
+  await term.close();
+  const next = await launch(t, f, chatArgs);
+  await next.see(empty);
+  next.send("Carried only");
+  await next.see(/│ › Carried only/);
+  next.send("\x12");
+  await next.see(/Resume session/);
+  next.send("\r");
+  await next.see(/│ › Refused question/);
+  next.send(`\x01${up}`);
+  await next.see(/│ › Carried only/);
+  next.send(up);
+  await next.see(draftText);
+  await next.close();
+  assert.equal(f.requests.length, 1);
+});
 
 test("/init keeps --model in this session without saving it", async (t) => {
   const f = await provider(t);
@@ -469,7 +829,7 @@ for (const cols of [44, 80])
     await term.see(done(/저장하지 않았습니다/));
     assert.deepEqual(await tree(f.ws.vault), before);
 
-    term.send("\x1f");
+    term.send("\x14");
     await term.see(/별도 질문/);
     await term.enter("적어");
     await term.see(/별도 대화는 저장하지 않습니다/);
@@ -1059,7 +1419,7 @@ for (const [form, pasted, question] of [
       const term = await f.start();
       await term.see(/Type your message/);
       if (side) {
-        term.send("\x1f");
+        term.send("\x14");
         await term.see(/Ask on the side/);
       }
       term.send(`\x1b[200~${pasted}\x1b[201~`);
@@ -1069,7 +1429,7 @@ for (const [form, pasted, question] of [
       if (side) {
         await term.accept("Not now");
         await term.see(/│ › (?!Ask on the side)\S/);
-        term.send("\x1b");
+        term.send("\x03");
         await term.see(/Ask on the side/);
         await term.enter(question);
         await term.see(signChoice);
@@ -1142,7 +1502,7 @@ for (const route of [
       (await f.callback())(route === "intervening" ? "first" : "second");
       if (route === "history") {
         await term.see(/Use \/resume[\s\S]*│ › Separate draft/);
-        term.send("\x1b");
+        term.send("\x15");
         await term.see(idle);
         term.send("\x1b[A");
         await term.see(typed(question));
@@ -1158,7 +1518,7 @@ for (const route of [
       term.send("\r");
     } else if (route === "history") term.send("\r");
     else {
-      term.send("\x1b");
+      term.send("\x03");
       await term.see(idle);
       if (route === "restart") {
         await f.store("first", true);
@@ -1168,7 +1528,7 @@ for (const route of [
         await f.store("second");
         term = await f.start(["-c"]);
         await term.see(typed(question));
-        term.send("\x1b");
+        term.send("\x03");
         await term.see(idle);
         await term.enter("Other refusal");
       } else {
@@ -1185,7 +1545,7 @@ for (const route of [
           await term.see(signChoice);
           await term.accept("Not now");
           await term.see(typed("Other message"));
-          term.send("\x1b");
+          term.send("\x15");
           await term.see(idle);
           term.send("\x1b[A");
           await term.see(typed(question));
@@ -1317,11 +1677,11 @@ for (const state of ["draft", "running", "queued", "queued and draft"]) {
     if (draft) {
       term.send("\r");
       await term.see(typed("Harbor question"));
-      term.send("\x1f");
+      term.send("\x14");
       await term.see(working ? /Queue a message/ : answered);
       term.send("Main unsent draft");
       await term.see(typed("Main unsent draft"));
-      term.send("\x1f");
+      term.send("\x14");
       await term.see(typed("Harbor question"));
       term.send("\r");
       await term.see(/Keep this chat/);
@@ -1337,7 +1697,7 @@ for (const state of ["draft", "running", "queued", "queued and draft"]) {
     );
     if (draft) assert.match(shown, /│ › Main unsent draft/);
     if (queued && draft) {
-      term.send("\x1b");
+      term.send("\x15");
       await term.see(/Type your message/);
       term.send("\x1b[A");
       await term.see(/│ › Queued next/);
@@ -1358,7 +1718,7 @@ for (const failure of ["expired", "unavailable"])
     f.behavior.mode = "unsupported";
     await term.enter("Alpha question");
     await term.see(/unavailable for this account[\s\S]*│ › Alpha question/);
-    term.send("\x1b");
+    term.send("\x03");
     await term.see(/Type your message/);
     f.behavior.mode = "unavailable";
     await term.enter("Beta unrelated");
@@ -1482,7 +1842,7 @@ for (const retype of [false, true]) {
     (await f.callback())(retype ? "first" : "second");
     await term.see(restored);
     if (retype) {
-      term.send("\x1b");
+      term.send("\x03");
       await term.see(/Type your message/);
       await term.enter("Harbor question");
     } else term.send("\r");
@@ -1521,7 +1881,7 @@ test("Recovery: manual /resume asks again; editing releases the refused question
   await term.see(signChoice);
   await term.accept("Not now");
   await term.see(typed("Harbor question"));
-  term.send("\x1b");
+  term.send("\x03");
   await term.see(/Type your message/);
   await term.enter("/resume");
   await term.see(signChoice);
@@ -1547,7 +1907,7 @@ for (const mode of ["typing", "queued", "hidden"]) {
     await term.enter(mode === "hidden" ? "/btw Harbor question" : "Harbor question");
     const response = await waiting;
     if (mode === "hidden") {
-      term.send("\x1f");
+      term.send("\x14");
       await term.see(/Type your message/);
     } else if (mode === "queued") {
       await term.enter("Next draft");
@@ -1558,19 +1918,19 @@ for (const mode of ["typing", "queued", "hidden"]) {
     }
     response.writeHead(401).end();
     if (mode === "hidden") {
-      await term.see(/BTW · Ctrl\+_ to return/);
+      await term.see(/BTW · Ctrl\+T to return/);
       term.send("Main draft");
       await term.see(typed("Main draft"));
-      term.send("\x1f");
+      term.send("\x14");
     }
     await term.see(signChoice);
     await term.accept("Not now");
     await term.see(typed(mode === "typing" ? "Next draft" : "Harbor question"));
     if (mode === "hidden") {
-      term.send("\x1f");
+      term.send("\x14");
       await term.see(typed("Main draft"));
     } else {
-      term.send("\x1b");
+      term.send("\x15");
       await term.see(/Type your message/);
       term.send("\x1b[A");
       await term.see(typed(mode === "typing" ? "Harbor question" : "Next draft"));
@@ -1771,7 +2131,7 @@ for (const where of ["main", "side", "login"]) {
       await term.enter("/btw Same account");
       await term.see(/Side ready/);
       assert.match(JSON.stringify(f.requests.at(-1)), /Private history/);
-      term.send("\x1f");
+      term.send("\x14");
       await term.see(answered);
     }
     if (where === "login") {
@@ -1786,9 +2146,9 @@ for (const where of ["main", "side", "login"]) {
     term.send("\r");
     await term.see(typed("Harbor question"));
     if (where !== "main") {
-      term.send("\x1f");
+      term.send("\x14");
       await term.see(answered);
-      term.send("\x1f");
+      term.send("\x14");
       await term.see(typed("Harbor question"));
     } else await term.see(/Private history[\s\S]*Harbor ready/);
     assert.equal(f.requests.length, count);

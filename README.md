@@ -23,14 +23,21 @@ If access expires, choose **Sign in** or **Not now**. For browser sign-in, ata o
 
 ## In a conversation
 
-| Action | Keys |
-| --- | --- |
-| Switch model or reasoning effort | **Ctrl+L** or `/model` · **Shift+Tab** or `/thinking` |
-| Start a side conversation, even mid-reply | `/btw …` · **Esc** returns · **Ctrl+_** switches back |
-| Inspect citations and usage | **Ctrl+O** · `/read 1` previews · `/open 1` opens in the system editor |
-| Start fresh or return to a chat | `/new` · **Ctrl+R** or `/sessions` |
-| Stop a reply or retry it | **Esc** · `/resume` |
-| See commands or exit | `/` · **Ctrl+D** |
+| Action                                         | Keys                                                                                  |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Switch model or reasoning effort               | **Ctrl+L** or `/model` · **Shift+Tab** or `/thinking`                                 |
+| Start a side conversation, even mid-reply      | `/btw …` · **Ctrl+T** switches either way · **Esc** returns from an empty side editor |
+| Clear and recall text                          | **Esc** twice within 800 ms or **Ctrl+C** · **↑** brings it back                      |
+| Undo an edit                                   | **Ctrl+-** or **Ctrl+_**                                                              |
+| Open commands or delete to the end of the line | **Ctrl+K** opens commands only in an empty editor                                     |
+| Inspect citations and usage                    | **Ctrl+O** · `/read 1` previews · `/open 1` opens in the system editor                |
+| Start fresh or return to a chat                | `/new` · **Ctrl+R** or `/sessions`                                                    |
+| Stop a reply or retry it                       | **Esc** · `/resume`                                                                   |
+| See commands or exit                           | `/` · **Ctrl+D**                                                                      |
+
+**Esc** closes a command list or stops a reply without clearing your text. To type `/new`, `/project`, `/init` or `/quit` over a draft, clear it first with **Ctrl+C**. The next chat keeps your draft. If it has a pending sign-in question or a saved draft, that takes priority; find the other text in **↑** history. Changing models moves a closing side chat's draft to main history.
+
+**Ctrl+D**, `/quit`, SIGTERM and SIGHUP save unsent main text and a queued message in private folder state, not in notes or transcripts. Reopen the conversation (or launch in the same folder and project if there was no conversation) to restore them once. Nothing sends automatically. If both exist, use **↑** from the start of the first line for the queue. Separate terminals save separate drafts; each launch takes the oldest matching draft. Side drafts and masked prompts are not saved. ata warns if text would be redacted or storage fails. A crash or forced kill cannot save a draft.
 
 ## From a conversation to a note
 

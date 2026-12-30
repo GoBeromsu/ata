@@ -203,7 +203,7 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
 }
 
 export function normalizeQuestion(input: string) {
-  return clean(input).trim();
+  return clean(input).trim().normalize("NFC");
 }
 
 export async function converse(ws: Workspace, chat: Chat, input: string, hooks: Hooks) {

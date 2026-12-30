@@ -203,6 +203,14 @@ export function help(t: Translate): Page {
     caption: shortcuts,
     text: [
       t(
+        "Ctrl+T 별도 대화 전환 · Ctrl+- 또는 Ctrl+_ 실행 취소 · Esc 두 번 또는 Ctrl+C로 지우고 ↑로 복원",
+        "Ctrl+T switches side chats. Ctrl+- or Ctrl+_ undoes an edit. Esc twice or Ctrl+C clears text; ↑ recalls it.",
+      ),
+      t(
+        "Ctrl+K는 빈 입력란에서 명령을 열고, 글이 있으면 줄 끝까지 지웁니다. Ctrl+D는 본 대화 초안을 저장하고 종료합니다.",
+        "Ctrl+K opens commands on an empty line or deletes to the end of the line. Ctrl+D saves the main draft and exits.",
+      ),
+      t(
         "일상 대화는 그대로 입력하세요. /open 1 로 인용한 노트를 편집기에서 엽니다.",
         "Type a message. /open 1 opens a cited note in your Markdown editor.",
       ),

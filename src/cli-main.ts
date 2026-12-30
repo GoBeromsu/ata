@@ -640,6 +640,7 @@ Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
 
 process.on("SIGINT", cancel);
 process.on("SIGTERM", cancel);
+process.on("SIGHUP", cancel);
 process.stdout.on("error", (error: NodeJS.ErrnoException) => {
   if (error.code === "EPIPE") cancel();
   else process.exitCode = 1;
@@ -661,4 +662,5 @@ try {
 } finally {
   process.off("SIGINT", cancel);
   process.off("SIGTERM", cancel);
+  process.off("SIGHUP", cancel);
 }
