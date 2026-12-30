@@ -6,14 +6,14 @@ name: CI and release
 on:
   pull_request:
   push:
-    branches: [main, dev]
+    branches: [main]
     tags: ["v*"]
   schedule:
     - cron: "23 4 * * *"
   workflow_dispatch:
     inputs:
       mode:
-        description: rehearsal stops before publication; nightly publishes a prerelease from main or dev
+        description: rehearsal stops before publication; nightly publishes a prerelease from main
         type: choice
         options: [rehearsal, nightly]
         default: rehearsal
@@ -193,6 +193,9 @@ jobs:
     if: "!cancelled() && needs.attest.result == 'success'"
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    concurrency:
+      group: publish-${{ needs.metadata.outputs.tag }}
+      cancel-in-progress: false
     permissions:
       contents: write
     env:
@@ -207,10 +210,15 @@ jobs:
       - run: sha256sum --check --strict SHA256SUMS
       - name: Create the release
         run: |
-          # A rerun after a partial failure must not replace what is already public.
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "$TAG is already published; verifying it instead"
-            exit 0
+          # A rerun after a partial failure must not replace what is already public. A draft left by
+          # a killed runner was never public, so remove that exact release object and create again.
+          if release="$(gh release view "$TAG" --json isDraft,apiUrl --jq '"\(.isDraft) \(.apiUrl)"' 2>/dev/null)"; then
+            read -r draft url <<<"$release"
+            if [ "$draft" != true ]; then
+              echo "$TAG is already published; verifying it instead"
+              exit 0
+            fi
+            gh api -X DELETE "$url"
           fi
           if [ "$CHANNEL" = stable ]; then
             test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"

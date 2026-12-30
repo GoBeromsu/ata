@@ -42,8 +42,9 @@ test("nightlies are stable per commit, sort between releases and skip shipped co
   assert.ok(semver.gt(result.version, "1.2.3") && semver.lt(result.version, "1.2.4"));
   assert.equal(resolveRelease({ ...nightly, tagsAtCommit: [result.tag] }).channel, "none");
   const manual: Run = { ...nightly, event: "workflow_dispatch", mode: "nightly" };
-  assert.equal(resolveRelease({ ...manual, ref: "refs/heads/dev" }).channel, "nightly");
-  assert.throws(() => resolveRelease({ ...manual, ref: "refs/heads/topic" }), /main or dev/);
+  assert.equal(resolveRelease({ ...manual, ref: "refs/heads/main" }).channel, "nightly");
+  assert.throws(() => resolveRelease({ ...manual, ref: "refs/heads/dev" }), /from main, not/);
+  assert.throws(() => resolveRelease({ ...manual, ref: "refs/heads/topic" }), /from main, not/);
 });
 
 test("pull requests, branch pushes and rehearsals never publish", () => {
@@ -118,7 +119,12 @@ test("a version heading is found with or without a date and never by prefix", ()
 });
 
 type Step = { uses?: string; run?: string };
-type Job = { permissions?: Record<string, string>; steps: Step[] };
+type Job = {
+  permissions?: Record<string, string>;
+  concurrency?: { group?: string; "cancel-in-progress"?: boolean };
+  "timeout-minutes"?: number;
+  steps: Step[];
+};
 
 test("workflow actions are pinned and write access never meets repository code", () => {
   const folder = new URL("../.github/workflows/", import.meta.url);
@@ -127,6 +133,12 @@ test("workflow actions are pinned and write access never meets repository code",
     const workflow = parse(readFileSync(new URL(file, folder), "utf8"));
     assert.deepEqual(workflow.permissions, { contents: "read" }, file);
     for (const [name, job] of Object.entries<Job>(workflow.jobs)) {
+      assert.equal(typeof job["timeout-minutes"], "number", `${file} ${name}`);
+      if (file === "ci.yml" && name === "publish")
+        assert.deepEqual(job.concurrency, {
+          group: `publish-\${{ needs.metadata.outputs.tag }}`,
+          "cancel-in-progress": false,
+        });
       for (const step of job.steps)
         if (step.uses) assert.match(step.uses, /^[\w-]+\/[\w-]+@[a-f0-9]{40}$/, `${file} ${name}`);
       const writes = Object.entries(job.permissions ?? {}).filter(([, level]) => level === "write");
