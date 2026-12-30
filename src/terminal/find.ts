@@ -7,6 +7,7 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import type { Translate } from "./design.ts";
+import { layouts } from "./transcript.ts";
 
 type Span = { row: number; start: number; end: number };
 // Keep a map back to screen cells. A wrap can replace a space or split a word.
@@ -15,6 +16,7 @@ export function highlights(rows: string[], query: string) {
   const matches: Span[][] = [];
   if (!needle) return { rows, matches };
   const plain = rows.map((row) => stripTerminalSequences(row).normalize());
+  const breaks = layouts.get(rows)?.breaks;
   const marked = new Map<number, Span[]>();
   for (const [row, line] of plain.entries()) {
     const text = line.trimEnd().toLowerCase();
@@ -27,6 +29,7 @@ export function highlights(rows: string[], query: string) {
         i = row,
         offset = 0;
       while (offset < needle.length) {
+        if (i !== row && breaks?.has(i)) break;
         const current = plain[i]?.trimEnd().toLowerCase();
         if (!current) break;
         if (i !== row) pos = current.length - current.trimStart().length;
@@ -67,12 +70,22 @@ export function finder(query: string, scroll: ScrollView, t: Translate) {
   let result: ReturnType<typeof highlights> | undefined;
   let source: string[] | undefined;
   let jump = true;
+  let originalCount = 0;
   return {
     draw(rows: string[], refresh: () => void) {
       if (source !== rows || !result) {
         source = rows;
         const count = result?.matches.length ?? 0;
-        result = highlights(rows, field.getValue());
+        const next = highlights(rows, field.getValue());
+        // Keep existing result numbers as streaming adds newer occurrences.
+        // Enter can still visit the new matches after the original set.
+        if (!result || !originalCount || next.matches.length < originalCount)
+          originalCount = next.matches.length;
+        if (next.matches.length > originalCount) {
+          const added = next.matches.splice(0, next.matches.length - originalCount);
+          next.matches.push(...added.reverse());
+        }
+        result = next;
         if (index >= result.matches.length) index = 0;
         if (count !== result.matches.length) refresh();
       }

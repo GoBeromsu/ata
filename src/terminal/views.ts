@@ -17,6 +17,7 @@ import type { Project } from "../project.ts";
 import { reason } from "../reply-flow.ts";
 import { redact } from "../safety.ts";
 import type { SavePreview } from "../save-turn.ts";
+import { failureText } from "../summary.ts";
 import type { Job } from "../tasks.ts";
 import type { Evidence } from "../vault.ts";
 import { citation } from "../vault.ts";
@@ -30,6 +31,7 @@ import {
   spaces,
   type Translate,
 } from "./design.ts";
+import { hardBreaks, layouts, ranges } from "./transcript.ts";
 
 export type Block = { label: string; lines: string[]; mark?: "-" | "+" };
 export type Page = {
@@ -221,12 +223,16 @@ function sections(t: Translate) {
     "",
     `## ${t("입력과 이동", "Editing and navigation")}`,
     t(
-      "모델 문맥의 80%를 넘기 전에 이전 대화를 요약합니다. /compact 지금 요약 · /summary 요약 보기 · Esc 중단. 같은 계정과 모델을 사용하며 토큰이 듭니다.",
-      "Before a request crosses 80% of context, earlier turns are summarized. /compact now · /summary to read · Esc stops. This uses tokens on the same model and account.",
+      "다음 요청이 문맥의 80%를 넘을 것으로 예상되면 이전 대화를 요약합니다. /compact도 최근 대화는 그대로 둡니다. /summary 요약 보기 · Esc 중단. 같은 모델과 계정을 사용하며 토큰이 듭니다. 실패하면 기존 요약을 유지하고 다섯 차례 대화 후 다시 시도합니다. /compact로 바로 시도할 수 있습니다.",
+      "Above an estimated 80% of context, ata summarizes older turns. /compact also keeps recent turns. /summary opens the summary. Esc cancels. This uses tokens on the same model and account. After failure ata keeps the last valid summary and waits five turns, or use /compact to retry now.",
     ),
     t(
-      "휠은 세 줄씩 이동합니다. Option 또는 Shift를 누른 채 드래그해 선택하세요. 빈 입력란에서 Ctrl+F 또는 /find 로 대화 검색, Enter 이전, ↑ 다음, Esc 맨 아래. Ctrl+O로 긴 글을 펼칩니다.",
-      "Wheel: three rows. Hold Option or Shift while dragging to select. Ctrl+F on empty input or /find searches this chat. Enter older, ↑ newer, Esc bottom. Ctrl+O expands long messages.",
+      "휠은 세 줄씩 이동합니다. 드래그하면 선택한 글을 복사합니다. 터미널 자체 선택은 Terminal.app에서 Fn, iTerm2에서 Option, VS Code에서 terminal.integrated.macOptionClickForcesSelection을 켠 뒤 Option, 그 외에는 보통 Shift를 누르고 드래그하세요.",
+      "Wheel: three rows. Drag to copy. For native selection, drag with Fn in Terminal.app, Option in iTerm2, Option in VS Code after enabling terminal.integrated.macOptionClickForcesSelection, or usually Shift elsewhere.",
+    ),
+    t(
+      "빈 입력란에서 Ctrl+F 또는 /find 로 대화 검색, Enter 이전, ↑ 다음, Esc 맨 아래. Ctrl+O로 긴 글을 펼칩니다. 수정된 노트의 이전 버전에 근거한 대화는 화면에 남지만 모델에 보내지 않습니다.",
+      "Ctrl+F on empty input or /find searches this chat. Enter older, ↑ newer, Esc bottom. Ctrl+O expands long messages. Turns based on edited notes stay visible but are not sent to the model.",
     ),
     t(
       "답변 중 Enter로 최대 20개까지 대기합니다. ↑로 마지막 메시지 수정, Alt+↑↓로 선택, Enter 수정, Del 삭제, Ctrl+↑↓ 순서 변경, Ctrl+N 다음 메시지 바로 전송. Ctrl+Shift+↑/↓로 질문 사이를 이동합니다.",
@@ -474,6 +480,7 @@ const frames = new WeakMap<
   {
     turns: Chat["turns"];
     count: number;
+    pending: string;
     summary?: Chat["summary"];
     width: number;
     p: Colors;
@@ -484,7 +491,15 @@ const frames = new WeakMap<
 >();
 const rendered = new WeakMap<
   Chat["turns"][number],
-  { width: number; p: Colors; t: Translate; expanded: boolean; rows: string[] }
+  {
+    width: number;
+    p: Colors;
+    t: Translate;
+    expanded: boolean;
+    rows: string[];
+    breaks: number[];
+    notice?: string;
+  }
 >();
 
 export function conversation(
@@ -497,12 +512,20 @@ export function conversation(
   t: Translate,
   activeId?: string,
 ) {
-  const stable = !draft && !live && !activeId && !chat.pending && !chat.unanswered?.length;
-  const frame = stable && frames.get(chat);
+  const pendingKey = JSON.stringify([
+    draft,
+    live,
+    activeId,
+    chat.pending,
+    chat.unanswered,
+    chat.restricted,
+  ]);
+  const frame = frames.get(chat);
   if (
     frame &&
     frame.turns === chat.turns &&
     frame.count === chat.turns.length &&
+    frame.pending === pendingKey &&
     frame.summary === chat.summary &&
     frame.width === width &&
     frame.p === p &&
@@ -513,6 +536,14 @@ export function conversation(
   const x = margin(width);
   const w = Math.max(4, width - 2 * x);
   const rows: string[] = [""];
+  const starts = new Map<string, number>();
+  const breaks = new Set<number>();
+  let boundaries: number[] = [];
+  const pad = (line: string) => spaces(x) + clipped(line, w);
+  let ready = 0;
+  function finish() {
+    for (; ready < rows.length; ready++) rows[ready] = pad(rows[ready] ?? "");
+  }
   function fold(text: string) {
     if (expanded) return text;
     const lines = text.split("\n");
@@ -522,7 +553,11 @@ export function conversation(
       : `${lines.slice(0, 3).join("\n")}\n${t(`… +${n}줄 (Ctrl+O 펼치기)`, `… +${n} lines (Ctrl+O to expand)`)}`;
   }
   function user(question: string) {
-    const lines = wrap(fold(redact(question)), Math.max(1, w - 4), { hard: true }).split("\n");
+    const lines: string[] = [];
+    for (const source of fold(redact(question)).split("\n")) {
+      if (lines.length) boundaries.push(rows.length + lines.length);
+      lines.push(...wrap(source, Math.max(1, w - 4), { hard: true }).split("\n"));
+    }
     for (const [i, line] of lines.entries()) {
       const prefix = i === 0 ? p.accent.bold(" › ") : "   ";
       rows.push(p.user(prefix + p.ink(line) + spaces(w - 3 - visibleWidth(line))));
@@ -530,7 +565,9 @@ export function conversation(
     rows.push("");
   }
   function answer(text: string) {
-    for (const line of bodyLines(text, w - 3, p)) rows.push(`   ${line}`);
+    const body = bodyLines(text, w - 3, p);
+    for (const i of hardBreaks(text, body)) boundaries.push(rows.length + i);
+    for (const line of body) rows.push(`   ${line}`);
     rows.push("");
   }
   const pending = activePending(chat);
@@ -546,17 +583,19 @@ export function conversation(
       : chat.turns[summary.count - 1]);
   function divider() {
     if (!summary) return;
-    const n = summary.count;
+    const ids = new Set(chat.turns.filter((turn) => !turn.editedNote).slice(0, summary.count));
+    const numbers = ordered.flatMap((turn, i) => ("reply" in turn && ids.has(turn) ? [i + 1] : []));
+    const n = ranges(numbers);
     rows.push(p.line("─".repeat(w)));
     const notice =
-      n === 1
+      n === "1"
         ? t(
             "첫 대화를 모델용으로 요약했습니다. 원문은 위에서 읽을 수 있습니다.",
             "Turn 1 is now summarized for the model. You can still read it above.",
           )
         : t(
-            `1~${n}번째 대화를 모델용으로 요약했습니다. 원문은 위에서 읽을 수 있습니다.`,
-            `Turns 1-${n} are now summarized for the model. You can still read them above.`,
+            `${n}번째 대화를 모델용으로 요약했습니다. 원문은 위에서 읽을 수 있습니다.`,
+            `Turns ${n} are now summarized for the model. You can still read them above.`,
           );
     rows.push(
       ...wrapTextWithAnsi(notice, w).map((line) => p.accent(line)),
@@ -564,16 +603,27 @@ export function conversation(
       "",
     );
   }
+  let previousEdit: string | undefined;
   for (const turn of ordered) {
+    finish();
+    const id = "reply" in turn ? turn.turnId : turn.id;
+    if (id) starts.set(id, rows.length);
+    boundaries = [];
+    const edited = "reply" in turn ? turn.editedNote : undefined;
+    const showEdit = edited !== previousEdit ? edited : undefined;
+    previousEdit = edited;
     const cached = "reply" in turn && rendered.get(turn);
     if (
       cached &&
+      cached.notice === showEdit &&
       cached.width === width &&
       cached.p === p &&
       cached.t === t &&
       cached.expanded === expanded
     ) {
+      for (const offset of cached.breaks) breaks.add(rows.length + offset);
       rows.push(...cached.rows);
+      ready = rows.length;
       if (turn === boundary) divider();
       continue;
     }
@@ -581,6 +631,7 @@ export function conversation(
     user(turn.query);
     if (!("reply" in turn)) {
       if (turn.fragment) answer(turn.fragment);
+      for (const row of boundaries) breaks.add(row);
       if (turn.id === activeId) continue;
       const hint =
         turn.review === "citation"
@@ -614,9 +665,12 @@ export function conversation(
     }
     const body = turn.reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
     answer(fold(body));
-    if (turn.earlier)
+    if (showEdit)
       for (const line of wrapTextWithAnsi(
-        t("노트의 이전 버전을 바탕으로 한 답변입니다.", "Based on an earlier version of the note."),
+        t(
+          `${redact(showEdit)}의 이전 버전을 바탕으로 한 대화로, 모델에는 보내지 않습니다.`,
+          `Based on an earlier version of ${redact(showEdit)}. The model does not see these turns.`,
+        ),
         w - 3,
       ))
         rows.push(`   ${p.warm(line)}`);
@@ -633,15 +687,17 @@ export function conversation(
         `   ${p.warm(t("일부 노트만 검색했습니다.", "Search covered only part of this folder."))}`,
       );
     const o = turn.omissions;
-    if (o?.failed || o?.invalid || o?.omitted || o?.compressed.length) {
-      const notice = o.failed
-        ? t(
-            "요약하지 못해 이전 대화를 줄였습니다.",
-            "Could not summarize. Earlier context was shortened.",
-          )
-        : o.invalid
-          ? t("이전 요약은 더 이상 사용하지 않습니다.", "The previous summary is no longer in use.")
-          : t("이전 대화를 줄였습니다.", "Earlier context was shortened.");
+    if (o && !o.deferred && (o.failed || o.invalid || o.omitted || o.compressed.length)) {
+      const notice = o.failure
+        ? failureText(o.failure, t)
+        : o.failed
+          ? t(
+              "요약하지 못해 이전 대화를 줄였습니다.",
+              "Could not summarize. Earlier context was shortened.",
+            )
+          : o.invalid
+            ? t("이전 요약은 더 이상 사용하지 않습니다.", "The previous summary is no longer in use.")
+            : t("이전 대화를 줄였습니다.", "Earlier context was shortened.");
       rows.push(...wrapTextWithAnsi(notice, w).map((line) => p.warm(line)), "");
       for (const id of o.compressed) {
         const index = chat.turns.findIndex((row) => row.turnId === id);
@@ -683,7 +739,17 @@ export function conversation(
     }
     if (expanded && turn.turnId) rows.push(`   ${p.quiet(`/save ${turn.turnId}`)}`);
     if (turn.sources.length || expanded) rows.push("");
-    rendered.set(turn, { width, p, t, expanded, rows: rows.slice(begin) });
+    finish();
+    for (const row of boundaries) breaks.add(row);
+    rendered.set(turn, {
+      width,
+      p,
+      t,
+      expanded,
+      rows: rows.slice(begin),
+      breaks: boundaries.map((row) => row - begin),
+      notice: showEdit,
+    });
     if (turn === boundary) divider();
   }
   if (chat.restricted)
@@ -694,18 +760,20 @@ export function conversation(
     else if (!draft)
       rows.push(`   ${p.quiet(t("미완료   /resume 으로 재시도", "No reply   /resume to retry"))}`, "");
   }
-  const lines = rows.map((line) => spaces(x) + clipped(line, w));
-  if (stable)
-    frames.set(chat, {
-      turns: chat.turns,
-      count: chat.turns.length,
-      summary: chat.summary,
-      width,
-      p,
-      t,
-      expanded,
-      lines,
-    });
+  finish();
+  const lines = rows;
+  layouts.set(lines, { width, expanded, starts, breaks });
+  frames.set(chat, {
+    pending: pendingKey,
+    turns: chat.turns,
+    count: chat.turns.length,
+    summary: chat.summary,
+    width,
+    p,
+    t,
+    expanded,
+    lines,
+  });
   return lines;
 }
 

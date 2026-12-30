@@ -60,7 +60,7 @@ import { PassingError, type Retry, reason, ScopeChanged, SourceEdited } from "..
 import { explain, RejectedQuestion, redact, statIfPresent, UserError } from "../safety.ts";
 import { accessRevision, allowed } from "../scope.ts";
 import type { Effort, efforts } from "../senpi.ts";
-import { verified } from "../summary.ts";
+import { failureText, verified } from "../summary.ts";
 import type { Answer, Job } from "../tasks.ts";
 import { passage, readNote } from "../vault.ts";
 import { accountMenu } from "./accounts.ts";
@@ -81,6 +81,7 @@ import {
 import { openInEditor, openLogin, overSsh, shelf, trackMouse } from "./library.ts";
 import { navigator, prompts, rejection } from "./prompts.ts";
 import { Outbox } from "./queue.ts";
+import { anchorView } from "./transcript.ts";
 import {
   browserPage,
   commands,
@@ -211,7 +212,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
   const ui = new ChatScreen(device, true, state, {
     mouse: true,
     wheelScrollLines: 3,
-    copyOnSelect: false,
+    copyOnSelect: true,
+    copySelection: async (text) => {
+      const result = await copyText(text);
+      return result === true && ko ? "선택한 내용을 복사했습니다." : result;
+    },
   });
   let color = palette(process.env.ATA_THEME === "light");
   const listTheme: SelectListTheme = {
@@ -452,6 +457,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         t,
         room.activeId,
       );
+      reflow(rows);
       return search?.draw(rows, refresh) ?? rows;
     }
     if (room === side)
@@ -476,10 +482,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
     scrollbar: "auto",
     scrollbarThumbStyle: (s) => color.line(s),
   });
+  const reflow = anchorView(scroll, refresh);
   function details() {
     if (!page && room.chat.turns.length) {
       room.expanded = !room.expanded;
-      scroll.scrollToEnd();
       return refresh();
     }
     if (!page || !(page.job || page.items?.length || page.details || page.recent?.length || page.tasks))
@@ -1201,40 +1207,43 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return refresh();
     }
     const behind = page && !page.job;
+    void copyText(text).then((result) => {
+      message =
+        result !== true
+          ? result
+          : behind
+            ? t("마지막 대화 답변을 복사했습니다.", "Copied the last chat answer.")
+            : t("마지막 답변을 복사했습니다.", "Copied the last answer.");
+      if (!exiting) refresh();
+    });
+  }
+
+  async function copyText(text: string): Promise<true | string> {
     const { env, platform } = process;
     // Here Senpi can only ask the terminal to copy, and no terminal confirms that it did.
     const unconfirmed =
       overSsh() ||
       env.MOSH_CONNECTION ||
       (platform === "linux" && !env.DISPLAY && !env.WAYLAND_DISPLAY && !env.TERMUX_VERSION);
-    void import("@code-yeongyu/senpi")
-      .then(({ copyToClipboard }) => copyToClipboard(text))
-      .then(
-        () => {
-          // Senpi sends a terminal at most 100,000 base64 characters.
-          if (unconfirmed && Buffer.byteLength(text) > 75_000)
-            message = t(
-              "너무 길어 터미널로 보내지 못했습니다. 원격 컴퓨터에만 복사했습니다.",
-              "Too long for your terminal. Copied on the remote computer only.",
-            );
-          else
-            message = unconfirmed
-              ? t(
-                  "터미널에 복사를 요청했습니다. 붙여넣어 확인하세요.",
-                  "Asked your terminal to copy. Paste to check.",
-                )
-              : behind
-                ? t("마지막 대화 답변을 복사했습니다.", "Copied the last chat answer.")
-                : t("마지막 답변을 복사했습니다.", "Copied the last answer.");
-        },
-        (error: unknown) => {
-          const reason = error instanceof Error ? error.message : "";
-          message = `${t("복사하지 못했습니다.", "Copy failed.")} ${reason}`;
-        },
-      )
-      .finally(() => {
-        if (!exiting) refresh();
-      });
+    try {
+      const { copyToClipboard } = await import("@code-yeongyu/senpi");
+      await copyToClipboard(text);
+      // Senpi sends a terminal at most 100,000 base64 characters.
+      if (unconfirmed && Buffer.byteLength(text) > 75_000)
+        return t(
+          "너무 길어 터미널로 보내지 못했습니다. 원격 컴퓨터에만 복사했습니다.",
+          "Too long for your terminal. Copied on the remote computer only.",
+        );
+      return unconfirmed
+        ? t(
+            "터미널에 복사를 요청했습니다. 붙여넣어 확인하세요.",
+            "Asked your terminal to copy. Paste to check.",
+          )
+        : true;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "";
+      return `${t("복사하지 못했습니다.", "Copy failed.")} ${reason}`;
+    }
   }
 
   function closeSide() {
@@ -2290,11 +2299,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
       }
       stage = "Summarizing";
       home();
-      if (!(await compactChat(scope, thread.chat, s)))
-        message = t(
-          "요약하지 못했습니다. 원문은 그대로입니다.",
-          "Could not summarize. Original messages are intact.",
-        );
+      const result = await compactChat(scope, thread.chat, s);
+      if (result !== true)
+        message = result
+          ? failureText(result, t)
+          : t("요약할 이전 대화가 없습니다.", "Nothing to summarize.");
       return;
     }
     if (cmd === "summary") {

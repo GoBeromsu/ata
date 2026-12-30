@@ -62,6 +62,9 @@ export async function provider(
     html: false,
     cut: () => {},
     pieces: [] as string[],
+    stream: (_content: string): void => {
+      throw new Error("No partial response");
+    },
     onStart: () => {},
   };
   const server = createServer(async (req, res) => {
@@ -136,15 +139,24 @@ export async function provider(
     const response = { id, object: "chat.completion.chunk", created: 1, model: behavior.servedModel };
     if (behavior.mode === "partial") {
       behavior.cut = () => res.destroy();
-      for (const content of behavior.pieces) {
+      behavior.stream = (content: string) => {
         const choices = [{ index: 0, delta: { content }, finish_reason: null }];
         res.write(`data: ${JSON.stringify({ ...response, choices })}\n\n`);
-      }
+      };
+      for (const content of behavior.pieces) behavior.stream(content);
       return;
     }
     for (const data of [
       { choices: [{ index: 0, delta, finish_reason: null }] },
-      { choices: [{ index: 0, delta: {}, finish_reason: tool ? "tool_calls" : "stop" }] },
+      {
+        choices: [
+          {
+            index: 0,
+            delta: {},
+            finish_reason: tool ? "tool_calls" : behavior.mode === "length" ? "length" : "stop",
+          },
+        ],
+      },
       {
         choices: [],
         usage: {

@@ -1787,6 +1787,134 @@ async function clipboard(f: Awaited<ReturnType<typeof provider>>, works = true) 
   return { env, node: ["--import", block], read: () => readFile(file, "utf8") };
 }
 
+test("Long review: a plain drag copies only the selection through the stubbed clipboard", async (t) => {
+  const f = await provider(t);
+  const { env, node, read } = await clipboard(f);
+  const term = await launch(t, { root: f.root, env }, chatArgs, { node });
+  f.behavior.answer = "SELECTME here";
+  await term.see(empty);
+  await term.enter("drag");
+  const grid = (await term.see(/SELECTME here[\s\S]*Type your message/)).split("\n");
+  const row = grid.findIndex((l) => l.includes("SELECTME"));
+  const x = (grid[row] ?? "").indexOf("SELECTME") + 1;
+  term.send(`\x1b[<0;${x};${row + 1}M\x1b[<32;${x + 7};${row + 1}M\x1b[<0;${x + 7};${row + 1}m`);
+  await term.see(/Copied/);
+  assert.equal(await read(), "SELECTME");
+  await term.close();
+});
+
+test("Long review: /summary opens the saved text and /compact keeps a recent answer", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  f.behavior.answer = "short";
+  await term.enter("short question");
+  await term.see(/short[\s\S]*Type your message/);
+  await term.enter("/compact");
+  await term.see(/Nothing to summarize/);
+  assert.equal(f.requests.length, 1);
+  f.behavior.answer = `${"가".repeat(6600)}end of long answer`;
+  await term.enter("older");
+  await term.see(/end of long answer[\s\S]*Type your message/);
+  f.behavior.answer = "KEEP_RECENT";
+  await term.enter("recent");
+  await term.see(/KEEP_RECENT[\s\S]*Type your message/);
+  f.behavior.answer = "SAVED_MEMORY";
+  await term.enter("/compact");
+  await term.see(/turns summarized/);
+  await term.enter("/summary");
+  await term.see(/Earlier messages summarized[\s\S]*SAVED_MEMORY/);
+  assert.equal(f.requests.length, 4);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /KEEP_RECENT/);
+  await term.close();
+});
+
+test("Long review: New output appears above a draft while scrolled away and typing follows", async (t) => {
+  const opts: { replyGate?: Promise<void> } = {};
+  const f = await provider(t, opts);
+  const term = await launch(t, f, chatArgs, { rows: 18 });
+  await term.see(empty);
+  f.behavior.answer = `${"text ".repeat(460)}THE_END`;
+  await term.enter("first");
+  await term.see(/THE_END[\s\S]*Type your message/);
+  const gate = Promise.withResolvers<void>();
+  opts.replyGate = gate.promise;
+  f.behavior.answer = "NEW_TEXT";
+  try {
+    await term.enter("next");
+    await term.see(/Waiting for fixture/);
+    term.send("\x1b[H");
+    await term.see(/› first/);
+  } finally {
+    gate.resolve();
+  }
+  await term.see(/New output/);
+  term.send("z");
+  assert.doesNotMatch(await term.see(/NEW_TEXT[\s\S]*› z/), /New output/);
+  await term.close();
+});
+
+test("Long review: details and resizing retain the visible turn and find respects hard breaks", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs, { cols: 120, rows: 19 });
+  await term.see(empty);
+  f.behavior.answer = "see the\nnext line";
+  await term.enter("Beginning");
+  await term.see(/next line[\s\S]*Type your message/);
+  f.behavior.answer = Array.from({ length: 120 }, (_, i) => `pasted ${i}`).join("\n");
+  await term.enter("Folded here");
+  await term.see(/\+117 lines[\s\S]*Type your message/);
+  for (let i = 1; i <= 6; i++) {
+    f.behavior.answer = `Answer ${i} ${"phrase ".repeat(35)}done ${i}`;
+    await term.enter(`prompt ${i}`);
+    await term.see(new RegExp(`done ${i}[\\s\\S]*Type your message`));
+  }
+  term.send("\x1b[H");
+  await term.see(/Beginning[\s\S]*Folded here/);
+  term.send("\x1b[<65;5;3M\x1b[<65;5;3M");
+  await term.see(/^.*Folded here/m);
+  term.send("\x0f");
+  await term.see(/pasted 5/);
+  term.send("\x0f");
+  await term.see(/\+117 lines/);
+  await term.resize(50);
+  await term.see(/Folded here[\s\S]*\+117 lines/);
+  await term.enter("/find thenext");
+  await term.see(/0 of 0/);
+  term.send("\x1b");
+  await term.see(/done 6[\s\S]*Type your message/);
+  await term.close();
+});
+
+test("Long review: incoming matches leave the current result and number in place", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs, { rows: 18 });
+  await term.see(empty);
+  for (let i = 1; i <= 4; i++) {
+    f.behavior.answer = `needle ${i}`;
+    await term.enter(`prompt ${i}`);
+    await term.see(new RegExp(`needle ${i}[\\s\\S]*Type your message`));
+  }
+  f.behavior.mode = "partial";
+  f.behavior.pieces = ["still writing "];
+  await term.enter("next");
+  await term.see(/still writing/);
+  term.send("\x06");
+  await term.see(/Find:/);
+  term.send("needle");
+  await term.see(/1 of 4/);
+  term.send("\r");
+  const before = await term.see(/needle 3[\s\S]*2 of 4/);
+  f.behavior.stream("needle 5 ");
+  const after = await term.see(/2 of 5/);
+  assert.equal(after.indexOf("needle 3"), before.indexOf("needle 3"));
+  term.send("\r");
+  await term.see(/needle 2[\s\S]*3 of 5/);
+  term.send("\x1b");
+  await term.see(/needle 5[\s\S]*Queue a message/);
+  await term.close();
+});
+
 test("/copy puts the exact Markdown of the last completed answer on the clipboard, in the main and side chat", async (t) => {
   const f = await provider(t);
   const board = await clipboard(f);

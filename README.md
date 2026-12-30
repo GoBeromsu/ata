@@ -48,7 +48,7 @@ Outside chat, use `ata account [provider]`, `ata account --json` (numbers instea
 | Clear and recall text                     | **Esc** twice within 800 ms or **Ctrl+C** · **↑** brings it back                                               |
 | Find an earlier prompt                    | **Ctrl+P** or `/prompts` · type to filter · **Enter** recalls without sending                                  |
 | Find text in the conversation             | `/find words` or **Ctrl+F** on empty input · **Enter** older · **↑** or **Shift+Enter** newer · **Esc** bottom |
-| Read earlier messages                     | **PgUp/PgDn**, wheel (three rows), **Ctrl+Home/End** · hold **Option** or **Shift** while dragging to select   |
+| Read earlier messages                     | **PgUp/PgDn**, wheel (three rows), **Ctrl+Home/End** · drag to copy selected text                              |
 | Undo an edit                              | **Ctrl+-** or **Ctrl+_**                                                                                       |
 | Start a new line                          | **Shift+Enter**, **Option+Enter** or **Ctrl+J** (use Ctrl+J if Shift+Enter sends)                              |
 | Cut to the end of the line and restore it | **Ctrl+K** · **Ctrl+Y**                                                                                        |
@@ -68,13 +68,15 @@ Outside chat, use `ata account [provider]`, `ata account --json` (numbers instea
 
 **Ctrl+O** expands messages over 12 lines and shows usage and context details. Folding does not shorten what you send. While reading earlier turns, **New output** means a reply has arrived below. Type to follow it. **Ctrl+F** still moves right when there is text in the editor.
 
-When the next main-chat request is estimated to exceed 80% of the model window, ata asks the same model and account to summarize older eligible turns. `/compact` does this now; **Esc** cancels. These calls use tokens. `/summary` opens the saved summary without sending anything. The divider marks the summarized turns. A summary is background, not a source or a quotation. If summarization fails, ata tells you and uses excerpts or omits older turns for that request. Side chats never compact the main chat.
+Drag to copy part of the conversation through the same clipboard path as `/copy`. For the terminal's own selection, drag with **Fn** in Terminal.app, **Option** in iTerm2, **Option** in VS Code after enabling `terminal.integrated.macOptionClickForcesSelection`, or usually **Shift** elsewhere.
 
-An answer finished while its note was being edited is marked as using an earlier version. It stays readable while access allows, but is not reused. A changed or excluded source also invalidates a summary based on it. Existing chats keep their stored version checks. Originals stay on disk; ata 0.5.0 ignores the extra summary entry and uses its own history limit.
+When the next main-chat request is estimated to exceed 80% of the model window, ata asks the same model and account to summarize older eligible turns. `/compact` asks now. Both keep a recent tail of up to 40% of the window, subject to space for the question. If nothing is older, `/compact` makes no summary request. **Esc** cancels. Summary calls use tokens. `/summary` opens the saved summary without sending anything. The divider identifies the covered turns. A summary is background, not a source or a quotation. Side chats never compact the main chat.
 
-**긴 대화** · 빈 입력란에서 **Ctrl+F** 또는 `/find 검색어`로 대화를 찾습니다. **Enter**는 이전 결과, **↑**나 **Shift+Enter**는 다음 결과, **Esc**는 맨 아래로 이동합니다. 휠은 세 줄씩 이동합니다. **Option** 또는 **Shift**를 누르고 드래그하면 터미널에서 선택할 수 있습니다. **Ctrl+O**로 12줄을 넘는 메시지를 펼칩니다.
+If an update fails, ata explains why, keeps the last valid summary and shortens only later turns as needed. Automatic updates wait five more turns; `/compact` retries immediately. A completed summary survives a failed answer. When a note changes, earlier answers remain readable while access allows, but the model no longer sees them. A changed or excluded source invalidates a summary based on it. Originals stay on disk; ata 0.5.0 ignores the extra summary entries and uses its own history limit.
 
-다음 요청이 모델 문맥의 80%를 넘을 것으로 예상되면 같은 계정과 모델로 이전 대화를 요약합니다. `/compact`로 지금 요약하고 **Esc**로 중단할 수 있습니다. 요약에도 토큰이 듭니다. `/summary`로 저장된 요약을 확인하세요. 실패하면 알림 후 발췌하거나 일부를 생략합니다. 원문은 남습니다. 답변 도중 수정된 노트의 이전 버전에 근거한 답변은 표시하되 이후 요청과 요약에는 쓰지 않습니다.
+**긴 대화** · 빈 입력란에서 **Ctrl+F** 또는 `/find 검색어`로 대화를 찾습니다. **Enter**는 이전 결과, **↑**나 **Shift+Enter**는 다음 결과, **Esc**는 맨 아래로 이동합니다. 휠은 세 줄씩 이동합니다. 드래그하면 `/copy`와 같은 방식으로 선택한 글을 복사합니다. 터미널 자체 선택은 Terminal.app에서 **Fn**, iTerm2에서 **Option**, VS Code에서 `terminal.integrated.macOptionClickForcesSelection`을 켠 뒤 **Option**, 그 외에는 보통 **Shift**를 누르고 드래그하세요. **Ctrl+O**로 12줄을 넘는 메시지를 펼칩니다.
+
+다음 요청이 문맥의 80%를 넘을 것으로 예상되면 같은 계정과 모델로 이전 대화를 요약합니다. `/compact`도 문맥의 최대 40%에 해당하는 최근 대화를 그대로 두고, 더 오래된 대화가 없으면 요청하지 않습니다. **Esc**로 중단하고 `/summary`로 저장된 요약을 확인하세요. 요약에도 토큰이 듭니다. 실패하면 원인을 알리고 유효한 기존 요약을 유지하며, 다섯 차례 대화 후 또는 `/compact`로 다시 시도합니다. 수정된 노트의 이전 버전에 근거한 답변은 접근 권한이 있는 동안 화면에 남지만 이후 요청과 요약에는 쓰지 않습니다.
 
 ### Editing and recovery
 
@@ -114,15 +116,15 @@ Masked sign-in input never enters history. If a message looks like a secret, ata
 
 Type `/save` or `적어` as a standalone message to preview the latest completed answer or the current `/compose` draft. For an earlier turn, use **Ctrl+O** to find its ID and type `/save <turn-id>`. Check your words, the quoted passages and the agent's interpretation before choosing **Save**. Cancel is the default. A preview is not a fact check: matching a quote does not verify the model's conclusions.
 
-| In the terminal | What it does |
-| --- | --- |
-| `/project create paper \| Research` | Limit a project to the `Research` folder |
-| `/project paper` · `/project off` | Switch scope and start a new conversation |
-| `/search --mode hybrid retrieval` | Combine keyword and link results; inspect the methods with **Ctrl+O** |
-| `/pin 1` · `/exclude 2` · `/style 3` | Curate results by number in the selected project. Style examples are not evidence. |
-| `/audit` · `/drafts` | Inspect note issues or private drafts |
-| `/drafts show 1` · `/drafts recover 1 --fields {"description":"Research note"}` | Review a draft and supply missing facts |
-| `/versions` · `/restore 1` | Preview a previous version; `/undo` is for memory, not notes |
+| In the terminal                                                                 | What it does                                                                       |
+| ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `/project create paper \| Research`                                             | Limit a project to the `Research` folder                                           |
+| `/project paper` · `/project off`                                               | Switch scope and start a new conversation                                          |
+| `/search --mode hybrid retrieval`                                               | Combine keyword and link results; inspect the methods with **Ctrl+O**              |
+| `/pin 1` · `/exclude 2` · `/style 3`                                            | Curate results by number in the selected project. Style examples are not evidence. |
+| `/audit` · `/drafts`                                                            | Inspect note issues or private drafts                                              |
+| `/drafts show 1` · `/drafts recover 1 --fields {"description":"Research note"}` | Review a draft and supply missing facts                                            |
+| `/versions` · `/restore 1`                                                      | Preview a previous version; `/undo` is for memory, not notes                       |
 
 Use `ata project pair paper ~/code/paper` to associate a project with a code folder. Use `ata --project paper search "retrieval"` to select it explicitly. Pass the project by name on commands that write. `ata prefer nature.com --project paper` adds a preference for local ranking of public results. `--mode semantic` or `--embedding` opts in to the local server described below; `--local` disallows embedding requests.
 
@@ -149,13 +151,13 @@ By default `ata mcp` serves search and read. For a narrower connection, first re
 **Markdown templates.** After `ata init`, set `knowledge: {directory: Forms, rules: rules.yaml}` in the profile's `config.yaml`. These paths are relative to the saved vault. Switching the default vault clears this setting. Do not combine it with a private `capture` policy. Make both inputs visible to the active scope. For example, in `rules.yaml`:
 
 ```yaml
-types: {status: Text, rating: Number}
+types: { status: Text, rating: Number }
 templates:
   book:
     folder: Books
     properties:
-      status: {required: true, allowed: [reading, finished]}
-      rating: {required: true, min: 1, max: 5}
+      status: { required: true, allowed: [reading, finished] }
+      rating: { required: true, min: 1, max: 5 }
 ```
 
 Create `Forms/book.md` with YAML frontmatter `status: reading` and a `{{content}}` body. Defaults apply only to new notes. Supply missing values such as `rating` with `--fields '{"rating":4}'`. Other types are `List`, `Checkbox`, `Date`, `DateTime`, and `Tags`; `aliases` and `cssclasses` are lists and `tags` is a tag list. Use `ata --json lint` or `/audit` to inspect issues and template changes without editing notes. A link with no visible target may be outside the active scope. Edits of existing notes under these rules stay in private drafts for manual application because external editors need not respect the lock. Use `/save` on a `/verify` result to review the original evidence before saving.
@@ -179,7 +181,12 @@ One matching template can be selected automatically. Template layout is advisory
 **Optional embeddings.** Set `state/embedding.json` only if you trust a running local server. Replace the example model and dimension with the server's actual values:
 
 ```json
-{"version":1,"endpoint":"http://127.0.0.1:11434/v1/embeddings","model":"local-name","dimensions":768}
+{
+  "version": 1,
+  "endpoint": "http://127.0.0.1:11434/v1/embeddings",
+  "model": "local-name",
+  "dimensions": 768
+}
 ```
 
 Embedding requests send eligible text and the query to that server. A loopback address does not guarantee the server itself stays offline. ata does not download a model. Keyword and link search do not require one.

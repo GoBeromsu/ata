@@ -12,7 +12,7 @@ import { provider } from "./provider.ts";
 test("Manual compaction is admitted, durable and never silently crosses models", async (t) => {
   const f = await provider(t, { alternate: true });
   const chat: Chat = { turns: [] };
-  f.behavior.answer = "blue bird";
+  f.behavior.answer = `blue bird ${"한".repeat(6500)}`;
   await converse(f.ws, chat, "first fact", send());
   f.behavior.answer = "SAVED_DETAIL";
   await compactChat(f.ws, chat, send().signal);

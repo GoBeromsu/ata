@@ -23,10 +23,12 @@ import { effortName, type Workspace } from "./config.ts";
 import {
   authorized,
   budget,
+  canSendHistory,
   context,
   currentScope,
   estimate,
   type History,
+  historyAccess,
   inputRoom,
   type Omissions,
   type Origin,
@@ -386,8 +388,8 @@ export async function respondCore(
     }
     const omissions = job.omissions ?? { compressed: [], omitted: 0, restricted: 0, excerpts: 0 };
     const eligible = (job.history ?? []).filter((turn) => {
-      if (turn.reply.provider === provider && authorized(ws, turn, mode === "side")) return true;
-      omissions.restricted++;
+      if (turn.reply.provider === provider && canSendHistory(ws, turn, mode === "side")) return true;
+      if (!historyAccess(ws, turn)) omissions.restricted++;
       return false;
     });
     const latest = eligible.at(-1);
@@ -556,7 +558,7 @@ export async function respondCore(
     function checkHistory() {
       checkScope();
       if (
-        origins.some((turn) => !authorized(ws, turn)) ||
+        origins.some((turn) => !canSendHistory(ws, turn, mode === "side")) ||
         (chat && items.length && latest && !authorized(ws, latest))
       )
         throw new SourceEdited();

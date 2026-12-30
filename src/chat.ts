@@ -16,10 +16,11 @@ import {
 import type { Workspace } from "./config.ts";
 import {
   authorized,
+  canSendHistory,
   currentScope,
+  historyAccess,
   type Omissions,
   type Origin,
-  readable,
   selectHistory,
 } from "./context.ts";
 import {
@@ -43,7 +44,14 @@ import {
 } from "./safety.ts";
 import { accessRevision, noteStamp } from "./scope.ts";
 import { type Effort, type Exchange, type Execution, replyText, runtime, type Usage } from "./senpi.ts";
-import { type Memory, type Summary, verified } from "./summary.ts";
+import {
+  combined,
+  delaySchema,
+  type Memory,
+  type Summary,
+  type SummaryDelay,
+  verified,
+} from "./summary.ts";
 import type { Evidence } from "./vault.ts";
 
 export { context, withChatScope } from "./context.ts";
@@ -63,8 +71,9 @@ type Details = {
   reasoning?: boolean;
   thinking?: Effort;
 };
-export type Turn = Exchange & Details & { readonly sessionId?: string };
+export type Turn = Exchange & Details & { readonly sessionId?: string; editedNote?: string };
 export type PendingTurn = {
+  usage?: Usage;
   id: string;
   query: string;
   at: number;
@@ -88,6 +97,7 @@ export type PendingTurn = {
   revision?: string;
 };
 export type Chat = {
+  summaryDelay?: SummaryDelay;
   summary?: Summary;
   summaryInvalid?: boolean;
   compactUsage?: Usage;
@@ -198,6 +208,44 @@ function recordAttempt(
 
 const changedElsewhere = "This session changed in another terminal. Reopen it with /sessions.";
 
+function refreshHistory(ws: Workspace, chat: Chat) {
+  if (!chat.turns.at(-1)?.origin) return;
+  const visible = chat.turns.filter((turn) => {
+    const state = historyAccess(ws, turn);
+    turn.editedNote = state?.edited;
+    return !!state;
+  });
+  chat.restricted = (chat.restricted ?? 0) + chat.turns.length - visible.length;
+  chat.turns = visible;
+  if (chat.summary && !authorized(ws, chat.summary)) {
+    chat.summaryInvalid = true;
+    chat.summary = undefined;
+  }
+}
+
+function sessionMemory(chat: Chat, sm?: SessionManager): Memory {
+  const memory: Memory = {
+    completed: chat.turns.length + (chat.restricted ?? 0),
+    summary: chat.summary,
+    invalid: chat.summaryInvalid,
+    delay: chat.summaryDelay,
+    save() {
+      if (!sm) return;
+      if (memory.summary !== chat.summary || chat.summaryInvalid) {
+        sm.appendCustomEntry("ata-summary", memory.summary ?? null);
+        chat.summary = memory.summary;
+        chat.summaryInvalid = false;
+      }
+      if (memory.delay !== chat.summaryDelay) {
+        sm.appendCustomEntry("ata-summary-delay", memory.delay ?? null);
+        chat.summaryDelay = memory.delay;
+      }
+      chat.leaf = sm.getLeafId();
+    },
+  };
+  return memory;
+}
+
 // /compact is not a question: never create an unanswered row or advance a retry.
 export async function compactChat(ws: Workspace, chat: Chat, signal: AbortSignal) {
   const { file, id } = chat;
@@ -236,10 +284,11 @@ export async function compactChat(ws: Workspace, chat: Chat, signal: AbortSignal
       const model = rt.getPhysicalModel(provider, modelId);
       if (!model) return false;
       const turns = chat.turns.filter(
-        (turn) => turn.reply.provider === provider && authorized(ws, turn),
+        (turn) => turn.reply.provider === provider && canSendHistory(ws, turn),
       );
+      refreshHistory(ws, chat);
       if (!turns.length) return false;
-      const memory: Memory = { summary: chat.summary };
+      const memory = sessionMemory(chat, sm);
       await selectHistory({ ws, runtime: rt, model, choice, signal, memory, check }, turns, {
         manual: true,
         prompt: "",
@@ -248,12 +297,7 @@ export async function compactChat(ws: Workspace, chat: Chat, signal: AbortSignal
       });
       check();
       chat.compactUsage = memory.usage;
-      if (!memory.summary || !verified(ws, turns, memory.summary)) return false;
-      sm.appendCustomEntry("ata-summary", memory.summary);
-      chat.leaf = sm.getLeafId();
-      chat.summary = memory.summary;
-      chat.summaryInvalid = false;
-      return true;
+      return memory.failure ?? memory.updated ?? false;
     },
     false,
   );
@@ -297,6 +341,8 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
   for (const entry of await sm.getEntries()) {
     signal.throwIfAborted();
     if (entry.type === "custom" && entry.customType === "ata-summary") saved = entry.data;
+    if (entry.type === "custom" && entry.customType === "ata-summary-delay")
+      chat.summaryDelay = delaySchema.safeParse(entry.data).data;
     if (entry.type === "custom" && entry.customType === "ata-project" && typeof entry.data === "string")
       chat.project = entry.data;
     if (entry.type === "custom" && entry.customType === "ata-model" && typeof entry.data === "string")
@@ -325,6 +371,7 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
       const row = unanswered.find((p) => p.id === data?.id);
       if (row && Number.isSafeInteger(data.attempt) && data.attempt >= row.attempt) {
         row.attempt = data.attempt;
+        row.usage = data.usage;
         if (data.model) row.model = data.model;
         row.thinking = data.thinking;
         row.binding = data.binding;
@@ -356,7 +403,7 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
     if (m.role === "assistant" && m.stopReason === "stop") {
       const row = details.turnId ? unanswered.find((p) => p.id === details.turnId) : unanswered.at(-1);
       if (!row) continue;
-      const turn = {
+      const turn: Turn = {
         ...details,
         query: row.query,
         at: row.position ?? row.at,
@@ -365,10 +412,9 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
         sessionId: chat.id,
       };
       chat.binding = turn.binding;
-      if (
-        readable(ws, turn) ||
-        (!turn.origin && !chat.project && !turn.sources.length && !("chatScope" in ws))
-      )
+      const access = historyAccess(ws, turn);
+      turn.editedNote = access?.edited;
+      if (access || (!turn.origin && !chat.project && !turn.sources.length && !("chatScope" in ws)))
         chat.turns.push(turn);
       else chat.restricted = (chat.restricted ?? 0) + 1;
       unanswered.splice(unanswered.indexOf(row), 1);
@@ -512,11 +558,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         p.origin = undefined;
       }
     }
-    if (previous?.origin) {
-      const visible = chat.turns.filter((turn) => readable(ws, turn));
-      chat.restricted = (chat.restricted ?? 0) + chat.turns.length - visible.length;
-      chat.turns = visible;
-    }
+    refreshHistory(ws, chat);
     chat.model = model;
     const omissions: Omissions = {
       compressed: [],
@@ -525,7 +567,8 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       excerpts: (chat.excerpts?.length ?? 0) - items.length,
     };
     const meta: Details = { sources: [], turnId: row?.id, omissions };
-    const memory: Memory = { summary: chat.summary, invalid: chat.summaryInvalid };
+    const memory = sessionMemory(chat, sm);
+    meta.usage = row?.usage;
     const background = hasProtectedContent(chat) ? undefined : hooks.background?.at(-1);
     const parent =
       hooks.parent ?? (background && { id: background.sessionId, binding: background.binding });
@@ -622,7 +665,9 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
             hooks.onText?.(text);
           },
           onUsage: (usage) => {
-            meta.usage = usage;
+            meta.usage = combined(meta.usage, usage);
+            memory.usage = undefined;
+            if (row) row.usage = meta.usage;
           },
           onPartial: () => {
             meta.partial = true;
@@ -638,9 +683,11 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       signal.throwIfAborted();
       const cited = new Set([...replyText(reply).matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
       if (cited.size) meta.sources = items.map(({ text: _, ...ref }) => ref);
-      if (!authorized(ws, meta)) {
+      const state = historyAccess(ws, meta);
+      if (!state) throw new SourceEdited();
+      if (state.edited) {
         meta.earlier = true;
-        if (!readable(ws, { ...meta, query, at, reply })) throw new SourceEdited();
+        refreshHistory(ws, chat);
         if (memory.summary && !authorized(ws, memory.summary)) {
           memory.summary = undefined;
           omissions.invalid = true;
@@ -648,15 +695,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       }
       chat.excerpts = items.filter((_, i) => cited.has(i + 1)).slice(0, 5);
       if (sm) {
-        if (
-          memory.summary?.fingerprint !== chat.summary?.fingerprint ||
-          memory.summary?.model !== chat.summary?.model ||
-          chat.summaryInvalid
-        ) {
-          sm.appendCustomEntry("ata-summary", memory.summary ?? null);
-          chat.summary = memory.summary;
-          chat.summaryInvalid = false;
-        }
+        if (omissions.invalid) memory.save?.();
         chat.compactUsage = undefined;
         sm.appendCustomEntry("ata-references", meta);
         sm.appendMessage(reply);
@@ -667,12 +706,20 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       chat.unanswered = chat.unanswered?.filter(
         (p) => p.id !== row?.id && !row?.supersedes?.includes(p.id),
       );
-      const turn = { query, at: row?.position ?? at, reply, ...meta, sessionId };
+      const turn = {
+        query,
+        at: row?.position ?? at,
+        reply,
+        ...meta,
+        sessionId,
+        editedNote: state.edited,
+      };
       chat.binding = meta.binding;
       chat.turns.push(turn);
       syncPending(chat);
       return turn;
     } catch (error) {
+      if (row?.usage) record();
       if (row) hooks.onFailedTurn?.(row.id);
       if (row && error instanceof PassingError) {
         row.cause = error.cause;
