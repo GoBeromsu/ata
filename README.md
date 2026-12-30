@@ -15,7 +15,7 @@ ata
 
 Use `/login` to connect a provider through Senpi, then choose a model. **Enter** selects it and remembers it for every folder and restart. **Ctrl+S** also saves the current folder as your default. `--model` and `/model off` apply to one session; `ata model off` clears the remembered model. `ata .` explicitly opens the current folder.
 
-The reasoning effort you choose with **Shift+Tab** or `/thinking` is remembered the same way, also for `ata -p`, `ask`, `compose`, `verify` and `research`. The status line shows the level that will be sent. If a model does not support your level, ata uses that model's default and keeps your choice for the others. A reopened chat keeps the effort of its last turn. A question that failed keeps its level until you choose another one, then `/resume` or **Enter** sends the new one. An effort chosen while `--model` is in use lasts for that session.
+The reasoning effort you choose with **Shift+Tab** or `/thinking` is remembered the same way, also for `ata -p`, `ask`, `compose`, `verify` and `research`. The status line shows the level that will be sent. If a model does not support your level, ata uses that model's default and keeps your choice for the others. A reopened chat keeps the effort of its last turn. A question that failed keeps its level until you choose another one. The latest choice then applies to every unanswered question of the chat, whichever model it failed on. An effort chosen while `--model` is in use lasts for that session.
 
 A question asked in any folder, in the terminal or with `ata -p`, can send relevant excerpts to the remembered model's provider. Opening ata sends it nothing. To keep a folder local, start with `ata --local`. `/search` needs no account.
 

@@ -1127,6 +1127,11 @@ test("/copy takes the result on screen, and the chat answer once the result is c
   await term.enter("/copy");
   await term.see(/Copied the last answer/);
   assert.equal(await board.read(), "Chat **answer**");
+  await term.enter("/help");
+  await term.see(/Commands/);
+  await term.enter("/copy");
+  await term.see(/Copied the last chat answer/);
+  assert.equal(await board.read(), "Chat **answer**");
   await term.close();
 });
 

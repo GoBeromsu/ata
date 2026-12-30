@@ -527,6 +527,7 @@ const korean: [RegExp, string][] = [
   [/^Save preview changed|^Review the original preview/, "미리보기가 바뀌었습니다. 다시 확인하세요."],
   [/^Semantic search sends/, "의미 검색은 노트 내용을 임베딩 서버로 보냅니다. --local 없이 실행하세요."],
   [/^Choose a search mode/, "검색 방식은 lexical, semantic, graph, hybrid 중 하나입니다."],
+  [/^This session changed/, "다른 터미널에서 이 대화가 바뀌었습니다. /sessions 로 다시 여세요."],
   [/^Change held/, "변경을 보류했습니다. 복구 저장소, 정책, Git 승인을 확인하세요."],
 ];
 export function localized(message: string, t: Translate) {

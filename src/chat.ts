@@ -108,10 +108,14 @@ export function activePending(chat: Chat) {
   return chat.unanswered?.filter((row) => !hidden.has(row.id)) ?? [];
 }
 
-function defaultPending(chat: Chat) {
-  return activePending(chat).find(
+function waiting(chat: Chat) {
+  return activePending(chat).filter(
     (row) => !row.cancelled || !chat.turns.some((turn) => turn.at > row.at),
   );
+}
+
+function defaultPending(chat: Chat) {
+  return waiting(chat)[0];
 }
 
 function syncPending(chat: Chat) {
@@ -124,10 +128,30 @@ export function pendingTurn(chat: Chat, id?: string) {
   return pending;
 }
 
-// The level that a question still waiting for an answer keeps when it is sent again.
-export function pendingEffort(chat: Chat, model: string | undefined) {
-  const pending = defaultPending(chat);
-  return pending?.model === model ? pending?.thinking : undefined;
+// A question goes back to its own model, unless the provider rejected that model.
+export function resumable(row: PendingTurn, model: string | undefined) {
+  return !!model && (!row.model || row.model === model || row.failureCode === "model_not_found");
+}
+
+// The unanswered question that this text repeats, or else the one that /resume sends with this model.
+export function waitingQuestion(chat: Chat, model: string | undefined, input = "") {
+  const rows = waiting(chat);
+  if (!rows.length) return;
+  const query = normalizeQuestion(input);
+  const same = rows.filter((row) => row.query === query);
+  return same.findLast(needsRecovery) ?? same.at(-1) ?? rows.find((row) => resumable(row, model));
+}
+
+// The level to ask for: the question's own, else the chosen one, else that of the last answer.
+// respond() fits it to the model.
+export function nextEffort(
+  chat: Chat,
+  model: string | undefined,
+  choice?: Effort,
+  question?: PendingTurn,
+) {
+  const last = chat.model === model ? chat.turns.at(-1)?.thinking : undefined;
+  return question?.thinking ?? choice ?? last;
 }
 
 function recordAttempt(sm: SessionManager, chat: Chat, { query: _, at: __, ...attempt }: PendingTurn) {
@@ -137,10 +161,9 @@ function recordAttempt(sm: SessionManager, chat: Chat, { query: _, at: __, ...at
 
 const changedElsewhere = "This session changed in another terminal. Reopen it with /sessions.";
 
-// A level chosen after questions failed replaces theirs, also after a restart.
+// The latest choice replaces the level of every unanswered question, also after a restart.
 export async function setPendingEffort(ws: Workspace, chat: Chat, thinking: Effort) {
-  const rows = activePending(chat).filter((row) => row.model === ws.config.model);
-  for (const row of rows) row.thinking = thinking;
+  const rows = activePending(chat);
   const { file } = chat;
   if (!rows.length || !file) return;
   await exclusive(
@@ -148,7 +171,10 @@ export async function setPendingEffort(ws: Workspace, chat: Chat, thinking: Effo
     async () => {
       const sm = SessionManager.open(file, dir(ws));
       if (sm.getLeafId() !== chat.leaf) throw new UserError(changedElsewhere);
-      for (const row of rows) recordAttempt(sm, chat, row);
+      for (const row of rows) {
+        recordAttempt(sm, chat, { ...row, thinking });
+        row.thinking = thinking;
+      }
     },
     false,
   );
@@ -278,6 +304,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
   if (retry && (side || retry.query !== query || (!replacement && retry.model !== model) || !chat.file))
     throw new UserError("Select the original conversation and model with /model before retrying.");
   const at = retry?.at ?? Date.now();
+  const thinking = nextEffort(chat, model, hooks.thinking, retry);
   const signal = AbortSignal.any([hooks.signal, AbortSignal.timeout(ws.config.limits.seconds * 1000)]);
   const send = async (sm?: SessionManager) => {
     signal.throwIfAborted();
@@ -305,7 +332,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
           at,
           model,
           attempt: 1,
-          thinking: hooks.thinking,
+          thinking,
           revision,
           supersedes: hooks.supersedes,
           recovery: hooks.recovery,
@@ -360,10 +387,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         onExecution(execution) {
           meta.execution = execution;
         },
-        thinking:
-          retry && !replacement
-            ? (retry.thinking ?? hooks.thinking)
-            : (hooks.thinking ?? (same ? previous?.thinking : undefined)),
+        thinking,
         admission: {
           resume: !!retry,
           denied: retry?.denied || !!refused,
@@ -393,7 +417,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
           },
         },
         onReady(level) {
-          if (row && row.thinking !== level) {
+          if (row && !row.thinking) {
             row.thinking = level;
             record();
           }

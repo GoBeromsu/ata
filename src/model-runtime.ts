@@ -404,8 +404,6 @@ export async function respondCore(
       job.thinking && getSupportedThinkingLevels(model).includes(job.thinking)
         ? job.thinking
         : undefined;
-    if (job.admission?.resume && job.thinking && !thinkingLevel)
-      throw new UserError("The previous effort is unavailable. Check /thinking before sending.");
     const { session } = await createAgentSession({
       cwd,
       agentDir: cwd,
@@ -419,8 +417,6 @@ export async function respondCore(
       customTools,
     });
     active = session;
-    if (job.admission?.resume && job.thinking && session.thinkingLevel !== job.thinking)
-      throw new UserError("The previous effort is unavailable. Check /thinking before sending.");
     job.onReady?.(session.thinkingLevel);
     if (history.length) prior = await session.getSessionStats();
     await session.bindExtensions({});

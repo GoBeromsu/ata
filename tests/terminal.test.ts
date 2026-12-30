@@ -1252,3 +1252,241 @@ test("Keys typed while a level is chosen or saved are kept, and Enter waits for 
   assert.deepEqual(f.sent(), [["reasoner", "high"]]);
   assert.match(await readFile(f.config, "utf8"), /^effort: high$/m);
 });
+
+const on = (model: string, level: string) =>
+  new RegExp(`◢ ${model} +· +${level}[\\s\\S]*Type your message`);
+// The start screen can show the same level while the chat is still opening and typing is ignored.
+const reopened = (model: string, level: string) =>
+  new RegExp(`› One[\\s\\S]*${on(model, level).source}`);
+async function effort(term: Terminal, model: string, level: string) {
+  await term.enter(`/thinking ${level}`);
+  await term.see(on(model, level));
+}
+async function use(term: Terminal, model: string, shown: string) {
+  await term.enter(`/model fixture/${model}`);
+  await term.see(on(model, shown));
+}
+// Sends again without answering yet, and returns the screen while the question is being answered.
+async function answering(f: Awaited<ReturnType<typeof reasoning>>, term: Terminal, send: () => unknown) {
+  const started = Promise.withResolvers<void>();
+  f.behavior.onStart = started.resolve;
+  f.behavior.mode = "stall";
+  await send();
+  await started.promise;
+  const shown = await term.see(/Thinking[\s\S]*Queue a message/);
+  f.behavior.onStart = () => {};
+  f.behavior.mode = "answer";
+  return shown;
+}
+
+test("The latest effort applies to questions that failed on either model, fitted to each", async (t) => {
+  const f = await reasoning(t);
+  const term = await launch(t, f, [], 80, 40);
+  await effort(term, "reasoner", "high");
+  await fail(f, term, "One");
+  await use(term, "limited", "low");
+  await effort(term, "limited", "low");
+  const second = await fail(f, term, "Two");
+  const third = await fail(f, term, "Three");
+  await use(term, "reasoner", "low");
+  await effort(term, "reasoner", "minimal");
+  await use(term, "limited", "minimal");
+  await term.enter(`/resume turn ${second}`);
+  await term.see(/Plain reply[\s\S]*◢ limited +· +minimal[\s\S]*Type your message/);
+  // limited has no high: the choice is fitted and never refused.
+  await use(term, "reasoner", "minimal");
+  await effort(term, "reasoner", "high");
+  await use(term, "limited", "low");
+  await term.enter(`/resume turn ${third}`);
+  await term.see(/Plain reply[\s\S]*Plain reply[\s\S]*◢ limited +· +low[\s\S]*Type your message/);
+  await use(term, "reasoner", "high");
+  await term.enter("/resume");
+  await term.see(/(?:Plain reply[\s\S]*){3}◢ reasoner +· +high[\s\S]*Type your message/);
+  await term.close();
+  assert.deepEqual(f.sent(), [
+    ["limited", "minimal"],
+    ["limited", "low"],
+    ["reasoner", "high"],
+  ]);
+});
+
+test("A refused question typed again after sign-in uses an effort chosen on another model", async (t) => {
+  const f = await reasoning(t);
+  const term = await launch(t, f, [], 80, 40);
+  await effort(term, "reasoner", "high");
+  await fail(f, term, "One");
+  await use(term, "limited", "low");
+  await effort(term, "limited", "low");
+  f.behavior.mode = "expired";
+  await term.enter("Two");
+  await term.see(/401[\s\S]*Not now/);
+  term.send("\x1b[B");
+  await term.see(/→ Not now/);
+  term.send("\r");
+  await term.see(/│ › Two/);
+  term.send("\x03");
+  await term.see(/Type your message/);
+  await use(term, "reasoner", "low");
+  await effort(term, "reasoner", "minimal");
+  await use(term, "limited", "minimal");
+  await term.enter("Two");
+  await term.see(/Sign in to fixture/);
+  term.send("\r");
+  await term.see(/Hidden input/);
+  await term.enter(f.secret);
+  await term.see(/Press Enter to send[\s\S]*◢ limited +· +minimal[\s\S]*│ › Two/);
+  f.behavior.mode = "answer";
+  f.requests.length = 0;
+  term.send("\r");
+  await term.see(/Plain reply[\s\S]*◢ limited +· +minimal[\s\S]*Type your message/);
+  await term.close();
+  assert.deepEqual(f.sent(), [["limited", "minimal"]]);
+});
+
+test("Without a later choice, questions that failed on two models keep their own effort after a restart", async (t) => {
+  const f = await reasoning(t);
+  const term = await launch(t, f, [], 80, 40);
+  await effort(term, "reasoner", "high");
+  await fail(f, term, "One");
+  await use(term, "limited", "low");
+  const second = await fail(f, term, "Two");
+  await term.close();
+  await writeFile(
+    f.config,
+    (await readFile(f.config, "utf8")).replace("effort: high", "effort: minimal"),
+  );
+  const next = await launch(t, f, ["-c"], 80, 40);
+  await next.see(reopened("limited", "low"));
+  const shown = await answering(f, next, () => next.enter(`/resume turn ${second}`));
+  assert.match(shown, /◢ limited +· +low/);
+  next.send("\x1b");
+  await next.see(/Cancelled[\s\S]*◢ limited +· +low/);
+  await use(next, "reasoner", "high");
+  await next.enter("/resume");
+  await next.see(/Plain reply[\s\S]*Type your message/);
+  await next.close();
+  assert.deepEqual(f.sent(), [
+    ["limited", "low"],
+    ["reasoner", "high"],
+  ]);
+});
+
+test("An effort chosen on another model is used for the failed question and for new ones", async (t) => {
+  const f = await reasoning(t);
+  const term = await launch(t, f, []);
+  await effort(term, "reasoner", "high");
+  await fail(f, term, "One");
+  await use(term, "limited", "low");
+  await effort(term, "limited", "low");
+  await use(term, "reasoner", "low");
+  await term.enter("New question");
+  await term.see(/Plain reply[\s\S]*◢ reasoner +· +low[\s\S]*Type your message/);
+  await term.close();
+  const next = await launch(t, f, ["-c"]);
+  await next.see(reopened("reasoner", "low"));
+  await next.enter("/resume");
+  await next.see(/Plain reply[\s\S]*Plain reply[\s\S]*◢ reasoner +· +low[\s\S]*Type your message/);
+  await next.close();
+  assert.deepEqual(f.sent(), Array(2).fill(["reasoner", "low"]));
+});
+
+test("Of two questions with different efforts, the screen shows the one typed or being answered", async (t) => {
+  const f = await reasoning(t);
+  const term = await launch(t, f, []);
+  await effort(term, "reasoner", "high");
+  await fail(f, term, "One");
+  const second = await fail(f, term, "Two");
+  await term.close();
+  // A chat file from an earlier version: a later choice reached only one question.
+  const { sessions } = await import("../src/chat.ts");
+  const [saved] = await sessions(f.ws, AbortSignal.timeout(5000));
+  assert.ok(saved);
+  const lines = (await readFile(saved.path, "utf8")).split("\n").map((line) => {
+    const entry = line ? JSON.parse(line) : {};
+    if (entry.customType !== "ata-attempt" || !entry.data.id.startsWith(second)) return line;
+    return JSON.stringify({ ...entry, data: { ...entry.data, thinking: "low" } });
+  });
+  await writeFile(saved.path, lines.join("\n"));
+  const next = await launch(t, f, ["-c"]);
+  await next.see(reopened("reasoner", "high"));
+  next.send("Two");
+  await next.see(/◢ reasoner +· +low[\s\S]*│ › Two/);
+  next.send("\x03");
+  await next.see(on("reasoner", "high"));
+  const shown = await answering(f, next, () => next.enter(`/resume turn ${second}`));
+  assert.match(shown, /◢ reasoner +· +low/);
+  next.send("\x1b");
+  await next.see(/Cancelled[\s\S]*◢ reasoner +· +high[\s\S]*Type your message/);
+  await next.enter("Two");
+  await next.see(/Plain reply[\s\S]*◢ reasoner +· +high[\s\S]*Type your message/);
+  await next.close();
+  assert.deepEqual(f.sent(), Array(2).fill(["reasoner", "low"]));
+});
+
+test("A question rejected with its model returns to the chosen effort on a model that supports it", async (t) => {
+  const f = await reasoning(t, "limited");
+  await writeFile(f.config, `${await readFile(f.config, "utf8")}effort: high\n`);
+  const term = await launch(t, f, []);
+  await term.see(on("limited", "low"));
+  f.behavior.mode = "unsupported";
+  await term.enter("One");
+  await term.see(/unavailable for this\s+account[\s\S]*│ › One/);
+  f.behavior.mode = "answer";
+  term.send("\x0c");
+  await term.see(/Choose a model/);
+  term.send("reasoner");
+  await term.see(/→ reasoner/);
+  term.send("\r");
+  await term.see(/◢ reasoner +· +high[\s\S]*│ › One/);
+  term.send("\r");
+  await term.see(/Plain reply[\s\S]*Type your message/);
+  await term.close();
+  assert.deepEqual(f.sent(), [
+    ["limited", "low"],
+    ["reasoner", "high"],
+  ]);
+});
+
+test("A question rejected with its model is shown as next, with its own effort, on another model", async (t) => {
+  const f = await reasoning(t, "limited");
+  await writeFile(f.config, `${await readFile(f.config, "utf8")}effort: high\n`);
+  const term = await launch(t, f, []);
+  await term.see(on("limited", "low"));
+  f.behavior.mode = "unsupported";
+  await term.enter("One");
+  await term.see(/unavailable for this\s+account[\s\S]*│ › One/);
+  term.send("\x03");
+  await term.see(/Type your message/);
+  await term.close();
+  await writeFile(
+    f.config,
+    (await readFile(f.config, "utf8")).replace("effort: high", "effort: minimal"),
+  );
+  f.behavior.mode = "answer";
+  f.requests.length = 0;
+  const next = await launch(t, f, ["-c"]);
+  await next.see(reopened("limited", "low"));
+  await use(next, "reasoner", "high");
+  await next.enter("/resume");
+  await next.see(/Plain reply[\s\S]*Type your message/);
+  await next.close();
+  assert.deepEqual(f.sent(), [["reasoner", "high"]]);
+});
+
+test("When another terminal changed the chat, the effort is saved and only the open question keeps its own", async (t) => {
+  const f = await reasoning(t);
+  const term = await launch(t, f, []);
+  await effort(term, "reasoner", "high");
+  await fail(f, term, "One");
+  const other = await launch(t, f, ["-c"]);
+  await other.see(reopened("reasoner", "high"));
+  await other.enter("/resume");
+  await other.see(/Plain reply[\s\S]*Type your message/);
+  await other.close();
+  await term.enter("/thinking low");
+  const shown = await term.see(/Effort saved\. Unanswered questions keep theirs/);
+  assert.match(shown, /changed in\s+another terminal[\s\S]*◢ reasoner +· +high/);
+  assert.doesNotMatch(shown, /this session only/);
+  await term.close();
+  assert.match(await readFile(f.config, "utf8"), /^effort: low$/m);
+});
