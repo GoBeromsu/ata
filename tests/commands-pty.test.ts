@@ -183,6 +183,166 @@ const draftText = /│ › Harbor draft/;
 const sensitiveText = "Budget token: abc123XYZ per call";
 const sensitiveEditor = /│ › Budget token: abc123XYZ per call +│/;
 
+for (const live of [true, false])
+  test(`Prompt follow-up: queued refusal with ${live ? "live" : "empty"} editor`, async (t) => {
+    const gate = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const f = await provider(t, { replyGate: gate.promise });
+    f.behavior.answer = "First answer";
+    f.behavior.onStart = started.resolve;
+    const term = await launch(t, f, chatArgs);
+    try {
+      await term.see(empty);
+      await term.enter("Slow one");
+      await bounded(started.promise, () => "First request missing");
+      await term.enter(sensitiveText);
+      await term.see(/↳ +Budget/);
+      if (live) {
+        term.send("Live typing");
+        await term.see(/│ › Live typing/);
+      }
+    } finally {
+      gate.resolve();
+    }
+    const rejected = await term.see(/First answer[\s\S]*sensitive/);
+    if (live) {
+      assert.match(rejected, /│ › Live typing/);
+      assert.match(rejected, /↑|Up/);
+      term.send(" goes on");
+      await term.see(/│ › Live typing goes on/);
+      term.send(`\x01${up}`);
+    }
+    await term.see(sensitiveEditor);
+    term.signal("SIGTERM");
+    assert.equal(await term.exitCode(), 0);
+    assert.equal(f.requests.length, 1);
+  });
+
+for (const command of ["/quit", "/exit"])
+  for (const tab of [true, false])
+    test(`Prompt follow-up: ${command} with ${tab ? "Tab" : "spaces"} exits on second confirmation`, async (t) => {
+      const f = await fixture(t);
+      const term = await launch(t, f, []);
+      await term.see(empty);
+      term.send(`${sensitiveText}\x03`);
+      await term.see(empty);
+      for (let i = 0; i < 2; i++) {
+        if (tab) {
+          term.send(command === "/exit" ? "/exi" : "/qu");
+          await term.see(new RegExp(`› ${command} +Exit`));
+          term.send("\t");
+          await term.see(new RegExp(`│ › ${command} +│`));
+          term.send("\r");
+        } else await term.enter(`${command}  `);
+        if (!i) await term.see(/sensitive[\s\S]*Type your message/);
+      }
+      assert.equal(await term.exitCode(), 0);
+    });
+
+test("Prompt follow-up: remember restores the refused command and identifies mixed case bearer", async (t) => {
+  const f = await fixture(t);
+  const term = await launch(t, f, []);
+  await term.see(empty);
+  await term.enter("/remember please use bEaReR example123");
+  await term.see(/Bearer \[redacted\][\s\S]*│ › \/remember please use bEaReR example123/);
+  term.send("\x15");
+  await term.see(empty);
+  term.send(up);
+  await term.see(/│ › \/remember please use bEaReR example123/);
+  term.signal("SIGHUP");
+  assert.equal(await term.exitCode(), 0);
+  assert.ok(!(await tree(f.ws.state)).includes("pending"));
+});
+
+test("Prompt follow-up: bearer rejection points to the credential regardless of case", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  // The previous notice stays visible while typing. Match this submission's own hint.
+  for (const [prefix, key] of [
+    ["please use", "bearer"],
+    ["please try", "BEARER"],
+  ]) {
+    await term.enter(`${prefix} ${key} demoValue`);
+    await term.see(
+      new RegExp(`near ${prefix} Bearer \\[redacted\\][\\s\\S]*│ › ${prefix} ${key} demoValue`),
+    );
+    term.send("\x15");
+    await term.see(empty);
+  }
+  term.signal("SIGTERM");
+  assert.equal(await term.exitCode(), 0);
+  assert.equal(f.requests.length, 0);
+});
+
+for (const direction of ["up", "down"])
+  test(`Prompt follow-up: wrapped ${direction} stays inside the recalled prompt`, async (t) => {
+    const f = await fixture(t);
+    const term = await launch(t, f, [], { cols: 50 });
+    await term.see(empty);
+    term.send(`Older\x03${"a".repeat(140)}`);
+    await term.see(/a{30}[\s\S]*a{30}[\s\S]*a{30}[\s\S]*a{10}/);
+    term.send("\x03");
+    await term.see(empty);
+    term.send(up);
+    await term.see(/│ › a{30}/);
+    term.send(direction === "up" ? `${up}X` : "\x01\x1b[BX");
+    await term.see(/│ › a{30}[\s\S]*X[\s\S]*a{10}/);
+    await term.close();
+  });
+
+test("Prompt follow-up: history changes from the middle of the first and last wrapped rows", async (t) => {
+  const f = await fixture(t);
+  const term = await launch(t, f, [], { cols: 50 });
+  await term.see(empty);
+  term.send(`Older\x03${"a".repeat(140)}\x03Live`);
+  await term.see(/│ › Live/);
+  term.send(`\x01${up}`);
+  await term.see(/│ › a{30}/);
+  term.send(up.repeat(4));
+  await term.see(/│ › Older/);
+  term.send("\x1b[B");
+  await term.see(/│ › a{30}/);
+  term.send("\x1b[D\x1b[B");
+  await term.see(/│ › Live/);
+  await term.close();
+});
+
+for (const recover of [true, false])
+  test(`Prompt follow-up: history ${recover ? "retries" : "reports failure"} at exit`, async (t) => {
+    const f = await fixture(t);
+    const hook = join(f.root, "fail-write.mjs");
+    await writeFile(
+      hook,
+      `import fs from "node:fs";
+    const rename=fs.rename;
+    let attempts=0;
+    fs.rename=(from,to,done)=>{
+      if(to.endsWith(".v1.jsonl")){
+        fs.writeFileSync("attempts",String(++attempts));
+        if(attempts===1||${!recover})return done(Object.assign(new Error("fixture"),{code:"ENOSPC"}));
+      }
+      return rename(from,to,done);
+    };`,
+    );
+    const term = await launch(t, f, [], { node: ["--import", hook] });
+    await term.see(empty);
+    term.send("Unsaved line\x03");
+    const attempts = () => readFile(join(f.root, "attempts"), "utf8");
+    await fileState(f.root, async () => (await attempts()) === "1" || undefined);
+    await term.close();
+    const after = term.bytes().split("\x1b[?1049l").at(-1) ?? "";
+    if (recover) {
+      assert.doesNotMatch(after, /not saved/i);
+      const next = await launch(t, f, []);
+      await next.see(empty);
+      next.send(up);
+      await next.see(/│ › Unsaved line/);
+      await next.close();
+    } else assert.match(after, /history.*not saved/i);
+    assert.equal(await attempts(), "2");
+  });
+
 for (const route of ["Enter", "/btw", "Ctrl+C", "Esc twice", "queue", "side", "picker", "edit"]) {
   test(`Session prompts: ${route} keeps sensitive text in memory only`, async (t) => {
     const f = await provider(t);
@@ -379,6 +539,7 @@ for (const damage of ["oversize", "permissions", "crash copies"]) {
     assert.ok(start.replace(/\s/g, "").includes(name));
     const [aside] = await readdir(dir);
     assert.ok(aside && aside !== name);
+    assert.ok(start.replace(/\s/g, "").includes(aside));
     assert.equal(before.equals(await readFile(join(dir, aside))), true);
     term.send("Replacement\x03\x04");
     assert.equal(await term.exitCode(), 0);

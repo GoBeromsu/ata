@@ -213,7 +213,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let exitWarning = "";
   function makeEditor(side = false) {
     const available = catalog.filter(({ name }) => {
-      if (side) return ["btw", "copy", "details", "help", "prompts", "quit"].includes(name);
+      if (side) return ["btw", "copy", "details", "help", "prompts", "quit", "exit"].includes(name);
       if (options.local && ["login", "model", "btw", "thinking", "new"].includes(name)) return false;
       return (
         ws ||
@@ -221,6 +221,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
           "init",
           "help",
           "quit",
+          "exit",
           "home",
           "login",
           "model",
@@ -242,7 +243,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (
         exitWarning &&
         text &&
-        !["/quit", "/exit"].some((command) => command.startsWith(text.toLowerCase()))
+        !["/quit", "/exit"].some((command) => command.startsWith(text.trim().toLowerCase()))
       )
         exitWarning = "";
     };
@@ -483,6 +484,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     );
   }
 
+  let editorWidth = 0;
   const composer: Component = {
     invalidate() {
       room.editor.invalidate();
@@ -508,6 +510,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       }
       const rows: string[] = [];
       const inner = Math.max(2, w - 6);
+      editorWidth = inner;
       const editing = room.editor.render(inner);
       const end = room.editor.isShowingAutocomplete()
         ? editing.findLastIndex((s) => /^─+$/.test(stripTerminalSequences(s)))
@@ -536,7 +539,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         rows.push(
           ...wordWrap(redact(status), w, { hard: true })
             .split("\n")
-            .slice(0, 3)
+            .slice(0, status.includes(".broken-") ? Math.max(3, device.rows - 8) : 3)
             .map((s) => p.accent(s)),
         );
       if (room.queued)
@@ -725,7 +728,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         return refresh();
       }
       message = "";
-      if (!answers && room.editor.browse.move(data, history.entries)) return refresh();
+      if (!answers && room.editor.browse.move(data, history.entries, editorWidth)) return refresh();
       // Kitty may report underscore as Shift+minus; legacy terminals share 0x1f.
       const undo = matchesKey(data, Key.ctrl("_")) || matchesKey(data, Key.ctrlShift("-"));
       room.editor.handleInput(undo ? "\x1b[45;5u" : data);
@@ -1247,7 +1250,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
           return recover(target, error, { ...send, failedId });
         if (error instanceof RejectedQuestion) {
           target.notice = rejection(error, t);
-          restoreText(target, input, true);
+          if (!restoreText(target, input) && target.editor.getExpandedText() !== input)
+            target.notice = `${t("↑로 거부된 질문 복원", "Up recalls the refused question")} · ${target.notice}`;
           return;
         }
         const stopped = error instanceof Error && error.name === "AbortError";
@@ -1948,7 +1952,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     )
       .catch((error) => {
         if (error instanceof RejectedQuestion && raw !== undefined) {
-          restoreText(room, raw, true);
+          history.remember(raw, false);
+          restoreText(room, raw);
           message = rejection(error, t);
           return;
         }
@@ -2053,7 +2058,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
       saveDraft(scope, thread.chat.id, { text, queued: thread.queued }),
       history.finish(),
     ]);
-    if (!saved || !stored || privateHistory.size)
+    if (!stored)
+      process.stderr.write(t("입력 기록을 저장하지 못했습니다.\n", "Prompt history not saved.\n"));
+    if (!saved || privateHistory.size)
       process.stderr.write(
         t(
           "민감한 내용이 있거나 저장할 수 없어 초안 일부를 저장하지 않았습니다.\n",

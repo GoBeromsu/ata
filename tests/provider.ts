@@ -26,6 +26,7 @@ export async function provider(
     reasoning?: boolean;
     syntheticKey?: string;
     alternate?: boolean;
+    replyGate?: Promise<void>;
   } = {},
 ) {
   const f = await fixture(t);
@@ -50,6 +51,7 @@ export async function provider(
     accounts.push(tokens.get(bearer));
     authorized.push(bearer === secret || tokens.has(bearer));
     behavior.onStart();
+    if (options.replyGate) await options.replyGate;
     if (behavior.mode === "stall") return;
     const failure = failures[behavior.mode === "retry" ? "unavailable" : behavior.mode];
     if (failure) {

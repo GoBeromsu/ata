@@ -7,6 +7,7 @@ import {
   exclusive,
   hash,
   publish,
+  RejectedQuestion,
   redact,
   replaceOwned,
   subdirectory,
@@ -144,7 +145,7 @@ export async function revise(ws: Workspace, name: ProfileFile, addition?: string
 export async function propose(ws: Workspace, text: string) {
   const value = clean(text).trim().replace(/\s+/g, " ");
   if (!value || value.length > 800 || value !== redact(value))
-    throw new UserError("Use a short preference without credentials.");
+    throw new RejectedQuestion("Use a short preference without credentials.", value, 800);
   const id = hash(value).slice(0, 16);
   const path = await subdirectory(await directory(ws.state), "pending");
   await publish(join(path, id), value);

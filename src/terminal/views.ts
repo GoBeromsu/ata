@@ -95,6 +95,7 @@ export function commands(t: Translate): SlashCommand[] {
     ["home", "", "처음 화면으로", "Return home"],
     ["help", "", "명령어와 단축키", "Commands and shortcuts"],
     ["quit", "", "종료", "Exit Ataraxia"],
+    ["exit", "", "종료", "Exit Ataraxia"],
   ] as const;
   return catalog.map(([name, hint, ko, en]) => ({
     name,
@@ -122,6 +123,7 @@ const groups = [
       "home",
       "help",
       "quit",
+      "exit",
     ],
   ],
   [

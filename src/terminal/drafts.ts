@@ -36,11 +36,15 @@ export async function composerFolder(ws: Workspace, child: "composer" | "prompts
 }
 
 // Writers never reuse a name. An empty exit cannot erase another terminal's work.
-export async function saveDraft(ws: Workspace, id: string | undefined, input: Draft) {
+export function saveDraft(ws: Workspace, id: string | undefined, input: Draft) {
+  return withinSaveDeadline(writeDraft(ws, id, input));
+}
+
+export async function withinSaveDeadline(operation: Promise<boolean>) {
   const deadline = Promise.withResolvers<false>();
   const timer = setTimeout(() => deadline.resolve(false), 750);
   try {
-    return await Promise.race([writeDraft(ws, id, input), deadline.promise]);
+    return await Promise.race([operation, deadline.promise]);
   } catch (error) {
     if (!(error instanceof Error)) throw error;
     return false;

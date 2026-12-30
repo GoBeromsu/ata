@@ -2,12 +2,13 @@ import { randomUUID } from "node:crypto";
 import { readdir, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { type Editor, Key, matchesKey } from "@earendil-works/pi-tui";
+import { wordWrapLine } from "@earendil-works/pi-tui/dist/components/editor.js";
 import { privateBytes } from "../capture-state.ts";
 import type { Workspace } from "../config.ts";
 import { exclusive, type RejectedQuestion, redact, replaceOwned, statIfPresent } from "../safety.ts";
 import type { Select } from "./choose.ts";
 import type { Translate } from "./design.ts";
-import { composerFolder, composerKey, limit, safe } from "./drafts.ts";
+import { composerFolder, composerKey, limit, safe, withinSaveDeadline } from "./drafts.ts";
 
 export function rejection(error: RejectedQuestion, t: Translate) {
   return error.hint
@@ -58,13 +59,21 @@ export function navigator(editor: Editor, remember: (text: string) => void) {
     if (browse?.draft) remember(browse.draft);
     browse = undefined;
   }
-  function move(key: string, entries: string[]) {
+  function move(key: string, entries: string[], width: number) {
     if (editor.isShowingAutocomplete()) return false;
     const up = matchesKey(key, Key.up);
     if (!up && !matchesKey(key, Key.down)) return false;
     const { line, col } = editor.getCursor();
     if (!browse && (!up || line || col)) return false;
-    if (browse && (up ? line > 0 : line < editor.getLines().length - 1)) return false;
+    if (browse) {
+      const lines = editor.getLines();
+      if (line !== (up ? 0 : lines.length - 1)) return false;
+      // Use the editor's own wrap offsets, including rows scrolled out of view.
+      // With zero padding pi-tui reserves one cell for the cursor.
+      const rows = wordWrapLine(lines[line] ?? "", Math.max(1, width - 1));
+      if (up ? col >= (rows[1]?.startIndex ?? Infinity) : col < (rows.at(-1)?.startIndex ?? 0))
+        return false;
+    }
     const state = browse ?? { entries, index: -1, draft: editor.getExpandedText() };
     const index = state.index + (up ? 1 : -1);
     const value = index < 0 ? state.draft : state.entries[index];
@@ -112,10 +121,11 @@ export function prompts(ws: Workspace, session: Map<string, string[]>) {
             entries = await load(target);
             return;
           }
-          await rename(target, `${target}.broken-${randomUUID()}`);
+          const moved = `${file}.broken-${randomUUID()}`;
+          await rename(target, join(dirname(target), moved));
           return t(
-            `읽지 못해 옮긴 입력 기록: ${file}`,
-            `Moved unreadable prompt history aside: ${file}`,
+            `읽지 못해 옮긴 입력 기록: ${moved}`,
+            `Moved unreadable prompt history aside: ${moved}`,
           );
         });
       }
@@ -124,22 +134,26 @@ export function prompts(ws: Workspace, session: Map<string, string[]>) {
       return t(`입력 기록 읽기 실패: ${file}`, `Could not read prompt history: ${file}`);
     }
   }
-  async function flush() {
+  async function flush(wait = true) {
     if (!pending.length) return true;
     const batch = pending;
     pending = [];
     try {
       const target = await path();
-      await exclusive(target, async () => {
-        const merged = recent([...batch, ...(await load(target))]);
-        await replaceOwned(
-          target,
-          `${merged
-            .reverse()
-            .map((text) => JSON.stringify(text))
-            .join("\n")}\n`,
-        );
-      });
+      await exclusive(
+        target,
+        async () => {
+          const merged = recent([...batch, ...(await load(target))]);
+          await replaceOwned(
+            target,
+            `${merged
+              .reverse()
+              .map((text) => JSON.stringify(text))
+              .join("\n")}\n`,
+          );
+        },
+        wait,
+      );
       return true;
     } catch (error) {
       if (!(error instanceof Error)) throw error;
@@ -156,7 +170,7 @@ export function prompts(ws: Workspace, session: Map<string, string[]>) {
     if (!storable || !persist) return;
     pending = recent([text, ...pending]);
     // A first question on the setup screen must not initialize the profile.
-    if (ws.vault) writing = writing.then(flush);
+    if (ws.vault) writing = writing.then(() => flush());
   }
   async function clear() {
     await writing;
@@ -200,6 +214,10 @@ export function prompts(ws: Workspace, session: Map<string, string[]>) {
     get entries() {
       return entries;
     },
-    finish: () => (ws.vault ? writing : flush()),
+    finish() {
+      // The failed batch is back in pending. Never wait a second time for a lock.
+      const attempt = ws.vault ? writing : flush();
+      return withinSaveDeadline(attempt.then((saved) => saved || flush(false)));
+    },
   };
 }

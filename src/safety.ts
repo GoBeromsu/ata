@@ -15,31 +15,42 @@ export function clean(value: string): string {
     .replace(/[\p{Cc}\p{Cf}]/gu, (c) => (c === "\n" || c === "\t" || c === "\u200d" ? c : ""));
 }
 
+const credentialWord =
+  /(?:^|[^\p{L}\p{N}])(?:access|refresh|auth|authorization|authentication|bearer|api|secret|password|passcode|pin|otp|2fa|mfa|login|session|verification|인증|보안|비밀번호|액세스|일회용)$/iu;
+// Closed endings, not a prefix match: decimals, truncated passages (…) and code suffixes stay hidden.
+const tokenCount =
+  /^token\s*[:=]\s*\d{1,7}(?:개|건|회|번|자|줄|명|장|원|초|분|시간)?(?:은|는|이|가|을|를|의|에|에서|로|으로|와|과|도|만|까지|부터|당|씩|만큼|보다|정도|가량|쯤|이다|입니다)?[.,!?;:。！？、，]*$/i;
+
 export function redact(value: string): string {
-  return clean(value)
-    .replace(
-      /(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[\w-]{12,}|AKIA[0-9A-Z]{16})/g,
-      "[redacted]",
-    )
-    .replace(
-      /((?:authorization|(?:api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret|token))["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s&"']+/gi,
-      (match: string, prefix: string, offset: number, text: string) => {
-        // Only an unquoted, standalone count in prose. Never a URL/key suffix or bearer value.
-        if (
-          /^token\s*[:=]\s*\d{1,7}$/i.test(match) &&
-          (!offset || /\s/.test(text.charAt(offset - 1))) &&
-          (offset + match.length === text.length || /\s/.test(text.charAt(offset + match.length)))
-        )
-          return match;
-        return `${prefix}[redacted]`;
-      },
-    )
-    .replace(/\bBearer\s+[\w.~+/=-]+/gi, "Bearer [redacted]")
-    .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, "$1[redacted]@")
-    .replace(
-      /-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g,
-      "[redacted]",
-    );
+  return (
+    clean(value)
+      .replace(
+        /(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[\w-]{12,}|AKIA[0-9A-Z]{16})/g,
+        "[redacted]",
+      )
+      // Consume whole number groups, never the start of a following label such as 2FA.
+      .replace(/(?<!\S)(token\s*[:=]\s*)\d+(?:\s+\p{N}+(?=$|[\s.,!?;:。！？、，]))+/giu, "$1[redacted]")
+      .replace(
+        /((?:authorization|(?:api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret|token))["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s&"']+/gi,
+        (match: string, prefix: string, offset: number, text: string) => {
+          // Only an unquoted, standalone count in prose. Never a URL/key suffix or bearer value.
+          if (
+            tokenCount.test(match) &&
+            (!offset || /\s/.test(text.charAt(offset - 1))) &&
+            (offset + match.length === text.length || /\s/.test(text.charAt(offset + match.length))) &&
+            !credentialWord.test(text.slice(0, offset).trimEnd().slice(-32))
+          )
+            return match;
+          return `${prefix}[redacted]`;
+        },
+      )
+      .replace(/\bBearer\s+[\w.~+/=-]+/gi, "Bearer [redacted]")
+      .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, "$1[redacted]@")
+      .replace(
+        /-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g,
+        "[redacted]",
+      )
+  );
 }
 
 // A local refusal happens before a request or transcript write. Never put the raw value in errors.
@@ -54,7 +65,12 @@ export class RejectedQuestion extends UserError {
     if (masked !== original) {
       let start = 0;
       while (start < masked.length && masked[start] === original[start]) start++;
-      const at = masked.lastIndexOf("[redacted]", start);
+      // Bearer spelling and whitespace can change before the inserted marker.
+      const previous = masked.lastIndexOf("[redacted]", start);
+      const at =
+        previous >= 0 && start < previous + "[redacted]".length
+          ? previous
+          : masked.indexOf("[redacted]", start);
       this.hint = masked.slice(Math.max(0, at - 24), at + "[redacted]".length).replace(/\s+/g, " ");
     }
   }

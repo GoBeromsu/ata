@@ -198,6 +198,50 @@ test("Explicit preferences and scoped, reversible memory never load from an untr
   assert.equal(await profileText(ws, "USER.md"), "manual edit");
 });
 
+test("Token context: credential labels and grouped digits are not public counts", () => {
+  assert.equal(redact("token: 482 913 222"), "token: [redacted]");
+  assert.doesNotMatch(redact("token: 500 2FA token: 482913"), /482913/);
+  for (const word of "access refresh auth bearer API secret password passcode PIN OTP 2FA MFA login session verification 인증 보안 비밀번호 액세스 일회용".split(
+    " ",
+  )) {
+    const text = `Use ${word} token: 482913`;
+    assert.doesNotMatch(redact(text), /482913/, word);
+  }
+  for (const text of [
+    "OTP token: 500개",
+    "REFRESH token = 1234567.",
+    "token: 482 913 222",
+    "token: 12\t345",
+    "token: 123 4567",
+    "token: 500개A",
+    "token: 500은9",
+    "token: 500.A",
+    "token: 500…",
+  ]) {
+    assert.match(redact(text), /\[redacted\]/, text);
+  }
+});
+
+test("Token context: sentence endings and Korean counts are ordinary prose", () => {
+  for (const text of [
+    "Budget token: 500",
+    "max token: 4096",
+    "token: 500",
+    "token: 500.",
+    "token: 500, 그리고",
+    "token: 500!",
+    "token: 500?",
+    "token: 500개",
+    "token: 500개를 사용",
+    "token: 500은",
+    "token: 500으로",
+    "token: 500만큼",
+    "token: 500개의",
+  ]) {
+    assert.equal(redact(text), text);
+  }
+});
+
 test("Only a bare token count of at most seven digits is public", () => {
   for (const text of ["Budget token: 500 per call", "token: 0", "TOKEN=1234567"])
     assert.equal(redact(text), text);
