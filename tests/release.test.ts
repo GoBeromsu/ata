@@ -4,6 +4,7 @@ import { test } from "node:test";
 import semver from "semver";
 import { parse } from "yaml";
 import { fold, guard, parseFragment, pending, released, render } from "../scripts/changelog.ts";
+import * as release from "../scripts/release.ts";
 import { type Run, resolveRelease } from "../scripts/release-metadata.ts";
 
 const sha = "0123456789abcdef0123456789abcdef01234567";
@@ -55,6 +56,135 @@ test("pull requests, branch pushes and rehearsals never publish", () => {
     ["workflow_dispatch", "refs/tags/v1.2.3", "rehearsal"],
   ] as const)
     assert.equal(resolveRelease({ ...base, event, ref, mode, tagsAtCommit: [] }).channel, "none");
+});
+
+const main = `${sha}\trefs/heads/main`;
+const other = "b".repeat(40);
+const lightweight = `${main}\n${sha}\trefs/tags/v1.2.3`;
+const annotated = `${main}\n${other}\trefs/tags/v1.2.3\n${sha}\trefs/tags/v1.2.3^{}`;
+
+test("only the newest stable tag is followed, even without local history", () => {
+  const nightly = `${other}\trefs/tags/v2.0.0-nightly.1`;
+  for (const refs of [lightweight, annotated, `${annotated}\n${nightly}`])
+    assert.deepEqual(
+      release.stage("1.2.3", release.parseRemote(refs), () => assert.fail()),
+      {
+        kind: "follow",
+        commit: sha,
+      },
+    );
+  const newer = release.parseRemote(`${annotated}\n${sha}\trefs/tags/v1.10.0`);
+  assert.throws(() => release.stage("1.2.3", newer, () => assert.fail()), /must be newer/);
+});
+
+test("a local tag or the release commit left after pruning requires manual recovery", () => {
+  const subject = "Release Ataraxia 1.2.3";
+  for (const [parent, title, tagged, kind] of [
+    [other, "Work", true, "leftover"],
+    [sha, subject, false, "leftover"],
+    [other, subject, false, "prepare"],
+    [sha, "Work", false, "prepare"],
+  ] as const) {
+    const local = () => ({ parent, subject: title, tagged });
+    assert.equal(release.stage("1.2.3", release.parseRemote(main), local).kind, kind);
+  }
+});
+
+test("only a successful newest main push passes the release gate", () => {
+  const green = { databaseId: 1, status: "completed", conclusion: "success", url: "run/1" };
+  const red = { ...green, databaseId: 2, conclusion: "failure", url: "run/2" };
+  for (const [list, reason] of [
+    [[], /No push CI run/],
+    [[{ ...green, status: "in_progress", conclusion: "" }], /still running.*run\/1/],
+    [[red], /failure.*run\/2/],
+    [[green, red], /failure.*run\/2/],
+  ] as const)
+    assert.throws(() => release.checkCI(list), reason);
+  release.checkCI([green]);
+  release.checkCI([{ ...green, databaseId: 3 }, red]);
+});
+
+test("a lost push reply is resolved by the remote tag's commit", () => {
+  for (const [refs, expected] of [
+    [undefined, "unknown"],
+    [main, "absent"],
+    [annotated, "pushed"],
+    [`${main}\n${other}\trefs/tags/v1.2.3`, "taken"],
+  ] as const)
+    assert.equal(
+      release.pushOutcome("v1.2.3", sha, refs ? release.parseRemote(refs) : undefined),
+      expected,
+    );
+});
+
+test("the release endpoint's HTTP status distinguishes absence from an unreadable response", () => {
+  for (const [stdout, status, expected] of [
+    ["HTTP/2.0 200 OK\r\n\r\n{}", 0, "public"],
+    ["HTTP/2.0 404 Not Found\n", 1, "missing"],
+    ["HTTP/2.0 500 Internal Server Error", 1, undefined],
+    ["", 1, undefined],
+  ] as const) {
+    const response = { stdout, status };
+    if (expected) assert.equal(release.releaseState(response), expected);
+    else assert.throws(() => release.releaseState(response), /Unreadable/);
+  }
+});
+
+test("publication, download verification and unconfirmed releases have distinct outcomes", () => {
+  const run = { id: 42, url: "run/42" };
+  const job = { name: "Publish GitHub release", status: "completed", steps: [{}] };
+  for (const [conclusion, state, code, message] of [
+    ["success", undefined, 0, /is published/],
+    ["failure", "public", 1, /public, but checking the download failed/],
+    ["skipped", "missing", 1, /not published/],
+    ["failure", undefined, 2, /could not be confirmed/],
+  ] as const) {
+    const outcome = release.result("v1.2.3", { ...run, jobs: [{ ...job, conclusion }] }, state);
+    assert.equal(outcome.code, code);
+    assert.match(outcome.message, message);
+    assert.doesNotMatch(outcome.message, /skipped/);
+    if (code === 1) assert.match(outcome.message, /run\/42\ngh run rerun 42 --failed/);
+  }
+  assert.equal(release.result("v1.2.3", undefined, "public").code, 0);
+  assert.equal(release.result("v1.2.3", undefined, "missing").code, 2);
+});
+
+test("cancelled jobs without steps never started, but skipped jobs are not failures", () => {
+  const names = [
+    "Verify · macos-15 · Node 24.x",
+    "Approve stable release",
+    "Attest package",
+    "Publish GitHub release",
+  ];
+  const jobs = names.map((name) => ({ name, status: "completed", conclusion: "cancelled", steps: [] }));
+  jobs.push({ name: "Skipped", status: "completed", conclusion: "skipped", steps: [] });
+  const outcome = release.result("v1.2.3", { id: 42, url: "run/42", jobs }, "missing");
+  assert.equal(outcome.code, 1);
+  for (const name of names)
+    assert.ok(
+      outcome.message.includes(
+        `${name} never started: the run was cancelled or GitHub did not assign a runner.`,
+      ),
+    );
+  assert.doesNotMatch(outcome.message, /Skipped/);
+});
+
+test("unparsable reads recover on attempt three or stop after eight with capped backoff", async () => {
+  for (const succeeds of [true, false]) {
+    let attempts = 0;
+    const delays: number[] = [];
+    const observed = release.observe(
+      "run",
+      () => JSON.parse(++attempts === 3 && succeeds ? "42" : "{"),
+      async (ms) => {
+        delays.push(ms);
+      },
+    );
+    if (succeeds) assert.equal(await observed, 42);
+    else await assert.rejects(observed, /run after 8 attempts/);
+    assert.equal(attempts, succeeds ? 3 : 8);
+    assert.deepEqual(delays, succeeds ? [2000, 4000] : [2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+  }
 });
 
 test("change notes merge by section and become the release entry without touching older ones", () => {
