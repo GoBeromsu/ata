@@ -44,6 +44,16 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.x"
+      # Only GitHub's merge commit has HEAD^2, and its HEAD^1 is the base it was merged with, so the
+      # diff holds just this pull request. Elsewhere a release commit legitimately removes notes.
+      - name: Check change notes
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git rev-parse --verify HEAD^2
+            node scripts/changelog.ts --check HEAD^1
+          else
+            node scripts/changelog.ts --check
+          fi
       - id: resolve
         env:
           GH_TOKEN: ${{ github.token }}

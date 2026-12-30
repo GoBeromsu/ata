@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import semver from "semver";
 import { parse } from "yaml";
-import { fold, parseFragment, pending, released, render } from "../scripts/changelog.ts";
+import { fold, guard, parseFragment, pending, released, render } from "../scripts/changelog.ts";
 import { type Run, resolveRelease } from "../scripts/release-metadata.ts";
 
 const sha = "0123456789abcdef0123456789abcdef01234567";
@@ -76,6 +76,45 @@ test("malformed change notes are rejected and the pending ones are valid", () =>
   for (const text of ["", "- No heading", "### Bug Fixes\n- X", "### Fixed\n", "### Fixed\nprose"])
     assert.throws(() => parseFragment(text, "x.md"), /x\.md/);
   pending();
+});
+
+test("a pull request cannot rewrite released text, drop a pending note or hide one", () => {
+  const changelog = /^CHANGELOG\.md is written by the release script/;
+  for (const status of ["M", "D", "A", "T"]) {
+    const problems = guard([{ status, path: "CHANGELOG.md" }], []);
+    assert.equal(problems.length, 1);
+    assert.match(problems.join(), changelog);
+  }
+  for (const status of ["D", "T"])
+    assert.match(
+      guard([{ status, path: "changelog.d/a.md" }], []).join(),
+      /^Restore changelog\.d\/a\.md\./,
+    );
+  // --no-renames reports a rename as the deletion it is for the next release.
+  const renamed = [
+    { status: "D", path: "changelog.d/a.md" },
+    { status: "A", path: "changelog.d/c.md" },
+  ];
+  assert.equal(guard(renamed, ["changelog.d/c.md"]).length, 1);
+  for (const path of ["docs/changelog.d/x.md", "changelog.d/next/x.md", "changelog.d/changelog.d/x.md"])
+    assert.deepEqual(guard([], [path]), [
+      `Move ${path} to changelog.d/. Notes elsewhere are never released.`,
+    ]);
+  const allowed = [
+    { status: "M", path: "changelog.d/a.md" },
+    { status: "A", path: "changelog.d/b.md" },
+    { status: "M", path: "docs/CHANGELOG.md" },
+  ];
+  assert.deepEqual(guard(allowed, ["CHANGELOG.md", "changelog.d/a.md", "changelog.d/b.md"]), []);
+});
+
+test("a version heading is found with or without a date and never by prefix", () => {
+  const changelog = "## 1.0.10 - 2026-12-02\n\nTen\n\n## 1.0.0\n\nStart\n";
+  assert.equal(released(changelog, "1.0.0"), "Start");
+  assert.throws(() => fold(changelog, "1.0.0", "2026-12-29", "x"), /already describes/);
+  assert.throws(() => fold("## 1.0.0", "1.0.0", "2026-12-29", "x"), /already describes/);
+  assert.throws(() => released(changelog, "1.0.1"), /no entry/);
+  assert.throws(() => released(changelog, "1.0"), /no entry/);
 });
 
 type Step = { uses?: string; run?: string };
