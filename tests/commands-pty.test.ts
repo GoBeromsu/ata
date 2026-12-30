@@ -586,6 +586,8 @@ test("Handoff login: masked typeahead stays private, subsequent model choice kee
   const term = await launch(t, f, []);
   await term.see(empty);
   await term.enter("/login fixture --api-key");
+  await term.see(/→ Keep using this account/);
+  await term.accept("Add another account");
   await term.see(/Hidden input/);
   term.send(`\x1b[200~${f.secret}\x1b[201~`);
   await term.see(/› \*+/);
@@ -686,6 +688,8 @@ test("Typing: picker filters same-write keys without confirming an unseen choice
   term.send("/login\rfixture\r");
   await term.see(/Sign in[\s\S]*› fixture[\s\S]*API key/);
   term.send("\r");
+  await term.see(/→ Keep using this account/);
+  await term.accept("Add another account");
   await term.see(/Hidden input/);
   term.send("masked\x1b[D");
   await term.see(/› \*{6}/, { x: 9, row: "******" });
@@ -1698,6 +1702,8 @@ test("Composer: masked sign-in never enters a saved draft or history", async (t)
   const term = await launch(t, f, chatArgs);
   await term.see(empty);
   await term.enter("/login fixture --api-key");
+  await term.see(/→ Keep using this account/);
+  await term.accept("Add another account");
   await term.see(/Hidden input/);
   term.send("masked-synthetic\x1b");
   await term.see(empty);
@@ -2808,6 +2814,261 @@ async function recovery(t: TestContext, anonymous = false) {
 }
 
 const signChoice = /→ Sign in to Fixture OAuth[\s\S]*Not now/;
+for (const lang of ["ko", "en"])
+  for (const cols of [50, 120]) {
+    test(`Account screens: ${lang} ${cols} columns`, async (t) => {
+      const f = await recovery(t);
+      const ko = lang === "ko";
+      const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+      const before = await readFile(file);
+      const node = ["--import", pathToFileURL(join(f.root, "recovery.mjs")).href];
+      const term = await launch(t, f, ["--model", "fixture-oauth/fixture", "--lang", lang], {
+        node,
+        cols,
+      });
+      async function screen(pattern: RegExp) {
+        const grid = await term.see(pattern);
+        assert.ok(grid.split("\n").every((line) => visibleWidth(line) <= cols));
+      }
+      const idle = ko ? /메시지를 입력하세요/ : empty;
+      await term.see(idle);
+      await term.enter("/accounts");
+      await screen(
+        ko
+          ? /✓ 계정 1[\s\S]*만료[\s\S]*계정 2[\s\S]*계정 추가/
+          : /✓ Account 1[\s\S]*Expired[\s\S]*Account 2[\s\S]*Add an account/,
+      );
+      term.send("\x1b[3~");
+      await screen(ko ? /Senpi[\s\S]*고정[\s\S]*→ 유지/ : /other\s+Senpi[\s\S]*clears[\s\S]*→ Keep/);
+      term.send("\r");
+      await term.see(idle);
+      assert.ok(before.equals(await readFile(file)));
+      await term.enter("/login fixture-oauth");
+      await screen(
+        ko
+          ? /→ 이 계정 계속 사용[\s\S]*다른 계정 추가[\s\S]*로그아웃/
+          : /→ Keep using this account[\s\S]*Add another account[\s\S]*Sign out/,
+      );
+      await term.accept(ko ? "다른 계정 추가" : "Add another account");
+      await term.see(/Ctrl\+U/);
+      term.send("\x15");
+      await screen(/https:\/\/login\.fixture\.invalid\/authorize\?state=sy\s*nthetic/);
+      assert.ok(
+        term.bytes().includes("\x1b]8;;https://login.fixture.invalid/authorize?state=synthetic"),
+      );
+      term.send("\x1b");
+      await term.see(idle);
+      f.behavior.checkStatus = 401;
+      await term.enter("/login fixture --api-key");
+      await term.see(ko ? /가려진 입력/ : /Hidden input/);
+      const key = crypto.randomUUID();
+      term.send(`${key}\r`);
+      await term.see(ko ? /거부했습니다/ : /key was rejected/);
+      assert.ok(!term.bytes().includes(key));
+      await screen(ko ? /거부했습니다[\s\S]*가려진 입력/ : /key was rejected[\s\S]*Hidden input/);
+      term.send("\x1b");
+      await term.see(idle);
+      await term.close();
+      assert.equal(f.requests.length, 0);
+      assert.ok(before.equals(await readFile(file)));
+    });
+  }
+test("Account logout: live changes cancel confirmation, a running reply refuses sign-out", async (t) => {
+  const f = await recovery(t);
+  await f.store();
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const term = await f.start();
+  await term.see(empty);
+  await term.enter("/accounts");
+  await term.see(/✓ Account 1/);
+  term.send("\x1b[3~");
+  await term.see(/Sign out Account 1[\s\S]*clears the Senpi pin[\s\S]*→ Keep/);
+  await f.store("second");
+  const before = await readFile(file);
+  await term.accept("Sign out");
+  await term.see(/Accounts changed[\s\S]*✓ Account 2/);
+  assert.ok(before.equals(await readFile(file)));
+  term.send("\x1b");
+  await term.see(empty);
+  f.behavior.mode = "stall";
+  await term.enter("Busy");
+  await term.see(/Queue a message/);
+  await term.enter("/logout");
+  await term.see(/Wait for the reply/);
+  assert.ok(before.equals(await readFile(file)));
+  term.send("\x1b");
+  await term.see(/Stopped/);
+  await term.close();
+});
+
+test("Account logout: shell keeps by default and removes only the last key on confirmation", async (t) => {
+  const f = await provider(t);
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const before = await readFile(file);
+  for (const remove of [false, true]) {
+    const term = await launch(t, f, ["logout", "fixture"], { cols: 120 });
+    await term.see(/other Senpi[\s\S]*Keep/);
+    if (remove) term.send("\x1b[B");
+    term.send("\r");
+    assert.equal(await term.exitCode(), 0);
+    assert.ok(!term.bytes().includes(f.secret));
+    if (remove) {
+      assert.match(term.bytes(), /Signed out/);
+      assert.equal(JSON.stringify(JSON.parse(await readFile(file, "utf8"))), "{}");
+    } else assert.ok(before.equals(await readFile(file)));
+  }
+  assert.equal(f.requests.length, 0);
+});
+
+test("Account logout: the last key clears the model display and offers login", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const expected = JSON.parse(await readFile(file, "utf8"));
+  delete expected.fixture;
+  await term.enter("/logout");
+  await term.see(/→ Keep/);
+  await term.accept("Sign out");
+  await term.see(/No model[\s\S]*│ › \/login/);
+  assert.ok(
+    (await import("node:util")).isDeepStrictEqual(JSON.parse(await readFile(file, "utf8")), expected),
+  );
+  await term.enter("New question");
+  await term.see(/Sign in to fixture[\s\S]*Not now/);
+  assert.equal(f.requests.length, 0);
+  term.send("\x1b");
+  await term.see(typed("New question"));
+  await term.close();
+});
+
+test("Account logout: busy and unreadable stores never offer removal", async (t) => {
+  const f = await recovery(t);
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const busy = join(f.root, "busy");
+  const term = await f.start();
+  await term.see(empty);
+  const before = await readFile(file);
+  await writeFile(busy, "");
+  await term.enter("/logout");
+  await term.see(/store is busy/);
+  assert.ok(before.equals(await readFile(file)));
+  await unlink(busy);
+  await writeFile(file, "{");
+  await term.enter("/logout");
+  await term.see(/could not be verified/);
+  assert.equal(await readFile(file, "utf8"), "{");
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Account picker: unpinned pool opens in place and never submits on selection", async (t) => {
+  const f = await recovery(t);
+  await f.store("");
+  const term = await f.start();
+  await term.see(empty);
+  await term.enter("Pick a destination");
+  await term.see(/Account 1[\s\S]*Account 2[\s\S]*Add an account/);
+  await term.accept("Account 2");
+  await term.see(/Now using Account 2[\s\S]*│ › Pick a destination/);
+  assert.equal(f.requests.length, 0);
+  term.send("\r");
+  await term.see(/Harbor ready/);
+  assert.deepEqual(f.accounts, ["second"]);
+  await term.close();
+});
+
+test("Account picker: select without sending, protect history, cancel and confirm sign-out", async (t) => {
+  const f = await recovery(t);
+  await f.store();
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const before = await readFile(file);
+  const term = await f.start();
+  await term.see(empty);
+  await term.enter("/accounts");
+  await term.see(/✓ Account 1[\s\S]*Account 2[\s\S]*Add an account/);
+  await term.accept("Account 2");
+  await term.see(/Now using Account 2/);
+  assert.equal(f.requests.length, 0);
+  assert.ok(before.equals(await readFile(file)));
+  await term.enter("Private question");
+  await term.see(/Harbor ready/);
+  assert.deepEqual(f.accounts, ["second"]);
+  await term.enter("/logout");
+  await term.see(/Sign out Account 2[\s\S]*other Senpi[\s\S]*→ Keep/);
+  term.send("\r");
+  await term.see(empty);
+  assert.ok(before.equals(await readFile(file)));
+  await term.enter("/logout");
+  await term.see(/→ Keep/);
+  await term.accept("Sign out");
+  await term.see(/Signed out/);
+  const expected = JSON.parse(before.toString());
+  expected["fixture-oauth"].accounts.pop();
+  assert.ok(
+    (await import("node:util")).isDeepStrictEqual(JSON.parse(await readFile(file, "utf8")), expected),
+  );
+  await term.enter("Follow up");
+  await term.see(/Account 1[\s\S]*Add an account/);
+  term.send("\r");
+  await term.see(typed("Follow up"));
+  term.send("\r");
+  await term.see(/Keep this chat[\s\S]*Send in a new chat/);
+  assert.deepEqual(f.accounts, ["second"]);
+  term.send("\x1b");
+  await term.see(typed("Follow up"));
+  await term.close();
+});
+
+test("Account login: rejected key retries privately, unavailable check saves once", async (t) => {
+  const f = await provider(t);
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const before = await readFile(file);
+  f.checks.length = 0;
+  f.behavior.checkStatus = 401;
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("/login fixture --api-key");
+  await term.see(/→ Keep using this account/);
+  await term.accept("Add another account");
+  await term.see(/Hidden input/);
+  const rejected = crypto.randomUUID();
+  term.send(`${rejected}\r`);
+  await term.see(/key was rejected[\s\S]*Hidden input/);
+  assert.ok(before.equals(await readFile(file)));
+  f.behavior.checkStatus = 503;
+  const replacement = crypto.randomUUID();
+  term.send(`${replacement}\r`);
+  await term.see(/Key saved \(not checked\)/);
+  await term.close();
+  assert.ok(!term.bytes().includes(rejected) && !term.bytes().includes(replacement));
+  assert.deepEqual(f.checks, [false, false]);
+  assert.equal(f.requests.length, 0);
+  const saved = await readFile(file, "utf8");
+  assert.ok(saved.includes(replacement) && !saved.includes(rejected));
+});
+
+for (const form of ["direct", "paste", "split", "shorthand", "bare"] as const)
+  test(`Account login: a direct command and key in one write never reach the draft (${form})`, async (t) => {
+    const f = await provider(t);
+    const term = await launch(t, f, chatArgs);
+    await term.see(empty);
+    const marker = "private-macro-value";
+    const commands = {
+      direct: `/login fixture --api-key\r${marker}\r`,
+      paste: `\x1b[200~/login fixture\n${marker}\x1b[201~`,
+      split: `/login fixture --api-key\r\x1b[200~${marker}\x1b[201~`,
+      shorthand: `/logi fixture\r${marker}\r`,
+      bare: `\x1b[200~/login\n${marker}\x1b[201~`,
+    };
+    term.send(commands[form]);
+    const grid = await term.see(form === "split" ? /masked prompt|Keep using/ : /masked prompt/);
+    assert.ok(!term.bytes().includes(marker));
+    if (grid.includes("Keep using")) term.send("\r");
+    await term.see(empty);
+    await term.close();
+    assert.ok(!term.bytes().includes(marker));
+  });
 const restored = /Press Enter to send[\s\S]*│ › Harbor question/;
 const answered = /Harbor ready[\s\S]*Type your message/;
 
@@ -3406,6 +3667,8 @@ for (const anonymous of [false, true]) {
     const other = await f.start();
     await other.see(/Type your message/);
     await other.enter("/login fixture-oauth");
+    await other.see(/→ Keep using this account/);
+    await other.accept("Add another account");
     (await f.callback())("first");
     await other.see(/Signed in/);
     await other.close();
@@ -3586,6 +3849,8 @@ for (const where of ["main", "side", "login"]) {
     }
     if (where === "login") {
       await term.enter("/login fixture-oauth");
+      await term.see(/→ Keep using this account/);
+      await term.accept("Add another account");
       (await f.callback())();
       await term.see(/Signed in/);
     } else await f.store("second");

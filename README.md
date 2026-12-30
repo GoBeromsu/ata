@@ -23,6 +23,18 @@ Alternatively, install with `bun add --global --ignore-scripts https://github.co
 
 If access expires, choose **Sign in** or **Not now**. For browser sign-in, ata opens the page only after you choose to sign in. On SSH, use the manual link. Your question stays in the editor. Signing in sends nothing: press **Enter** to send it. Your first question stays in the same conversation even if you sign in with a different account. If the conversation already has history, you can keep it or send just the question in a new chat. If ata cannot verify the account, **Keep the draft** is selected by default. **Continue this chat** shares the history for that message only.
 
+### Saved accounts
+
+`/accounts` shows the current provider's accounts. **✓** marks the one ata uses. Press **Enter** to select, **Ctrl+R** to give a row a name for this session, or choose **Add an account**. Use `/accounts <provider>` for a different provider. Your choice applies to this ata profile, not Senpi's pin. Choosing an account never sends your draft or resumes a queue.
+
+`/login <provider>` offers to keep the current account, add another or sign out. While waiting for browser sign-in, **Ctrl+U** reveals the full link (**PgUp/PgDn** for long links), **Ctrl+B** opens it and **Ctrl+Y** copies it. Treat the link as private.
+
+Enter API keys only at the masked prompt. Where supported, ata makes one model-list request with the new key, without notes or messages. A rejected key stays out of the store. **Key saved (not checked)** means the check was unavailable, not that the provider accepted the key.
+
+`/logout [provider]` signs out the active account. To remove another, press **Delete** on its row in `/accounts`. **Keep** is the default. Confirming removes the sign-in for other Senpi programs too and clears a pin on that account. Keys from the environment or `models.json` must be removed at their source.
+
+Outside chat, use `ata account [provider]`, `ata account --json` (numbers instead of private labels), or `ata logout [provider]` in an interactive terminal.
+
 ## In a conversation
 
 | Action                                    | Keys                                                                                    |
@@ -82,15 +94,15 @@ Masked sign-in input never enters history. If a message looks like a secret, ata
 
 Type `/save` or `적어` as a standalone message to preview the latest completed answer or the current `/compose` draft. For an earlier turn, use **Ctrl+O** to find its ID and type `/save <turn-id>`. Check your words, the quoted passages and the agent's interpretation before choosing **Save**. Cancel is the default. A preview is not a fact check: matching a quote does not verify the model's conclusions.
 
-| In the terminal | What it does |
-| --- | --- |
-| `/project create paper \| Research` | Limit a project to the `Research` folder |
-| `/project paper` · `/project off` | Switch scope and start a new conversation |
-| `/search --mode hybrid retrieval` | Combine keyword and link results; inspect the methods with **Ctrl+O** |
-| `/pin 1` · `/exclude 2` · `/style 3` | Curate results by number in the selected project. Style examples are not evidence. |
-| `/audit` · `/drafts` | Inspect note issues or private drafts |
-| `/drafts show 1` · `/drafts recover 1 --fields {"description":"Research note"}` | Review a draft and supply missing facts |
-| `/versions` · `/restore 1` | Preview a previous version; `/undo` is for memory, not notes |
+| In the terminal                                                                 | What it does                                                                       |
+| ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `/project create paper \| Research`                                             | Limit a project to the `Research` folder                                           |
+| `/project paper` · `/project off`                                               | Switch scope and start a new conversation                                          |
+| `/search --mode hybrid retrieval`                                               | Combine keyword and link results; inspect the methods with **Ctrl+O**              |
+| `/pin 1` · `/exclude 2` · `/style 3`                                            | Curate results by number in the selected project. Style examples are not evidence. |
+| `/audit` · `/drafts`                                                            | Inspect note issues or private drafts                                              |
+| `/drafts show 1` · `/drafts recover 1 --fields {"description":"Research note"}` | Review a draft and supply missing facts                                            |
+| `/versions` · `/restore 1`                                                      | Preview a previous version; `/undo` is for memory, not notes                       |
 
 Use `ata project pair paper ~/code/paper` to associate a project with a code folder. Use `ata --project paper search "retrieval"` to select it explicitly. Pass the project by name on commands that write. `ata prefer nature.com --project paper` adds a preference for local ranking of public results. `--mode semantic` or `--embedding` opts in to the local server described below; `--local` disallows embedding requests.
 
@@ -117,13 +129,13 @@ By default `ata mcp` serves search and read. For a narrower connection, first re
 **Markdown templates.** After `ata init`, set `knowledge: {directory: Forms, rules: rules.yaml}` in the profile's `config.yaml`. These paths are relative to the saved vault. Switching the default vault clears this setting. Do not combine it with a private `capture` policy. Make both inputs visible to the active scope. For example, in `rules.yaml`:
 
 ```yaml
-types: {status: Text, rating: Number}
+types: { status: Text, rating: Number }
 templates:
   book:
     folder: Books
     properties:
-      status: {required: true, allowed: [reading, finished]}
-      rating: {required: true, min: 1, max: 5}
+      status: { required: true, allowed: [reading, finished] }
+      rating: { required: true, min: 1, max: 5 }
 ```
 
 Create `Forms/book.md` with YAML frontmatter `status: reading` and a `{{content}}` body. Defaults apply only to new notes. Supply missing values such as `rating` with `--fields '{"rating":4}'`. Other types are `List`, `Checkbox`, `Date`, `DateTime`, and `Tags`; `aliases` and `cssclasses` are lists and `tags` is a tag list. Use `ata --json lint` or `/audit` to inspect issues and template changes without editing notes. A link with no visible target may be outside the active scope. Edits of existing notes under these rules stay in private drafts for manual application because external editors need not respect the lock. Use `/save` on a `/verify` result to review the original evidence before saving.
@@ -147,7 +159,12 @@ One matching template can be selected automatically. Template layout is advisory
 **Optional embeddings.** Set `state/embedding.json` only if you trust a running local server. Replace the example model and dimension with the server's actual values:
 
 ```json
-{"version":1,"endpoint":"http://127.0.0.1:11434/v1/embeddings","model":"local-name","dimensions":768}
+{
+  "version": 1,
+  "endpoint": "http://127.0.0.1:11434/v1/embeddings",
+  "model": "local-name",
+  "dimensions": 768
+}
 ```
 
 Embedding requests send eligible text and the query to that server. A loopback address does not guarantee the server itself stays offline. ata does not download a model. Keyword and link search do not require one.

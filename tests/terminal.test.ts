@@ -1055,6 +1055,10 @@ test("A retired saved model reopens the picker after sign-in, and keeping the ch
   const term = await launch(t, f, [], 90, 26);
   await term.see(/◢ retired/);
   await term.enter("/login fixture --api-key");
+  await term.see(/→ Keep using this account/);
+  term.send("\x1b[B");
+  await term.see(/→ Add another account/);
+  term.send("\r");
   await term.see(/Hidden input/);
   await term.enter(f.secret);
   await term.see(/Choose a model/);

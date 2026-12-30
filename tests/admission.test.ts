@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { ModelRuntime } from "@code-yeongyu/senpi";
 import { AdmissionFailure, admit } from "../src/auth.ts";
 import { type Chat, converse, pendingTurn, restoreChat } from "../src/chat.ts";
@@ -51,6 +52,116 @@ async function runtime(f: Awaited<ReturnType<typeof oauthProvider>>) {
     modelsPath: join(f.env.SENPI_CODING_AGENT_DIR, "models.json"),
   });
 }
+
+for (const scenario of ["pinned", "last", "changed", "added before", "added after", "locked change"]) {
+  test(`Account removal: ${scenario}`, async (t) => {
+    const f = await oauthProvider(t);
+    await f.store("account-a");
+    const snapshot = async () => JSON.parse(await readFile(authFile(f), "utf8"));
+    const initial = await snapshot();
+    const entry = initial[oauthId];
+    const sibling = entry.accounts[1];
+    if (!["pinned", "locked change"].includes(scenario)) entry.accounts.pop();
+    await writeFile(authFile(f), JSON.stringify(initial));
+    const rt = await runtime(f);
+    const other = (await runtime(f)).authStorage;
+    const store = rt.authStorage;
+    assert.ok(store && other);
+    const { inventory } = await import("../src/accounts.ts");
+    const list = await inventory(rt, request(f));
+    const confirmed = list.rows[0];
+    assert.ok(confirmed?.active && confirmed.pinned);
+    const replace = () => other.setSlot(oauthId, { ...entry.accounts[0], access: crypto.randomUUID() });
+    const add = () => other.setSlot(oauthId, sibling);
+    const expected = await snapshot();
+    if (scenario === "changed") replace();
+    if (scenario === "added before") add();
+    if (scenario === "added after") {
+      const remove = store.removeSlot.bind(store);
+      t.mock.method(store, "removeSlot", (provider: string, name: string) => {
+        add();
+        Object.assign(expected[oauthId], other.get(oauthId));
+        remove(provider, name);
+      });
+    }
+    if (scenario === "locked change") {
+      const modify = store.modify.bind(store);
+      t.mock.method(store, "modify", (...args: Parameters<typeof modify>) => {
+        replace();
+        Object.assign(expected[oauthId], other.get(oauthId));
+        return modify(...args);
+      });
+    }
+    if (scenario === "changed" || scenario === "added before")
+      Object.assign(expected[oauthId], other.get(oauthId));
+    const stale = ["changed", "locked change", "added before"].includes(scenario);
+    const outcome = await confirmed.remove();
+    assert.equal(outcome, stale ? "changed" : "removed");
+    if (!stale) {
+      if (scenario === "last") delete expected[oauthId];
+      else {
+        const surviving = expected[oauthId];
+        surviving.accounts.shift();
+        delete surviving.pinned;
+        surviving.access = sibling.access;
+        surviving.refresh = sibling.refresh;
+        surviving.expires = sibling.expires;
+      }
+    }
+    assert.ok(isDeepStrictEqual(await snapshot(), expected));
+    assert.equal(f.requests.length, 0);
+    assert.deepEqual(f.refreshes, []);
+  });
+}
+
+test("Account removal: deleting a third account cannot revive a choice overridden by a new pin", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  const { inventory } = await import("../src/accounts.ts");
+  const rt = await runtime(f);
+  const first = await inventory(rt, request(f));
+  assert.ok(await first.rows[0]?.select());
+  const changed = await f.stored();
+  changed.pinned = "account-b";
+  const expected = { [oauthId]: structuredClone(changed) };
+  changed.accounts.push({
+    ...changed.accounts[0],
+    name: "third",
+    access: crypto.randomUUID(),
+    refresh: crypto.randomUUID(),
+  });
+  await writeFile(authFile(f), JSON.stringify({ [oauthId]: changed }));
+  const next = await inventory(rt, request(f));
+  assert.ok(next.rows[1]?.active);
+  assert.equal(await next.rows[2]?.remove(), "removed");
+  assert.ok(isDeepStrictEqual(JSON.parse(await readFile(authFile(f), "utf8")), expected));
+  assert.equal(f.requests.length, 0);
+  await send(f, { turns: [] });
+  assert.deepEqual(f.accounts, ["account-b"]);
+});
+
+test("Account selection: identical labels stay distinct, expired is visible and signed-out is hidden", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a", ["account-a"]);
+  const entry = await f.stored();
+  for (const slot of entry.accounts) slot.displayName = "Duplicate";
+  entry.accounts.push({ ...entry.accounts[0], name: "unused", signedOut: true });
+  await writeFile(authFile(f), JSON.stringify({ [oauthId]: entry }));
+  const before = await readFile(authFile(f));
+  const { inventory } = await import("../src/accounts.ts");
+  const list = await inventory(await runtime(f), request(f));
+  assert.equal(list.rows.length, 2);
+  const [a, b] = list.rows;
+  assert.ok(a?.expired && a.active && b && !b.active && !b.expired);
+  assert.notEqual(a.label, b.label);
+  assert.ok(await b.select());
+  assert.ok(before.equals(await readFile(authFile(f))));
+  assert.equal(f.requests.length, 0);
+  assert.deepEqual(f.refreshes, []);
+  f.behavior.answer = "Ready";
+  await converse(f.ws, { turns: [] }, query, { signal: limit() });
+  assert.deepEqual(f.accounts, ["account-b"]);
+});
 
 test("OAuth first send after login makes exactly one request with the logged-in account", async (t) => {
   const f = await oauthProvider(t);

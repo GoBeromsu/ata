@@ -20,6 +20,8 @@ type Question = {
   hint?: string;
   save?: boolean;
   fixed?: boolean;
+  accounts?: boolean;
+  visibleInput?: boolean;
 };
 export type Select = (q: Question, signal: AbortSignal) => Promise<{ value: string; save: boolean }>;
 export type Panel = {
@@ -28,7 +30,7 @@ export type Panel = {
 };
 
 export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Panel) => void): Select {
-  return async ({ title, choices, filter, hint, save, fixed }, signal) => {
+  return async ({ title, choices, filter, hint, save, fixed, accounts, visibleInput }, signal) => {
     signal.throwIfAborted();
     const { promise, resolve, reject } = Promise.withResolvers<{ value: string; save: boolean }>();
     // Unmount at once: the keys after Enter can arrive in the same chunk and are not for this list.
@@ -37,7 +39,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
       resolve(picked);
     };
     const input = new Input({
-      secret: !choices,
+      secret: !choices && !visibleInput,
       prompt: "› ",
       placeholder: choices ? t("검색", "Filter") : undefined,
     });
@@ -94,6 +96,15 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
         if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) return cancel();
         if (data === "\n") return;
         if (list && choices) {
+          if (accounts && (matchesKey(data, Key.delete) || matchesKey(data, Key.ctrl("r")))) {
+            const item = list.getSelectedItem();
+            if (item && item.value === shown && item.value !== "add")
+              finish({
+                value: `${matchesKey(data, Key.delete) ? "delete" : "rename"}:${item.value}`,
+                save: false,
+              });
+            return;
+          }
           const pin = Boolean(save && matchesKey(data, Key.ctrl("s")));
           if (pin || matchesKey(data, Key.enter)) {
             const item = list.getSelectedItem();
@@ -125,6 +136,7 @@ export async function signIn(
   t: Translate,
   signal: AbortSignal,
   home: string,
+  proceed?: (provider: string) => Promise<boolean>,
 ) {
   if (raw && !/^[a-z0-9_-]+(?: --api-key)?$/i.test(raw))
     throw new UserError("Use /login or /login provider. Enter secrets only in the masked prompt.");
@@ -134,6 +146,7 @@ export async function signIn(
     (o) => (!flag || o.apiKey) && (!filter || o.provider === filter),
   );
   if (!options.length) throw new UserError("Unknown provider. Use /login to choose one.");
+  if (filter && proceed && !(await proceed(filter))) return;
   const choice =
     options.length === 1
       ? options[0]
@@ -155,6 +168,7 @@ export async function signIn(
           )
         ];
   if (!choice) throw new UserError("Choose a provider.");
+  if (!filter && proceed && !(await proceed(choice.provider))) return;
   const finished = new AbortController();
   const interaction: Interaction = {
     async prompt(p) {
@@ -184,10 +198,17 @@ export async function signIn(
     ),
   };
   try {
-    await login(choice.provider, choice.apiKey, signal, home, interaction);
+    const result = await login(
+      choice.provider,
+      choice.apiKey,
+      signal,
+      home,
+      interaction,
+      t("ko", "en") === "ko",
+    );
+    return result.authenticated ? choice.provider : { provider: choice.provider };
   } finally {
     finished.abort();
     notify("");
   }
-  return choice.provider;
 }

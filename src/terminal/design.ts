@@ -138,6 +138,7 @@ export function hud(
   p: Colors,
   opts: {
     model?: string;
+    account?: string;
     folder: string;
     local?: boolean;
     thinking?: string;
@@ -172,7 +173,13 @@ export function hud(
     combined ? `${metric}    ${hint}` : hint || (visibleWidth(metric) <= width ? metric : ""),
   );
   const space = w - visibleWidth(info) - visibleWidth(end);
+  const account =
+    opts.account && space >= 13
+      ? p.mist("  ·  ") + p.quiet(clipped(opts.account, Math.min(26, space - 7)))
+      : "";
+  const left = space - visibleWidth(account);
   const place =
-    folder && space >= 13 ? p.mist("  /  ") + p.quiet(clipped(folder, Math.min(26, space - 8))) : "";
+    (folder && left >= 13 ? p.mist("  /  ") + p.quiet(clipped(folder, Math.min(26, left - 8))) : "") +
+    account;
   return ends(info + place, end, w);
 }

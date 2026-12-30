@@ -34,6 +34,7 @@ export async function provider(
   const f = await fixture(t);
   const secret = options.syntheticKey ?? randomUUID();
   const requests: Packet[] = [];
+  const checks: boolean[] = [];
   const authorized: boolean[] = [];
   // Access tokens issued by the OAuth fixture, and the account each request was sent with.
   const tokens = new Map<string, string>();
@@ -43,6 +44,7 @@ export async function provider(
     answer: "Retrieved evidence [1]",
     servedModel: "fixture",
     retryAfter: "",
+    checkStatus: 200,
     cut: () => {},
     pieces: [] as string[],
     onStart: () => {},
@@ -50,6 +52,11 @@ export async function provider(
   const server = createServer(async (req, res) => {
     let raw = "";
     for await (const chunk of req) raw += chunk;
+    if (req.method === "GET" && req.url === "/v1/models") {
+      checks.push(!raw && req.headers.authorization === `Bearer ${secret}`);
+      res.writeHead(behavior.checkStatus, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ data: [] }));
+    }
     const packet = JSON.parse(raw) as Packet;
     requests.push(packet);
     const bearer = req.headers.authorization?.replace(/^Bearer /, "") ?? "";
@@ -174,5 +181,5 @@ export async function provider(
   );
   f.ws.config.model = "fixture/fixture";
   f.ws.config.limits.seconds = 7;
-  return { ...f, secret, requests, authorized, accounts, tokens, behavior, baseUrl };
+  return { ...f, secret, requests, authorized, accounts, tokens, behavior, baseUrl, checks };
 }

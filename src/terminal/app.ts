@@ -16,6 +16,7 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import wordWrap from "wrap-ansi";
+import { activeRow, inventory } from "../accounts.ts";
 import { type AuditItem, watchAudit } from "../audit.ts";
 import {
   AdmissionFailure,
@@ -59,6 +60,7 @@ import { accessRevision, allowed } from "../scope.ts";
 import type { Effort, efforts } from "../senpi.ts";
 import type { Answer, Job } from "../tasks.ts";
 import { passage, readNote } from "../vault.ts";
+import { accountMenu } from "./accounts.ts";
 import { type Panel, prompt, signIn } from "./choose.ts";
 import { resolveCommand, startsText } from "./commands.ts";
 import { clipped, cover, ends, hud, margin, palette, spaces, type Translate } from "./design.ts";
@@ -219,7 +221,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
   function makeEditor(side = false) {
     const available = catalog.filter(({ name }) => {
       if (side) return ["btw", "copy", "details", "help", "prompts", "quit", "exit"].includes(name);
-      if (options.local && ["login", "model", "btw", "thinking", "new"].includes(name)) return false;
+      if (
+        options.local &&
+        ["login", "logout", "accounts", "model", "btw", "thinking", "new"].includes(name)
+      )
+        return false;
       return (
         ws ||
         [
@@ -229,6 +235,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
           "exit",
           "home",
           "login",
+          "logout",
+          "accounts",
           "model",
           "btw",
           "copy",
@@ -294,6 +302,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let watching: { stop: AbortController; done: Promise<void> } | undefined;
   let notice = "";
   let loginLink: URL | undefined;
+  let revealLink = false;
+  let linkPage = 0;
+  let signedOut = false;
+  let activeLabel = "";
+  let managingAccounts = false;
   let unsent = "";
   let retry: string | undefined;
   // Only the owning picker may consume its typeahead. Never replay sign-in into chat.
@@ -542,6 +555,55 @@ export async function terminal(options: Options, signal: AbortSignal) {
     );
   }
 
+  const accounts = accountMenu(scope.home, choose, t);
+  async function accountLabel(provider: string, s: AbortSignal) {
+    const { runtime } = await import("../senpi.ts");
+    const list = await inventory(await runtime(s), { provider, home: scope.home, signal: s });
+    const row = activeRow(list);
+    return { title: list.title, name: row ? accounts.label(row) : (list.external ?? "") };
+  }
+  async function displayAccount(s: AbortSignal) {
+    const provider = scope.config.model?.split("/")[0];
+    activeLabel = "";
+    if (!provider || s.aborted) return;
+    try {
+      activeLabel = (await accountLabel(provider, s)).name;
+    } catch (error) {
+      // A missing or unreadable store must not prevent opening a saved chat.
+      if (!s.aborted && !(error instanceof UserError)) throw error;
+    }
+  }
+  async function manageAccounts(
+    mode: "login" | "accounts" | "logout",
+    provider: string,
+    s: AbortSignal,
+  ) {
+    if (options.local)
+      throw new UserError(
+        t("로컬 모드에서는 계정을 변경할 수 없습니다.", "Account changes are disabled under --local."),
+      );
+    managingAccounts = true;
+    try {
+      const result = await accounts.manage(mode, provider, s);
+      if ("add" in result) {
+        managingAccounts = false;
+        if (mode !== "login") await connect(result.add, s, true);
+        return true;
+      }
+      if (result.message) {
+        if (result.provider === scope.config.model?.split("/")[0] && result.provider) {
+          signedOut = !!result.empty;
+          activeLabel = (await accountLabel(result.provider, s)).name;
+        }
+        message = result.message;
+        if (!result.empty && room.editor.getText())
+          message += t(" Enter로 보내세요.", " Press Enter to send.");
+      }
+      return false;
+    } finally {
+      managingAccounts = false;
+    }
+  }
   let editorWidth = 0;
   const composer: Component = {
     invalidate() {
@@ -552,17 +614,35 @@ export async function terminal(options: Options, signal: AbortSignal) {
         w = Math.max(6, width - 2 * x),
         p = color;
       const wrap = (lines: string[]) => lines.map((line) => spaces(x) + clipped(line, w));
+      if (managingAccounts && !panel) return wrap([p.quiet(t("계정 확인 중", "Checking accounts"))]);
       if ((panel || notice) && !exitWarning) {
         const text = visibleWidth(notice) > w ? notice.replace("  ·  ", "\n") : notice;
         const rows = text ? wrapTextWithAnsi(text, w).map((s) => p.ink(s)) : [];
         if (room.expansion) rows.unshift(p.accent(room.expansion));
-        if (loginLink)
+        if (loginLink) {
           rows.push(
-            p.warm(
-              t("Ctrl+B 브라우저 열기   Ctrl+Y 링크 복사", "Ctrl+B open browser   Ctrl+Y copy link"),
+            ...wrapTextWithAnsi(
+              p.warm(
+                t(
+                  "Ctrl+B 브라우저 열기   Ctrl+Y 링크 복사   Ctrl+U 전체 링크",
+                  "Ctrl+B open browser   Ctrl+Y copy link   Ctrl+U full link",
+                ),
+              ),
+              w,
             ),
             "",
           );
+          if (revealLink) {
+            const href = loginLink.href;
+            const size = w * Math.max(1, device.rows - rows.length - (panel ? 14 : 8));
+            const pages = Math.ceil(href.length / size);
+            linkPage = Math.min(linkPage, pages - 1);
+            const start = linkPage * size;
+            for (let i = start; i < Math.min(start + size, href.length); i += w)
+              rows.push(`\x1b]8;;${href}\x1b\\${href.slice(i, i + w)}\x1b]8;;\x1b\\`);
+            if (pages > 1) rows.push(p.quiet(`PgUp/PgDn  ${linkPage + 1}/${pages}`));
+          }
+        }
         if (panel) rows.push(...panel.render(w, p, Math.max(4, device.rows - rows.length)));
         else rows.push("", p.quiet(t("인증 대기 중   Esc 취소", "Waiting for sign-in   Esc cancel")));
         return wrap([p.edge("─".repeat(w)), "", ...rows.slice(-Math.max(3, device.rows - 4)), ""]);
@@ -697,7 +777,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (device.rows > 8)
         rows.push(
           hud(w, p, {
-            model,
+            model: signedOut ? undefined : model,
+            account: activeLabel,
             folder,
             local: options.local,
             thinking: (room.stop ? room.effort : fitted(askedEffort())) ?? last?.thinking,
@@ -709,7 +790,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         );
       const cursor = room.editor.getText();
       if (awaitingDraft) displayed = { room, text: cursor };
-      const label = hint();
+      const label = signedOut ? t("/login 로그인", "/login to sign in") : hint();
       const tips = shortcuts(inner - visibleWidth(label) - 2, last?.reasoning);
       const placeholder = ends(CURSOR_MARKER + p.quiet(clipped(label, inner)), p.mist(tips), inner);
       const outline = room === side ? p.warm : p.edge;
@@ -787,6 +868,15 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (matchesKey(data, Key.ctrl("d"))) return leave();
       if (exitWarning && (panel || isEscape)) {
         exitWarning = "";
+        return refresh();
+      }
+      if (loginLink && busy && matchesKey(data, Key.ctrl("u"))) {
+        linkPage = 0;
+        revealLink = !revealLink;
+        return refresh();
+      }
+      if (loginLink && revealLink && (matchesKey(data, Key.pageUp) || matchesKey(data, Key.pageDown))) {
+        linkPage = Math.max(0, linkPage + (matchesKey(data, Key.pageDown) ? 1 : -1));
         return refresh();
       }
       if (loginLink && busy && (matchesKey(data, Key.ctrl("b")) || matchesKey(data, Key.ctrl("y")))) {
@@ -1325,7 +1415,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
           ? t(
               {
                 sign_in_required: "다시 로그인한 뒤 보내세요.",
-                multiple_slots: "계정이 여러 개입니다. 다시 로그인해 계정을 선택하세요.",
+                multiple_slots: "/accounts 에서 계정을 선택하세요.",
                 pin_changed: "고정한 계정이 없습니다. 다시 로그인해 계정을 선택하세요.",
                 account_unavailable: "선택한 계정을 사용할 수 없습니다.",
                 account_changed_before_refresh: "계정이 바뀌어 이 대화를 보내지 않았습니다.",
@@ -1350,6 +1440,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
       run({
         waits: true,
         async task(s) {
+          if (error instanceof AdmissionFailure && error.code === "multiple_slots" && provider) {
+            await manageAccounts("accounts", provider, s);
+            return;
+          }
           let label = provider;
           if (action === "login") {
             const { loginOptions } = await import("../senpi.ts");
@@ -1379,7 +1473,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
           s.throwIfAborted();
           if (value === "keep") return;
           if (value === "login") {
-            target.deferred = () => run(`/login ${provider}`);
+            target.deferred = () =>
+              run({ waits: true, task: (signal) => connect(provider ?? "", signal, true) });
             return;
           }
           if (value === "new" && thread.stop) {
@@ -1656,20 +1751,26 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
   }
 
-  async function chooseModel(s: AbortSignal, query = "", provider?: string) {
+  async function chooseModel(s: AbortSignal, query = "", provider?: string, success = "") {
     if (options.local)
       throw new UserError(
         t("--local 실행 중에는 모델을 켤 수 없습니다.", "Model selection is disabled under --local."),
       );
     if (query === "off") {
       delete scope.config.model;
+      activeLabel = "";
+      signedOut = false;
       thinking = undefined;
       message = t("모델 연결을 껐습니다.", "Model off for this session.");
       return;
     }
     stage = t("모델 확인 중", "Loading models");
-    const { models } = await import("../senpi.ts");
-    const available = (await models(provider, s)).filter((id) => modelName.safeParse(id).success);
+    const { runtime } = await import("../senpi.ts");
+    const rt = await runtime(s);
+    const models = await rt.getAvailable(provider, { signal: s });
+    const available = models
+      .map((m) => `${m.provider}/${m.id}`)
+      .filter((id) => modelName.safeParse(id).success);
     if (!available.length) {
       if (provider)
         throw new UserError(
@@ -1690,7 +1791,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (provider && current && available.includes(current)) {
       reasoning = await effortsOf(current, s);
       home();
-      message = t("로그인했습니다.", `Signed in · ${provider}`);
+      message = success;
       return;
     }
     if (current && available.includes(current))
@@ -1702,14 +1803,20 @@ export async function terminal(options: Options, signal: AbortSignal) {
       : await choose(
           {
             title: provider
-              ? `Signed in · ${provider}   /   Choose a model`
-              : t("모델 선택", "Choose a model"),
+              ? `${success}   /   ${t("모델 선택", "Choose a model")}`
+              : [t("모델 선택", "Choose a model"), activeLabel].filter(Boolean).join(" · "),
             choices: available.map((value) => {
               const slash = value.indexOf("/");
+              const id = value.slice(slash + 1);
+              const service = value.slice(0, slash);
+              const name = rt.getModel(service, id)?.name || id;
               return {
                 value,
-                label: value.slice(slash + 1),
-                description: (value === current ? "✓  " : "") + value.slice(0, slash),
+                label: name,
+                description:
+                  (value === current ? "✓  " : "") +
+                  (rt.getProvider(service)?.name || service) +
+                  (name === id ? "" : ` · ${id}`),
               };
             }),
             filter: query,
@@ -1741,6 +1848,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     reasoning = await effortsOf(pick.value, s);
     if (pick.value !== scope.config.model) closeSide();
     scope.config.model = pick.value;
+    signedOut = false;
+    await displayAccount(s);
     if (pick.value !== current) thinking = undefined;
     home();
     if (unsent) {
@@ -1751,27 +1860,40 @@ export async function terminal(options: Options, signal: AbortSignal) {
     else if (pick.save)
       message = t("기본 폴더와 모델을 저장했습니다.", "Default folder and model saved.");
   }
-  async function connect(arg: string, s: AbortSignal): Promise<void> {
+  async function connect(arg: string, s: AbortSignal, adding = false): Promise<void> {
     if (options.local) throw new UserError("Sign-in is disabled under --local.");
     stage = t("로그인 중", "Signing in");
-    const provider = await signIn(
+    const result = await signIn(
       arg,
       choose,
       (text, link) => {
         notice = text;
         loginLink = link;
+        if (!link) revealLink = false;
         refresh();
       },
       t,
       s,
       scope.home,
+      async (id) => adding || manageAccounts("login", id, s),
     ).finally(() => {
       // Keys following the masked input belong neither to the model filter
-      // nor to the composer. Esc has already started a fresh buffer.
-      if (!busy?.signal.aborted) early = [];
+      // nor to the composer. The next actual picker starts its own handoff.
+      early = undefined;
     });
     s.throwIfAborted();
-    await chooseModel(s, "", provider);
+    if (!result) return;
+    const provider = typeof result === "string" ? result : result.provider;
+    const { title, name } = await accountLabel(provider, s);
+    const success =
+      typeof result !== "string"
+        ? t("키 저장됨 (확인하지 못함)", "Key saved (not checked)")
+        : t(`${name} 로그인 완료 · ${title}`, `Signed in as ${name} · ${title}`);
+    if (scope.config.model?.startsWith(`${provider}/`)) {
+      signedOut = false;
+      activeLabel = name;
+    }
+    await chooseModel(s, "", provider, success);
     const pending = room.chat.pending ? pendingTurn(room.chat) : undefined;
     if (
       !room.editor.getText() &&
@@ -1783,7 +1905,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (recoveryFor(room, normalizeQuestion(room.editor.getText()))) {
       room.notice = "";
-      message = t("Enter로 보내세요.", "Press Enter to send");
+      message = `${success} · ${t("Enter로 보내세요.", "Press Enter to send")}`;
     } else if (pending)
       message = t("질문을 보내려면 /resume", "Use /resume to retry the pending question.");
   }
@@ -1818,12 +1940,15 @@ export async function terminal(options: Options, signal: AbortSignal) {
             ).value;
     if (!id) return;
     const chat = await restoreChat(scope, id, s);
+    const previousProvider = scope.config.model?.split("/")[0];
     if (!options.local && chat.model && modelName.safeParse(chat.model).success) {
       const explicit = options.model;
       scope.config.model =
         explicit && explicit.split("/")[0] === chat.model.split("/")[0] ? explicit : chat.model;
     }
     reasoning = await effortsOf(scope.config.model, s);
+    if (previousProvider !== scope.config.model?.split("/")[0]) signedOut = false;
+    await displayAccount(s);
     await restoreDraft(chat);
     if (scope.config.model === chat.model)
       thinking = nextEffort(chat, chat.model, undefined, waitingQuestion(chat, chat.model));
@@ -2054,6 +2179,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (cmd === "home") return home();
     if (cmd === "details") return details();
     if (cmd === "login") return connect(arg, s);
+    if (cmd === "accounts" || cmd === "logout") {
+      await manageAccounts(cmd, arg || scope.config.model?.split("/")[0] || "", s);
+      return;
+    }
     if (cmd === "model") return chooseModel(s, arg);
     if (cmd === "thinking") {
       if (!scope.config.model)
@@ -2301,7 +2430,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
     // A command that stops for the person's answer is not held to the limit of one request.
     const waits =
       (typeof command !== "string" && command.waits) ||
-      /^\/(?:login|model|project|save|edit|restore|drafts|prompts)\b/i.test(text.trim()) ||
+      /^\/(?:login|logout|accounts|model|project|save|edit|restore|drafts|prompts)\b/i.test(
+        text.trim(),
+      ) ||
       (!!page?.select && /^\d{1,2}$/.test(text.trim()));
     const request = AbortSignal.any([
       signal,
@@ -2410,6 +2541,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     // The first screen already shows the level. A busy sign-in store delays it by a second at most.
     const limit = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
     reasoning = await effortsOf(scope.config.model, limit);
+    await displayAccount(limit);
     ui.start();
     process.stdin.prependListener("data", paste.observe);
     watchNotes();

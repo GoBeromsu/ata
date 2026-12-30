@@ -69,6 +69,7 @@ type Flags = Location & {
   resume?: string | boolean;
 };
 const flags = () => command.opts<Flags>();
+const koreanUI = () => (flags().lang ?? process.env.ATA_LANG ?? "en").toLowerCase().startsWith("ko");
 command.hook("preAction", (_, action) => {
   const { print, continue: again, resume } = flags();
   const count = [print, again, resume].filter((v) => v !== undefined).length;
@@ -420,16 +421,60 @@ command
     interactive();
     const { model } = (await conversationOnly({ home: flags().home })).config;
     const { login } = await import("./senpi.ts");
+    const ko = koreanUI();
     const result = await login(
       provider ?? (opts.apiKey ? "openai" : "chatgpt-subscription"),
       !!opts.apiKey,
       AbortSignal.any([signal, AbortSignal.timeout(600000)]),
       homePath(flags()),
+      undefined,
+      ko,
     );
     const next = model?.startsWith(`${result.provider}/`)
       ? `Model · ${model}`
-      : "Choose a model with ata models and ata model.";
-    print(result, `Signed in to ${result.provider}. ${next}`);
+      : ko
+        ? "ata models 와 ata model 로 모델을 선택하세요."
+        : "Choose a model with ata models and ata model.";
+    const { runtime } = await import("./senpi.ts");
+    const { inventory, activeRow } = await import("./accounts.ts");
+    const list = await inventory(await runtime(signal), {
+      home: homePath(flags()),
+      provider: result.provider,
+      signal,
+    });
+    const label = activeRow(list)?.label;
+    const signed = ko
+      ? `${list.title}${label ? ` · ${label.replace(/^Account /, "계정 ")}` : ""} 로그인 완료`
+      : `Signed in to ${list.title}${label ? ` as ${label}` : ""}.`;
+    print(
+      result,
+      `${result.authenticated ? signed : ko ? "키 저장됨 (확인하지 못함)" : "Key saved (not checked)."} ${next}`,
+    );
+  });
+command
+  .command("account [provider]")
+  .description("List saved accounts without connecting")
+  .action(async (provider?: string) => {
+    const { listAccounts } = await import("./cli-accounts.ts");
+    const result = await listAccounts(
+      { home: homePath(flags()), provider, signal },
+      !!process.stdout.isTTY && !flags().json,
+      koreanUI(),
+    );
+    print(result.rows, result.lines);
+  });
+command
+  .command("logout [provider]")
+  .description("Confirm sign-out of one saved account")
+  .action(async (provider?: string) => {
+    interactive();
+    const { signOut } = await import("./cli-accounts.ts");
+    const current = (await conversationOnly(flags())).config.model?.split("/")[0];
+    const message = await signOut(
+      { home: homePath(flags()), provider: provider ?? current, signal },
+      koreanUI(),
+    );
+    print({}, message);
   });
 command
   .command("models [provider]")

@@ -140,13 +140,20 @@ export function pasteGuard() {
       return;
     // StdinBuffer also wraps unframed CR bursts as paste. Split only a
     // picker opener and its filter, never a message, argument or real paste.
+    const body = event.slice(start.length, -end.length);
+    const combined = (draft ?? "") + body;
+    // A CR burst can open the provider filter. Once a provider is present,
+    // no following line belongs to the composer, even inside a real paste.
+    const login = /^\s*\/(?:login|logi|log|lo|l)([ \t]+[^\r\n]*)?[\r\n]+([\s\S]+)$/i.exec(combined);
+    if (login) {
+      const filter = login[2] ?? "";
+      const providerOnly =
+        framed === undefined ? /^[^\r\n]+\r?$/.test(filter) : /^[a-z][a-z0-9_]{0,31}\r$/.test(filter);
+      if (login[1]?.trim() || !providerOnly) return { unsafeLogin: true };
+    }
     if (framed === undefined) {
-      const body = event.slice(start.length, -end.length);
       if (choosing && body.startsWith("\r")) return Array.from(body);
       if (draft === undefined) return event;
-      // A macro cannot know which login method is going to be selected.
-      // Never display or remember a third line as an ordinary draft.
-      if (/^\/login\r[^\r]*\r.+/i.test(draft + body)) return { unsafeLogin: true };
       if (["\x0c", "\x12", "\x10"].includes(body.charAt(0)) && !body.includes("\n"))
         return Array.from(body);
       const cr = body.indexOf("\r");

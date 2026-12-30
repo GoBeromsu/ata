@@ -31,6 +31,45 @@ async function invoke(env: NodeJS.ProcessEnv, ...args: string[]) {
   return JSON.parse(result.stdout);
 }
 
+test("Account JSON reports external sources and does not resolve them as stored keys", async (t) => {
+  const f = await provider(t);
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const path = join(f.env.SENPI_CODING_AGENT_DIR, "models.json");
+  const data = JSON.parse(await readFile(path, "utf8"));
+  data.providers.fixture.apiKey = f.secret;
+  await writeFile(path, JSON.stringify(data));
+  await writeFile(file, "{}");
+  const rows = await invoke({ ...f.env, OPENAI_API_KEY: crypto.randomUUID() }, "account");
+  assert.ok(
+    rows.some(
+      (r: { provider: string; source: string }) => r.provider === "openai" && r.source === "environment",
+    ),
+  );
+  assert.ok(
+    rows.some(
+      (r: { provider: string; source: string }) =>
+        r.provider === "fixture" && r.source === "models.json",
+    ),
+  );
+  assert.ok(!JSON.stringify(rows).includes(f.secret));
+  assert.equal(await readFile(file, "utf8"), "{}");
+  assert.equal(f.requests.length, 0);
+});
+test("Account JSON lists the active stored key without credentials or labels", async (t) => {
+  const f = await provider(t);
+  const path = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const data = JSON.parse(await readFile(path, "utf8"));
+  data.fixture.accounts = [{ name: "internal", key: f.secret, displayName: "Private label" }];
+  await writeFile(path, JSON.stringify(data));
+  const rows = await invoke(f.env, "account", "fixture");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].active, true);
+  assert.equal(rows[0].provider, "fixture");
+  assert.ok(!JSON.stringify(rows).includes(f.secret));
+  assert.doesNotMatch(JSON.stringify(rows), /Private label|internal/);
+  assert.equal(f.requests.length, 0);
+});
+
 test("CLI handles a fresh vault, captures, search, answers, custom fields, memory and history", async (t) => {
   const { env, root } = await fixture(t);
   env.ATA_HOME = join(root, "fresh");

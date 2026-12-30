@@ -56,6 +56,8 @@ export function commands(t: Translate): SlashCommand[] {
   const catalog = [
     ["login", "", "계정 연결", "Sign in to a provider"],
     ["model", "", "모델 선택", "Choose a model"],
+    ["accounts", "", "저장 계정 선택 및 추가", "Choose or add a saved account"],
+    ["logout", "", "계정 하나에서 로그아웃", "Sign out of one account"],
     ["btw", "", "별도 대화", "Ask a side question"],
     ["new", "", "새 대화", "Start a new chat"],
     ["sessions", "", "대화 이어가기", "Resume a conversation"],
@@ -113,6 +115,8 @@ const groups = [
     [
       "login",
       "model",
+      "accounts",
+      "logout",
       "thinking",
       "btw",
       "new",
@@ -194,6 +198,16 @@ function sections(t: Translate) {
       ...names.flatMap((name) => all.filter((c) => c.name === name).map(line)),
     ]),
     ...(other.length ? ["", `## ${t("그 밖에", "Other")}`, ...other.map(line)] : []),
+    "",
+    `## ${t("저장 계정", "Saved accounts")}`,
+    t(
+      "/accounts 에서 ✓는 사용 중인 계정입니다. Enter로 선택, Ctrl+R로 이번 실행의 이름 변경, Del로 로그아웃합니다. /logout 은 다른 Senpi 프로그램의 로그인도 해제하므로 기본값은 유지입니다.",
+      "/accounts marks the current account with ✓. Enter selects, Ctrl+R renames for this session, Del signs out. /logout defaults to Keep because it affects other Senpi programs too.",
+    ),
+    t(
+      "/login 에서 계정을 추가합니다. Ctrl+U 전체 링크, Ctrl+B 브라우저 열기, Ctrl+Y 링크 복사. API 키는 가려진 입력란에만 넣으세요. 확인하지 못한 키는 저장해도 인증이 보장되지 않습니다.",
+      "Add with /login. Ctrl+U shows the full link, Ctrl+B opens it and Ctrl+Y copies it. Only enter keys at the masked prompt. A saved, unchecked key may not work.",
+    ),
     "",
     `## ${t("입력과 이동", "Editing and navigation")}`,
     t(
@@ -560,6 +574,13 @@ const place = (row: { path: string; line?: number; end?: number }) =>
   `${row.path}${row.line ? `:${row.line}${row.end && row.end !== row.line ? `–${row.end}` : ""}` : ""}`;
 
 const korean: [RegExp, string][] = [
+  [/^The credential store is busy/, "인증 저장소가 사용 중입니다. 잠시 후 다시 시도하세요."],
+  [
+    /^The credential store could not be verified/,
+    "인증 저장소를 확인할 수 없습니다. Senpi 로그인 상태를 확인하세요.",
+  ],
+  [/^Unknown provider|^Choose a provider/, "서비스를 찾을 수 없습니다. /login 에서 선택하세요."],
+  [/^Use \/login or/, "/login 또는 /login 서비스 이름을 사용하세요. 키는 가려진 입력란에만 입력하세요."],
   [
     /^This is not the version you reviewed|^Stale preview|^The note changed during the preview/,
     "미리보기 뒤에 노트가 바뀌어 적용하지 않았습니다. 다시 미리보기 하세요.",

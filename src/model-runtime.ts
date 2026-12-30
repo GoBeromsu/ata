@@ -14,6 +14,7 @@ import {
   type Admission,
   AuthenticationFailed,
   admit,
+  checkedStore,
   modelRejected,
   providerFailure,
   saveAccount,
@@ -32,6 +33,7 @@ import {
   provenance,
   replyText,
 } from "./context.ts";
+import { checkKey } from "./key-check.ts";
 import { instructions, type Mode } from "./profile.ts";
 import { reusable } from "./project.ts";
 import { CitationRejected, PassingError, ScopeChanged, SourceEdited } from "./reply-flow.ts";
@@ -60,7 +62,11 @@ function providerDirectory() {
     throw new UserError("Set SENPI_CODING_AGENT_DIR to a trusted absolute path.");
   return agentDir;
 }
-function runtime(signal: AbortSignal, settingsManager?: SettingsManager, credentials?: AuthStorage) {
+export function runtime(
+  signal: AbortSignal,
+  settingsManager?: SettingsManager,
+  credentials?: AuthStorage,
+) {
   const agentDir = providerDirectory();
   return ModelRuntime.create({
     authPath: join(agentDir, "auth.json"),
@@ -93,6 +99,7 @@ export async function login(
   signal: AbortSignal,
   home: string,
   ui?: Interaction,
+  ko = false,
 ) {
   if (!/^[a-z0-9_-]{1,64}$/.test(provider)) throw new UserError("Choose a Senpi provider ID.");
   if (!ui && (!process.stdin.isTTY || !process.stderr.isTTY))
@@ -123,12 +130,35 @@ export async function login(
   let settings: SettingsManager | undefined;
   try {
     const rt = await runtime(signal);
+    const store = await checkedStore(rt, signal);
+    if (store.has(provider) && store.get(provider)?.type !== (apiKey ? "api_key" : "oauth"))
+      throw new UserError(
+        ko
+          ? "로그인 방식을 바꾸려면 기존 계정에서 먼저 로그아웃하세요."
+          : "Sign out before changing the sign-in method.",
+      );
     let slot: string | undefined;
+    let checked = false;
     await rt.login(
       provider,
       apiKey ? "api_key" : "oauth",
       {
         ...interaction,
+        async prompt(p) {
+          if (!apiKey || p.type !== "secret") return interaction.prompt(p);
+          let message = p.message;
+          for (;;) {
+            const key = await interaction.prompt({ ...p, message });
+            const result = await checkKey(rt, provider, { key, signal });
+            if (result !== "rejected") {
+              checked = result === "accepted";
+              return key;
+            }
+            message = ko
+              ? `${provider}에서 키를 거부했습니다. 확인 후 다시 입력하세요.`
+              : `That key was rejected by ${provider}. Check it and try again.`;
+          }
+        },
         signal,
         onAccountCommitted(receipt) {
           slot = receipt.name;
@@ -146,9 +176,12 @@ export async function login(
     );
     signal.throwIfAborted();
     await saveAccount(rt, home, { provider, slot });
-    return { provider, authenticated: true };
+    return apiKey && !checked
+      ? { provider, authenticated: false, unchecked: true }
+      : { provider, authenticated: true };
   } catch (error) {
     signal.throwIfAborted();
+    if (error instanceof UserError) throw error;
     if (error instanceof Error && /EADDRINUSE|address already in use|port .*in use/i.test(error.message))
       throw new UserError("Sign-in callback port is busy. Close the other sign-in and retry.");
     throw new UserError(

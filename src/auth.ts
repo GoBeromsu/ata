@@ -46,7 +46,7 @@ const admissionMessages: Record<AdmissionFailureCode, string> = {
   sign_in_required: "Sign in again before sending this question.",
   auth_busy: "The credential store is busy. Retry after the other sign-in finishes.",
   auth_failed: "The credential store could not be verified. Check Senpi sign-in and retry.",
-  multiple_slots: "Multiple accounts are saved. Sign in again to choose an account.",
+  multiple_slots: "Choose a saved account with /accounts.",
   pin_changed: "The pinned account is missing. Sign in again to choose an account.",
   account_unavailable: "The selected account is unavailable. Sign in again before sending.",
   account_unverified: "Cannot confirm the account for this conversation.",
@@ -155,7 +155,9 @@ const accountSchema = z.strictObject({
   version: z.literal(1),
   accounts: z.record(
     z.string().regex(/^[a-f0-9]{64}:[a-z0-9_-]{1,64}$/),
-    z.strictObject({ slot: digest, pin: digest.optional(), signIn: z.string().uuid() }),
+    z
+      .strictObject({ slot: digest, pin: digest.optional(), signIn: z.string().uuid().optional() })
+      .nullable(),
   ),
 });
 
@@ -189,7 +191,7 @@ function accountScope(store: AuthStorage, provider: string) {
 export async function saveAccount(
   rt: ModelRuntime,
   home: string,
-  login: { readonly provider: string; readonly slot?: string },
+  login: { readonly provider: string; readonly slot?: string; readonly selecting?: boolean },
 ) {
   if (!rt.authStorage) throw new AdmissionFailure("auth_failed");
   const { key, pinHash } = accountScope(rt.authStorage, login.provider);
@@ -197,8 +199,38 @@ export async function saveAccount(
   const slot = hash(login.slot);
   const path = join(await directory(home), "accounts.json");
   await exclusive(path, async () => {
-    const accounts = await readAccount(path, true);
-    accounts[key] = { slot, pin: pinHash, signIn: randomUUID() };
+    const accounts = await readAccount(path, !login.selecting);
+    accounts[key] = {
+      slot,
+      pin: pinHash,
+      signIn: login.selecting ? accounts[key]?.signIn : randomUUID(),
+    };
+    await replaceOwned(path, JSON.stringify({ version: 1, accounts }));
+  });
+}
+
+export async function forgetAccount(
+  store: AuthStorage,
+  home: string,
+  removal: {
+    readonly provider: string;
+    readonly name: string;
+    readonly active?: string;
+  },
+) {
+  const { key, pinHash } = accountScope(store, removal.provider);
+  const path = join(await directory(home), "accounts.json");
+  await exclusive(path, async () => {
+    const accounts = await readAccount(path);
+    const saved = accounts[key];
+    if (!removal.active || removal.active === removal.name) {
+      // A null choice requires a deliberate selection even with a sole survivor.
+      if (store.listSlots(removal.provider).some((s) => !s.signedOut)) accounts[key] = null;
+      else delete accounts[key];
+    } else if (saved?.slot === hash(removal.active)) {
+      // Only carry the effective choice across the removal of a different pinned slot.
+      saved.pin = pinHash;
+    } else if (saved?.slot === hash(removal.name)) delete accounts[key];
     await replaceOwned(path, JSON.stringify({ version: 1, accounts }));
   });
 }
@@ -300,12 +332,7 @@ function waitForAuthRetry(signal: AbortSignal) {
   });
 }
 
-export async function admit(
-  rt: ModelRuntime,
-  request: { home: string; provider: string; signal: AbortSignal; sessionId?: string },
-  admission: Admission,
-) {
-  const { provider, signal, sessionId } = request;
+export async function checkedStore(rt: ModelRuntime, signal: AbortSignal) {
   const store = rt.authStorage;
   if (!store) throw new AdmissionFailure("auth_failed");
   signal.throwIfAborted();
@@ -333,20 +360,37 @@ export async function admit(
   }
   if (state === "busy") throw new AdmissionFailure("auth_busy");
   if (state !== "loaded") throw new AdmissionFailure("auth_failed");
+  return store;
+}
+
+export async function selection(store: AuthStorage, home: string, provider: string) {
   const { key, pin, pinHash } = accountScope(store, provider);
-  const saved = (await readAccount(join(request.home, "accounts.json")))[key];
-  const slots = store.listSlots(provider);
+  const saved = (await readAccount(join(home, "accounts.json")))[key];
+  const slots = store.listSlots(provider).filter((s) => !s.signedOut);
   const preferred =
-    saved && saved.pin === pinHash
-      ? slots.find((s) => !s.signedOut && hash(s.name) === saved.slot)
-      : undefined;
+    saved && saved.pin === pinHash ? slots.find((s) => hash(s.name) === saved.slot) : undefined;
   const first = slots[0];
   const sameKey = first?.key && slots.every((s) => s.key === first.key && !s.env);
   const slot = preferred ?? (pin ? slots.find((s) => s.name === pin) : first);
   const recent = saved?.signIn;
-  if (!preferred && slots.length > 1 && !pin && !sameKey) throw new AdmissionFailure("multiple_slots");
-  if (pin && !slot) throw new AdmissionFailure("pin_changed");
-  if (slot?.signedOut) throw new AdmissionFailure("account_unavailable");
+  const failure =
+    (saved === null && slots.length) || (!preferred && slots.length > 1 && !pin && !sameKey)
+      ? "multiple_slots"
+      : pin && !slot
+        ? "pin_changed"
+        : undefined;
+  return { slots, pin, slot: failure ? undefined : slot, recent, failure } as const;
+}
+
+export async function admit(
+  rt: ModelRuntime,
+  request: { home: string; provider: string; signal: AbortSignal; sessionId?: string },
+  admission: Admission,
+) {
+  const { provider, signal, sessionId } = request;
+  const store = await checkedStore(rt, signal);
+  const { slot, recent, failure } = await selection(store, request.home, provider);
+  if (failure) throw new AdmissionFailure(failure);
   const selected = async (afterRefresh = false) => {
     let credential: Awaited<ReturnType<typeof store.readSlot>> | undefined;
     try {
