@@ -64,6 +64,31 @@ test("OAuth first send after login makes exactly one request with the logged-in 
   assert.equal(f.requests.length, 1);
 });
 
+test("Reply retry rejects a different OAuth account even on the first question", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  await identify(f, "account-a");
+  f.behavior.mode = "retry";
+  const changes: Promise<void>[] = [];
+  await assert.rejects(
+    converse(f.ws, { turns: [] }, query, {
+      signal: limit(),
+      clock: {
+        now: () => 0,
+        tick() {
+          return () => {};
+        },
+      },
+      onRetry(wait) {
+        if (wait) changes.push(identify(f, "account-b").then(wait.now));
+      },
+    }),
+    { code: "account_changed_before_refresh" },
+  );
+  await Promise.all(changes);
+  assert.deepEqual(f.accounts, ["account-a"]);
+});
+
 test("Fresh sign-in wins over a stale pin without moving it", async (t) => {
   const f = await oauthProvider(t);
   await f.store("account-a", ["account-a"]);

@@ -40,6 +40,8 @@ If access expires, choose **Sign in** or **Not now**. For browser sign-in, ata o
 | Inspect citations and usage               | **Ctrl+O** · `/read 1` previews · `/open 1` opens in the system editor                  |
 | Start fresh or return to a chat           | `/new` · **Ctrl+R** or `/sessions`                                                      |
 | Stop a reply or retry it                  | **Esc** · `/resume`                                                                     |
+| Edit waiting messages                     | **↑** with empty input takes back the newest. **Alt+↑/↓** opens the queue.              |
+| Stop and send the next waiting message    | **Ctrl+N**                                                                              |
 | See commands or exit                      | `/` · **Ctrl+D** or `/quit` · **Ctrl+C** twice within two seconds on empty input        |
 
 `/copy` leaves out the question and the source list. Over SSH or without a desktop clipboard, ata can only ask your terminal to copy, so paste to check.
@@ -57,6 +59,12 @@ Use **Tab** to complete a command. Only unique prefixes run automatically. After
 **↑** at the start of the first line recalls the newest prompt. In a recalled prompt, **↑** and **↓** move between screen rows first, including wrapped lines. At the first or last row they browse history. Main and side chats share the current folder and project's questions, cleared text and displaced drafts, including side drafts on exit. Recalling a prompt keeps the displaced draft in history. Press **Enter** again to send.
 
 History is local plain text under the private state directory (`prompts/`, directory 0700, files 0600), never in your notes. It keeps up to 1,000 entries or 8 MiB, whichever fills first. ata sets aside oversized or improperly permissioned files and shows the new filename. `/prompts clear` asks before removing this scope's history, including temporary and quarantined copies, not conversations or saved drafts.
+
+During a reply, **Enter** adds a message to the queue (up to 20). Messages go out one at a time, oldest first. In the queue, **↑/↓** selects, **Enter** edits, **Delete** removes and **Ctrl+↑/↓** reorders. **Esc** stops the reply and puts waiting messages back before your draft, separated by blank lines. It never sends. After a failure or restart the queue pauses. Press **Enter** with an empty input to continue it. A refused command clears the input; **↑** recalls it.
+
+Stopped and interrupted replies stay beside their questions, including after reopening a main chat. `/resume` retries an unanswered question (`/resume turn <id>` still selects a specific one). The old fragment stays until replacement text arrives. Fragments are not answers: they supply no citations, are not saved to notes or included in model history, and `/copy` still uses the last completed answer.
+
+Before any reply text arrives, chat and `ata -p` retry temporary network errors, timeouts, rate limits and server errors up to three times. Each attempt has its own configured time limit and account check. The waits are 2, 4 and 8 seconds unless the server specifies a delay. Over 60 seconds, ata reports the delay instead of retrying. During the countdown **Esc** cancels and **Enter** with empty input retries now. `ata -p` prints retry progress to stderr. Sign-in refusals, rejected models and malformed requests are not retried automatically.
 
 Masked sign-in input never enters history. If a message looks like a secret, ata refuses to send it and returns it to an empty editor. If you are typing when a queued message is refused, your draft stays in place. Use **↑** or **Ctrl+P** to recall the original during this session. The list masks the suspected value. Counts of up to seven digits such as `Budget token: 500.` or `token: 500개` are allowed, but credential labels such as `OTP token: 500` and grouped codes such as `token: 482 913 222` are not. Detection is not foolproof: use only the masked sign-in prompt for credentials.
 

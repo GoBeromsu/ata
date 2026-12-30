@@ -16,6 +16,8 @@ type Packet = {
 const failures: Record<string, { status: number; message: string; type: string }> = {
   unsupported: { status: 400, message: "model_not_found", type: "invalid_request_error" },
   expired: { status: 401, message: "unauthorized", type: "authentication_error" },
+  forbidden: { status: 403, message: "network access denied", type: "permission_error" },
+  malformed: { status: 400, message: "invalid request", type: "invalid_request_error" },
   limited: { status: 429, message: "rate limited", type: "rate_limit_error" },
   unavailable: { status: 503, message: "temporarily unavailable", type: "server_error" },
 };
@@ -40,6 +42,9 @@ export async function provider(
     mode: "answer",
     answer: "Retrieved evidence [1]",
     servedModel: "fixture",
+    retryAfter: "",
+    cut: () => {},
+    pieces: [] as string[],
     onStart: () => {},
   };
   const server = createServer(async (req, res) => {
@@ -53,10 +58,12 @@ export async function provider(
     behavior.onStart();
     if (options.replyGate) await options.replyGate;
     if (behavior.mode === "stall") return;
+    if (behavior.mode === "offline") return res.destroy();
     const failure = failures[behavior.mode === "retry" ? "unavailable" : behavior.mode];
     if (failure) {
       if (behavior.mode === "retry") behavior.mode = "answer";
       const { status, message, type } = failure;
+      if (behavior.retryAfter) res.setHeader("Retry-After", behavior.retryAfter);
       res.writeHead(status, { "Content-Type": "application/json" });
       return res.end(
         JSON.stringify({
@@ -95,6 +102,14 @@ export async function provider(
         }
       : { role: "assistant", content: behavior.answer };
     const response = { id, object: "chat.completion.chunk", created: 1, model: behavior.servedModel };
+    if (behavior.mode === "partial") {
+      behavior.cut = () => res.destroy();
+      for (const content of behavior.pieces) {
+        const choices = [{ index: 0, delta: { content }, finish_reason: null }];
+        res.write(`data: ${JSON.stringify({ ...response, choices })}\n\n`);
+      }
+      return;
+    }
     for (const data of [
       { choices: [{ index: 0, delta, finish_reason: null }] },
       { choices: [{ index: 0, delta: {}, finish_reason: tool ? "tool_calls" : "stop" }] },

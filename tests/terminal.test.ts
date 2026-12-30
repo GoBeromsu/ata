@@ -176,6 +176,118 @@ test("Narrow paragraphs keep a citation with the preceding words", () => {
   }
 });
 
+test("Reply flow: Esc retains partial text in order across reopen and outside model history", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "partial";
+  f.behavior.pieces = ["First paragraph\n\n", "Next paragraph\n\n", "Last paragraph\n"];
+  const term = await launch(t, f, ["--model", "fixture/fixture"], 120, 36);
+  await term.enter("First question");
+  await term.see(/Last paragraph/);
+  term.send("\x1b");
+  await term.see(/First paragraph[\s\S]*Stopped/);
+  f.behavior.mode = "answer";
+  f.behavior.answer = "Later answer";
+  await term.enter("Later question");
+  const order =
+    /First question[\s\S]*Last paragraph[\s\S]*Stopped[\s\S]*Later question[\s\S]*Later answer/;
+  await term.see(order);
+  assert.equal(f.requests.length, 2);
+  assert.doesNotMatch(JSON.stringify(f.requests[1]), /First question|paragraph/);
+  await term.close();
+  const next = await launch(t, f, ["-c"], 120, 36);
+  assert.doesNotMatch(await next.see(order), /\/resume turn /);
+  await next.close();
+});
+
+test("Reply flow: Esc returns all three waiting messages before the draft without sending", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "stall";
+  const term = await launch(t, f, ["--model", "fixture/fixture"]);
+  await term.enter("First question");
+  await term.see(/Queue a message/);
+  for (const text of ["one", "two", "three"]) await term.enter(text);
+  await term.see(/↳ 1 +one[\s\S]*↳ 2 +two[\s\S]*↳ 3 +three[\s\S]*Queue a message/);
+  term.send("draft");
+  await term.see(/› draft/);
+  term.send("\x1b");
+  await term.see(/│ › one +│[\s\S]*│ +two +│[\s\S]*│ +three +│[\s\S]*│ +draft +│/);
+  await term.close();
+  assert.equal(f.requests.length, 1);
+});
+
+test("Reply flow: five queued prompts send once in edited order", async (t) => {
+  const gate = Promise.withResolvers<void>();
+  const f = await provider(t, { replyGate: gate.promise });
+  f.behavior.answer = "Delivered";
+  const term = await launch(t, f, ["--model", "fixture/fixture"], 120, 44);
+  await term.enter("Initial");
+  await term.see(/Queue a message/);
+  try {
+    for (const word of ["alpha", "beta", "remove", "gamma", "delta", "edit"]) await term.enter(word);
+    await term.see(/↳ \+4 more/);
+    term.send("\x1b[A");
+    await term.see(/│ › edit/);
+    term.send("ed\r");
+    await term.see(/↳ \+4 more/);
+    term.send("\x1b[1;3B");
+    await term.see(/› 1 +alpha/);
+    term.send("\x1b[1;5B");
+    await term.see(/↳ 1 +beta[\s\S]*› 2 +alpha/);
+    term.send("\x1b[B\x1b[3~");
+    await term.see(/↳ \+3 more/);
+  } finally {
+    gate.resolve();
+  }
+  await term.see(/(?:Delivered[\s\S]*){6}Type your message/);
+  assert.deepEqual(
+    f.requests.map((r) => {
+      const content = r.messages.at(-1)?.content;
+      return Array.isArray(content) ? content.at(-1)?.text : content;
+    }),
+    ["Initial", "beta", "alpha", "gamma", "delta", "edited"],
+  );
+  await term.close();
+});
+
+for (const route of ["steer", "restart", "failure"])
+  test(`Reply flow: ${route} sends the next message only by the indicated key`, async (t) => {
+    const f = await provider(t);
+    f.behavior.mode = "partial";
+    f.behavior.pieces = ["Before interruption.\n"];
+    let term = await launch(t, f, ["--model", "fixture/fixture"]);
+    await term.enter("Start");
+    await term.see(/Before interruption/);
+    await term.enter("Next message");
+    await term.see(/↳ 1 +Next message/);
+    f.behavior.mode = "answer";
+    f.behavior.answer = "Next answer";
+    if (route === "restart") {
+      await term.close();
+      term = await launch(t, f, ["-c"]);
+    }
+    if (route === "failure") f.behavior.cut();
+    if (route !== "steer") await term.see(/↳ 1 +Next message[\s\S]*Enter sends the next/);
+    assert.equal(f.requests.length, 1);
+    term.send(route === "steer" ? "\x0e" : "\r");
+    await term.see(/Before interruption[\s\S]*(Stopped|Interrupted)[\s\S]*Next answer/);
+    assert.equal(f.requests.length, 2);
+    assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /Before interruption/);
+    await term.close();
+  });
+
+test("Reply flow: Enter advances one countdown and sends once", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "retry";
+  f.behavior.answer = "Recovered";
+  const term = await launch(t, f, ["--model", "fixture/fixture"]);
+  await term.enter("Temporary");
+  await term.see(/1 of 3/);
+  term.send("\r");
+  await term.see(/Recovered[\s\S]*Type your message/);
+  assert.equal(f.requests.length, 2);
+  await term.close();
+});
+
 test("PTY restores a rejected model draft without suggesting a same-model retry", async (t) => {
   const f = await provider(t);
   f.behavior.mode = "unsupported";
@@ -816,7 +928,7 @@ test("A live main turn can be sidelined, resumed and cancelled without leaking /
   f.behavior.mode = "stall";
   await term.enter("Question two");
   await Promise.race([started.promise, term.pty.waitExit()]);
-  await term.see(/Thinking/);
+  await term.see(/Waiting for fixture/);
   f.behavior.mode = "answer";
   f.behavior.answer = "Side reply";
   await term.enter("/btw Side question");
@@ -830,10 +942,10 @@ test("A live main turn can be sidelined, resumed and cancelled without leaking /
   await term.see(/Second aside[\s\S]*Ask on the side/);
   assert.match(JSON.stringify(f.requests[3]), /Side reply/);
   term.send("\x1b");
-  const back = await term.see(/Question two[\s\S]*Thinking/);
+  const back = await term.see(/Question two[\s\S]*Waiting for fixture/);
   assert.doesNotMatch(back, /Side |Second aside/);
   term.send("\x1b");
-  await term.see(/Cancelled/);
+  await term.see(/Stopped/);
   f.behavior.answer = "Retry worked";
   await term.enter("/resume");
   await term.see(/Retry worked[\s\S]*Type your message/);
@@ -1092,16 +1204,27 @@ test("An effort that cannot be saved still applies to this session and says why"
   assert.equal(await readFile(f.config, "utf8"), before);
 });
 
-// The question stays unanswered: Senpi repeats the 503 once, so only the level of each request counts.
+// A server delay above the automatic limit leaves a pending question immediately.
 async function fail(f: Awaited<ReturnType<typeof reasoning>>, term: Terminal, question: string) {
   f.behavior.mode = "unavailable";
+  f.behavior.retryAfter = "600";
   await term.enter(question);
-  const shown = await term.see(
-    new RegExp(`${question}[\\s\\S]*/resume turn \\S+[\\s\\S]*Type your message`),
-  );
+  const shown = await term.see(new RegExp(`Try again in 600s[\\s\\S]*│ › ${question}`));
+  assert.doesNotMatch(shown, /\/resume turn /);
+  term.send("\x03");
+  await term.see(/Type your message/);
+  const { sessions, restoreChat } = await import("../src/chat.ts");
+  const s = AbortSignal.timeout(5000);
+  const [saved] = await sessions(f.ws, s);
+  assert.ok(saved);
+  const id = (await restoreChat(f.ws, saved.id, s)).unanswered?.findLast(
+    (p) => p.query === question,
+  )?.id;
+  assert.ok(id);
   f.behavior.mode = "answer";
+  f.behavior.retryAfter = "";
   f.requests.length = 0;
-  return [...shown.matchAll(/\/resume turn (\S+)/g)].at(-1)?.[1] ?? "";
+  return id;
 }
 const shows = (level: string) => new RegExp(`◢ reasoner +· +${level}[\\s\\S]*Type your message`);
 
@@ -1177,10 +1300,10 @@ test("Without a new choice a pending question shows and keeps its own level acro
   f.behavior.mode = "stall";
   await next.enter("/resume");
   await requestStarted(started.promise, "/resume");
-  await next.see(/Thinking[\s\S]*Queue a message/);
+  await next.see(/Waiting for fixture[\s\S]*Queue a message/);
   assert.match(await next.see(/Queue a message/), /◢ reasoner +· +high/);
   next.send("\x1b");
-  await next.see(/Cancelled[\s\S]*◢ reasoner +· +high[\s\S]*Type your message/);
+  await next.see(/Stopped[\s\S]*◢ reasoner +· +high[\s\S]*Type your message/);
   f.behavior.mode = "answer";
   await next.enter("New question");
   await next.see(/Plain reply[\s\S]*Plain reply[\s\S]*◢ reasoner +· +high[\s\S]*Type your message/);
@@ -1291,7 +1414,7 @@ async function answering(f: Awaited<ReturnType<typeof reasoning>>, term: Termina
   f.behavior.mode = "stall";
   await send();
   await requestStarted(started.promise, "answering");
-  const shown = await term.see(/Thinking[\s\S]*Queue a message/);
+  const shown = await term.see(/Waiting for fixture[\s\S]*Queue a message/);
   f.behavior.onStart = () => {};
   f.behavior.mode = "answer";
   return shown;
@@ -1378,7 +1501,7 @@ test("Without a later choice, questions that failed on two models keep their own
   const shown = await answering(f, next, () => next.enter(`/resume turn ${second}`));
   assert.match(shown, /◢ limited +· +low/);
   next.send("\x1b");
-  await next.see(/Cancelled[\s\S]*◢ limited +· +low/);
+  await next.see(/Stopped[\s\S]*◢ limited +· +low/);
   await use(next, "reasoner", "high");
   await next.enter("/resume");
   await next.see(/Plain reply[\s\S]*Type your message/);
@@ -1434,7 +1557,7 @@ test("Of two questions with different efforts, the screen shows the one typed or
   const shown = await answering(f, next, () => next.enter(`/resume turn ${second}`));
   assert.match(shown, /◢ reasoner +· +low/);
   next.send("\x1b");
-  await next.see(/Cancelled[\s\S]*◢ reasoner +· +high[\s\S]*Type your message/);
+  await next.see(/Stopped[\s\S]*◢ reasoner +· +high[\s\S]*Type your message/);
   await next.enter("Two");
   await next.see(/Plain reply[\s\S]*◢ reasoner +· +high[\s\S]*Type your message/);
   await next.close();

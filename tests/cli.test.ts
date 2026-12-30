@@ -8,6 +8,19 @@ import { fixture } from "./fixture.ts";
 import { provider } from "./provider.ts";
 
 const cli = resolve("src/cli.ts");
+test("Print retry keeps progress off stdout and returns only one answer", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "retry";
+  f.behavior.answer = "Recovered";
+  const result = await promisify(execFile)(
+    process.execPath,
+    [cli, "--model", "fixture/fixture", "--json", "-p", "Retry"],
+    { env: f.env, timeout: 18000 },
+  );
+  assert.equal(JSON.parse(result.stdout).summary, "Recovered");
+  assert.match(result.stderr, /1 of 3/);
+  assert.equal(f.requests.length, 2);
+});
 async function invoke(env: NodeJS.ProcessEnv, ...args: string[]) {
   const result = await promisify(execFile)(process.execPath, [cli, "--json", ...args], {
     env,

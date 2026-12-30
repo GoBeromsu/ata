@@ -617,10 +617,23 @@ Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
       if (!f.local && scope.config.model) {
         const { converse } = await import("./chat.ts");
         const { replyText } = await import("./senpi.ts");
+        const { reason } = await import("./reply-flow.ts");
+        const korean = (f.lang ?? process.env.ATA_LANG ?? "en").startsWith("ko");
         const chat: Chat = { turns: [] };
         const { ws, project } = await limited(scope, true);
         const { reply, sources, usage, partial } = await converse(skilled(ws), chat, query, {
           signal,
+          onRetry(wait) {
+            if (!wait) return;
+            const cause =
+              reason(wait.cause, (k, e) => (korean ? k : e)) +
+              (wait.cause === "timeout" ? ` (${wait.elapsed}s)` : "");
+            process.stderr.write(
+              korean
+                ? `${cause} · ${wait.seconds}초 후 재시도 (${wait.attempt}/3)\n`
+                : `${cause}. Trying again in ${wait.seconds}s (${wait.attempt} of 3)\n`,
+            );
+          },
           thinking: ws.config.effort,
         });
         const summary = replyText(reply);

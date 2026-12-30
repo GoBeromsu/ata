@@ -18,7 +18,14 @@ import {
 } from "../safety.ts";
 
 export const safe = z.string().refine((text) => redact(text) === clean(text) && !text.includes("\x1b"));
-const draft = z.strictObject({ text: safe, queued: safe.optional() });
+const draft = z.strictObject({
+  text: safe,
+  queued: z.union([safe, z.array(safe).max(20)]).optional(),
+  revision: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+});
 export type Draft = z.infer<typeof draft>;
 export const limit = 8 * 1024 * 1024;
 
@@ -55,15 +62,21 @@ export async function withinSaveDeadline(operation: Promise<boolean>) {
 
 async function writeDraft(ws: Workspace, id: string | undefined, input: Draft) {
   const text = safe.safeParse(input.text).data ?? "";
-  const queued = safe.safeParse(input.queued).data;
-  if (text || queued) {
-    const value = JSON.stringify({ text, queued });
+  const queued = Array.isArray(input.queued)
+    ? input.queued.filter((item) => safe.safeParse(item).success)
+    : safe.safeParse(input.queued).data;
+  if (text || queued?.length) {
+    const value = JSON.stringify({
+      text,
+      queued,
+      revision: queued?.length ? input.revision : undefined,
+    });
     if (Buffer.byteLength(value) > limit) return false;
     const key = id ? `${composerKey(ws)}.${hash(id)}` : composerKey(ws);
     const name = `${key}-${Date.now()}-${randomUUID()}.json`;
     await replaceOwned(join(await composerFolder(ws, "composer"), name), value);
   }
-  return text === input.text && queued === input.queued;
+  return text === input.text && queued?.length === input.queued?.length;
 }
 
 type Restoration = { saved?: Draft; broken?: string; elsewhere?: boolean };

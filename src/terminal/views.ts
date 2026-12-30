@@ -14,6 +14,7 @@ import type { Difference, DraftDetail, draftList, Failure, openSearch } from "..
 import type { ChangePreview, HistoryEntry } from "../history.ts";
 import { interview } from "../profile.ts";
 import type { Project } from "../project.ts";
+import { reason } from "../reply-flow.ts";
 import { redact } from "../safety.ts";
 import type { SavePreview } from "../save-turn.ts";
 import type { Job } from "../tasks.ts";
@@ -195,6 +196,14 @@ function sections(t: Translate) {
     ...(other.length ? ["", `## ${t("그 밖에", "Other")}`, ...other.map(line)] : []),
     "",
     `## ${t("입력과 이동", "Editing and navigation")}`,
+    t(
+      "답변 중 Enter로 최대 20개까지 대기합니다. ↑로 마지막 메시지 수정, Alt+↑↓로 선택, Enter 수정, Del 삭제, Ctrl+↑↓ 순서 변경, Ctrl+N 다음 메시지 바로 전송.",
+      "Enter queues up to 20 messages. ↑ edits the last. Alt+↑/↓ opens the queue: Enter edits, Del removes and Ctrl+↑/↓ moves. Ctrl+N stops and sends the next message.",
+    ),
+    t(
+      "Esc로 중단하면 대기 메시지가 입력창으로 돌아옵니다. /resume 으로 다시 시도하세요. 오류로 멈춘 대기열은 빈 입력창에서 Enter로 계속합니다. 재시도 대기 중 Enter는 즉시 재시도, Esc는 취소입니다. 제한 시간은 시도마다 적용됩니다.",
+      "Esc stops and restores waiting messages. /resume retries. After a failure, Enter on empty input continues the queue. During backoff, Enter retries now and Esc cancels. The time limit applies per attempt.",
+    ),
     t(
       "Home/End는 줄 처음과 끝으로 이동합니다. 입력이 비었거나 Ctrl을 함께 누르면 대화를 스크롤합니다.",
       "Home/End move within the line. With Ctrl or an empty input they scroll the conversation.",
@@ -432,6 +441,7 @@ export function conversation(
   width: number,
   p: Colors,
   t: Translate,
+  activeId?: string,
 ) {
   const x = margin(width);
   const w = Math.max(4, width - 2 * x);
@@ -448,8 +458,35 @@ export function conversation(
     for (const line of bodyLines(text, w - 3, p)) rows.push(`   ${line}`);
     rows.push("");
   }
-  for (const turn of chat.turns.slice(-40)) {
+  const pending = activePending(chat);
+  const ordered = [...chat.turns, ...pending].sort(
+    (a, b) =>
+      ("position" in a ? (a.position ?? a.at) : a.at) - ("position" in b ? (b.position ?? b.at) : b.at),
+  );
+  for (const turn of ordered.slice(-40)) {
     user(turn.query);
+    if (!("reply" in turn)) {
+      if (turn.fragment) answer(turn.fragment);
+      if (turn.id === activeId) continue;
+      const hint = turn.cancelled
+        ? t(
+            "중단됨. 다른 질문을 하거나 /resume 으로 다시 시도하세요.",
+            "Stopped. Ask something else, or /resume to try again.",
+          )
+        : turn.failureCode === "model_not_found"
+          ? t("/model 에서 다른 모델을 선택하세요.", "Choose another model with /model.")
+          : needsRecovery(turn)
+            ? t("전송 보류 · /resume", "Not sent · /resume")
+            : turn.fragment
+              ? t(
+                  `연결이 끊겼습니다${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume 으로 다시 시도하세요.`,
+                  `Interrupted${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume to try again.`,
+                )
+              : t("응답 없음 · /resume 으로 재시도", "No reply · /resume to try again");
+      for (const line of wrapTextWithAnsi(hint, w - 3)) rows.push(`   ${p.quiet(line)}`);
+      rows.push("");
+      continue;
+    }
     const body = turn.reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
     answer(body);
     const cited = new Set([...body.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
@@ -492,17 +529,7 @@ export function conversation(
   }
   if (chat.restricted)
     rows.push(`   ${p.warm(t(`권한 제외 ${chat.restricted}`, `Restricted turns: ${chat.restricted}`))}`);
-  if (!draft && chat.unanswered?.length) {
-    for (const row of activePending(chat)) {
-      user(row.query);
-      if (needsRecovery(row)) continue;
-      const hint =
-        row.failureCode === "model_not_found"
-          ? t("/model 에서 다른 모델을 선택하세요.", "Choose another model with /model.")
-          : `/resume turn ${row.id}`;
-      rows.push(`   ${p.quiet(hint)}`, "");
-    }
-  } else if (draft || chat.pending) {
+  if (!activeId && (draft || (!pending.length && chat.pending))) {
     user(draft || chat.pending || "");
     if (live) answer(live);
     else if (!draft)

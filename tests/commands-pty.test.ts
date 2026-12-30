@@ -358,16 +358,20 @@ test("Typing: suspend restores shell and fg resumes a live reply with its draft"
   await term.enter("In flight");
   await bounded(started.promise, () => "reply did not start");
   term.send("/new\r");
-  await term.see(/Wait for the reply[\s\S]*│ › \/new/);
+  await term.see(/Wait for the reply[\s\S]*│ › Queue a message/);
+  term.send(up);
+  await term.see(/│ › \/new/);
+  term.send("\x15");
+  await term.see(/│ › Queue a message/);
   term.send("Draft\x1b[D");
   await term.see(/│ › Draft/, { x: 10, row: "Draft" });
   term.send("\x1a");
   await term.see(/Stopped[\s\S]*shell-ready>/i);
   assert.ok(term.bytes().includes("\x1b[?1049l"));
   term.send("fg\r");
-  await term.see(/Thinking[\s\S]*│ › Draft/);
+  await term.see(/Waiting for fixture[\s\S]*│ › Draft/);
   term.send("\x03");
-  await term.see(/Cancelled[\s\S]*│ › Draft/);
+  await term.see(/Stopped[\s\S]*│ › Draft/);
   term.send("\x04");
   await term.see(/shell-ready>/);
   term.send("exit\r");
@@ -391,7 +395,7 @@ for (const live of [true, false])
       await term.enter("Slow one");
       await bounded(started.promise, () => "First request missing");
       await term.enter(sensitiveText);
-      await term.see(/↳ +Budget/);
+      await term.see(/↳ 1 +Budget/);
       if (live) {
         term.send("Live typing");
         await term.see(/│ › Live typing/);
@@ -557,10 +561,10 @@ for (const route of ["Enter", "/btw", "Ctrl+C", "Esc twice", "queue", "side", "p
       await term.enter("Running");
       await bounded(started.promise, () => "Missing request");
       await term.enter(sensitiveText);
-      await term.see(/↳ +Budget/);
+      await term.see(/↳ 1 +Budget/);
       term.send("Live draft\x1b");
-      await term.see(/Cancelled[\s\S]*│ › Live draft/);
-      term.send("\x01");
+      await term.see(/Stopped[\s\S]*│ › Budget token: abc123XYZ per call[\s\S]*Live draft/);
+      term.send("\x01\x1b[A\x1b[A");
     } else if (route === "side") {
       term.send("\x14");
       await term.see(/Ask on the side/);
@@ -1222,7 +1226,7 @@ test("Composer: reopen restores editor ahead of queue and carried text, never in
   await term.enter("Running");
   await bounded(started.promise, () => "request did not start");
   await term.enter("Queued only");
-  await term.see(/↳ +Queued only/);
+  await term.see(/↳ 1 +Queued only/);
   term.send("Harbor draft");
   await term.see(draftText);
   await term.close();
@@ -1264,16 +1268,14 @@ test("Composer: Esc stops a reply without clearing the editor", async (t) => {
   await term.enter("In flight");
   await bounded(started.promise, () => "request did not start");
   await term.enter("Queued before Esc");
-  await term.see(/↳ +Queued before Esc/);
+  await term.see(/↳ 1 +Queued before Esc/);
   term.send("Harbor draft");
   await term.see(draftText);
   term.send("\x1b");
-  await term.see(/Cancelled[\s\S]*│ › Harbor draft/);
+  await term.see(/Stopped[\s\S]*│ › Queued before Esc[\s\S]*Harbor draft/);
   await term.close();
   const again = await launch(t, f, [...chatArgs, "-c"]);
-  await again.see(draftText);
-  again.send(`\x01${up}`);
-  await again.see(/│ › Queued before Esc/);
+  await again.see(/│ › Queued before Esc[\s\S]*Harbor draft/);
   await again.close();
   assert.equal(f.requests.length, 1);
 });
@@ -1401,7 +1403,7 @@ test("/copy puts the exact Markdown of the last completed answer on the clipboar
   await term.see(/Copied the last answer[\s\S]*Queue a message/);
   assert.equal(await board.read(), first);
   term.send("\x1b");
-  await term.see(/Cancelled[\s\S]*Type your message/);
+  await term.see(/Stopped[\s\S]*Type your message/);
   term.send(up);
   await term.see(/│ › Side question/);
   term.send(up);
@@ -1871,7 +1873,9 @@ for (const cols of [44, 80])
     await term.enter("기다리는 질문");
     await bounded(started.promise, () => "The provider received no request");
     await term.enter("적어");
-    await term.see(/응답을 기다리거나 Esc 로 중단하세요[\s\S]*│ › 적어/);
+    await term.see(/응답을 기다리거나 Esc 로 중단하세요[\s\S]*│ › 다음 메시지 입력/);
+    term.send(up);
+    await term.see(/│ › 적어/);
     term.send("\x1b");
     await term.see(/중단했습니다/);
     assert.equal(f.requests.length, 3);
@@ -2500,6 +2504,7 @@ for (const route of [
     const idle = /Type your message/;
     const question = "Harbor question";
     let term = await f.start();
+    f.behavior.retryAfter = "600";
     await term.see(idle);
     if (route === "new chat") {
       await f.store();
@@ -2535,7 +2540,7 @@ for (const route of [
       }
     }
     if (route === "automatic" || route === "new chat") {
-      await term.see(/503[\s\S]*│ › Harbor question/);
+      await term.see(/Server unavailable[\s\S]*600s[\s\S]*│ › Harbor question/);
       f.behavior.mode = "answer";
       term.send("\r");
     } else if (route === "history") term.send("\r");
@@ -2561,7 +2566,7 @@ for (const route of [
           await term.enter("Other message");
           const response = await paused;
           await term.enter(question);
-          await term.see(/↳ +Harbor question/);
+          await term.see(/↳ 1 +Harbor question/);
           await f.store("second");
           response.writeHead(401).end();
           await term.see(signChoice);
@@ -2615,21 +2620,28 @@ for (const route of [
   });
 }
 
-async function failedTurnHint(term: Awaited<ReturnType<typeof launch>>) {
-  const hint = /503[\s\S]*·\s+\/resume\s+turn\s+(\S+)[\s\S]*Type your message/;
-  const id = (await term.see(hint)).match(hint)?.[1];
+async function failedTurnHint(term: Awaited<ReturnType<typeof launch>>, ws: Workspace, query: string) {
+  const screen = await term.see(new RegExp(`Server unavailable[\\s\\S]*600s[\\s\\S]*│ › ${query}`));
+  assert.doesNotMatch(screen, /\/resume turn /);
+  const s = AbortSignal.timeout(LIMIT);
+  const [file] = await sessions(ws, s);
+  assert.ok(file);
+  const id = (await restoreChat(ws, file.id, s)).unanswered?.findLast((p) => p.query === query)?.id;
   assert.ok(id);
   return id;
 }
 
 test("A separate 503 with identical text is not retired by sign-in recovery", async (t) => {
   const f = await recovery(t);
+  f.behavior.retryAfter = "600";
   await f.store();
   const term = await f.start();
   await term.see(/Type your message/);
   f.behavior.mode = "unavailable";
   await term.enter("Harbor question");
-  const original = await failedTurnHint(term);
+  const original = await failedTurnHint(term, f.ws, "Harbor question");
+  term.send("\x03");
+  await term.see(/Type your message/);
   f.behavior.mode = "expired";
   await term.enter("Harbor question");
   await term.see(signChoice);
@@ -2689,7 +2701,7 @@ for (const state of ["draft", "running", "queued", "queued and draft"]) {
       await bounded(started.promise, () => "Main request never started");
       if (queued) {
         await term.enter("Queued next");
-        await term.see(/↳ +Queued next/);
+        await term.see(/↳ 1 +Queued next/);
       }
       f.behavior.mode = "answer";
     }
@@ -2743,14 +2755,17 @@ for (const failure of ["expired", "unavailable"])
     term.send("\x03");
     await term.see(/Type your message/);
     f.behavior.mode = "unavailable";
+    f.behavior.retryAfter = "600";
     await term.enter("Beta unrelated");
-    await term.see(/503/);
+    await failedTurnHint(term, f.ws, "Beta unrelated");
+    term.send("\x03");
+    await term.see(/Type your message/);
     await term.enter("/model fixture/alternate");
     await term.see(/◢ alternate[\s\S]*Type your message/);
     f.behavior.mode = failure;
     await term.enter("Alpha question");
     if (failure === "unavailable") {
-      const hinted = await failedTurnHint(term);
+      const hinted = await failedTurnHint(term, f.ws, "Alpha question");
       await term.close();
       const signal = AbortSignal.timeout(LIMIT);
       const [session] = await sessions(f.ws, signal);
@@ -2933,7 +2948,7 @@ for (const mode of ["typing", "queued", "hidden"]) {
       await term.see(/Type your message/);
     } else if (mode === "queued") {
       await term.enter("Next draft");
-      await term.see(/↳ +Next draft/);
+      await term.see(/↳ 1 +Next draft/);
     } else {
       term.send("Next draft");
       await term.see(typed("Next draft"));

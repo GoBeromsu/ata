@@ -41,7 +41,7 @@ export type Omissions = {
   excerpts: number;
 };
 
-export function authorized(ws: Workspace, turn: History, side = false) {
+export function authorized(ws: Workspace, turn: Pick<History, "origin" | "sources">, side = false) {
   const scope = currentScope(ws);
   const origin = turn.origin;
   if (!origin || origin.project !== scope.project || origin.revision !== scope.revision) return false;

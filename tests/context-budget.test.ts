@@ -120,7 +120,8 @@ test("Rule overflow sends nothing and both unanswered IDs remain independently s
   const second = restored.unanswered?.[1];
   assert.ok(second);
   assert.equal(pendingTurn(restored, second.id).query, "둘째 질문");
-  assert.ok(screen(restored).includes(`/resume turn ${second.id}`));
+  assert.match(screen(restored), /첫 질문[\s\S]*\/resume[\s\S]*둘째 질문[\s\S]*\/resume/);
+  assert.ok(!screen(restored).includes(second.id));
 });
 
 test("Revocation filters excerpts, uncited derivatives and restored history before replay", async (t) => {

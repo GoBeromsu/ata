@@ -34,6 +34,7 @@ import {
 } from "./context.ts";
 import { instructions, type Mode } from "./profile.ts";
 import { reusable } from "./project.ts";
+import { PassingError } from "./reply-flow.ts";
 import { clean, directory, hash, redact, UserError } from "./safety.ts";
 import { selectedSkills, skillPrompt } from "./skills.ts";
 import { loginEvents } from "./terminal/library.ts";
@@ -257,6 +258,7 @@ export async function respondCore(
   const provider = choice.slice(0, choice.indexOf("/"));
   const modelId = choice.slice(provider.length + 1);
   const maxMs = ws.config.limits.seconds * 1000;
+  const chat = mode === "chat" || mode === "side";
   const settingsManager = SettingsManager.inMemory({
     enabledBuiltinExtensions: [],
     extensions: [],
@@ -269,7 +271,8 @@ export async function respondCore(
     turn_max_runtime_ms: maxMs,
     turn_inactivity_ms: Math.min(maxMs, 45000),
     retry: {
-      enabled: !job.admission?.resume,
+      // Admitted chat attempts belong to answerQuestion. Standalone provider calls have no outer retry.
+      enabled: !job.admission || (!chat && !job.admission.resume),
       maxRetries: 1,
       baseDelayMs: 600,
       modelFallback: false,
@@ -280,7 +283,6 @@ export async function respondCore(
     todo: { firstTurnPlan: "off", turnEndBackstop: false },
   });
   const cwd = await directory(join(ws.state, "isolated"));
-  const chat = mode === "chat" || mode === "side";
   const scope = currentScope(ws);
   function checkScope() {
     const current = currentScope(ws);
@@ -490,6 +492,7 @@ export async function respondCore(
         throw new UserError("Evidence access changed. Start /new.");
     }
     checkHistory();
+    if (chat) job.onOrigin?.(provenance(ws, history, items));
     await session.prompt(prompt, { expandPromptTemplates: false });
     signal.throwIfAborted();
     if (stopped) throw new UserError(stopped);
@@ -539,6 +542,7 @@ export async function respondCore(
     };
   } catch (error) {
     signal.throwIfAborted();
+    if (stopped === "The model reached its time limit.") throw new PassingError(stopped, "timeout");
     if (stopped) throw new UserError(stopped);
     if (error instanceof UserError) throw error;
     if (error instanceof Error && error.name === "ModelUsabilityBudgetError")

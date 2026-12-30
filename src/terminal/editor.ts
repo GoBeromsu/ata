@@ -51,6 +51,8 @@ export function viewportKeys() {
     ...saved,
     "tui.altScreen.top": "ctrl+home",
     "tui.altScreen.bottom": "ctrl+end",
+    "tui.altScreen.previousPrompt": "ctrl+shift+up",
+    "tui.altScreen.nextPrompt": "ctrl+shift+down",
   });
   return () => bindings.setUserBindings(saved);
 }

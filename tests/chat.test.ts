@@ -2,10 +2,197 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { type Chat, context, converse, restoreChat, sessions } from "../src/chat.ts";
+import { withChatScope } from "../src/context.ts";
+import { withScope } from "../src/scope.ts";
 import { replyText } from "../src/senpi.ts";
 import { provider } from "./provider.ts";
 
 const turn = () => ({ signal: AbortSignal.timeout(12000) });
+
+function fakeClock() {
+  let time = 0;
+  return {
+    now: () => time,
+    tick(done: () => void) {
+      queueMicrotask(() => {
+        time += 1000;
+        done();
+      });
+      return () => {};
+    },
+  };
+}
+
+for (const delay of ["5", "600", ""])
+  test(`Reply retry honors ${delay || "exponential"} seconds without duplicate turns`, async (t) => {
+    const f = await provider(t);
+    f.behavior.mode = "limited";
+    f.behavior.retryAfter = delay;
+    const clock = fakeClock();
+    const chat: Chat = { turns: [] };
+    const ticks: number[] = [];
+    await assert.rejects(
+      converse(f.ws, chat, "Throttle", {
+        ...turn(),
+        clock,
+        onRetry(wait) {
+          if (wait) ticks.push(wait.seconds);
+        },
+      }),
+      /429/,
+    );
+    assert.equal(f.requests.length, delay === "600" ? 1 : 4);
+    assert.deepEqual(
+      ticks,
+      delay === "600"
+        ? []
+        : delay
+          ? [5, 4, 3, 2, 1, 5, 4, 3, 2, 1, 5, 4, 3, 2, 1]
+          : [2, 1, 4, 3, 2, 1, 8, 7, 6, 5, 4, 3, 2, 1],
+    );
+    assert.equal(chat.unanswered?.length, 1);
+  });
+
+for (const mode of ["offline", "expired", "malformed", "forbidden", "unsupported"])
+  test(`Reply attempts for ${mode} respect the transport policy`, async (t) => {
+    const f = await provider(t);
+    f.behavior.mode = mode;
+    const clock = fakeClock();
+    await assert.rejects(converse(f.ws, { turns: [] }, "Retry", { ...turn(), clock, onRetry() {} }));
+    assert.equal(f.requests.length, mode === "offline" ? 4 : 1);
+    assert.equal(clock.now(), mode === "offline" ? 14000 : 0);
+  });
+
+test("Reply retry recovers automatically after a 429 on the same question", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "limited";
+  f.behavior.answer = "Recovered";
+  const clock = fakeClock();
+  const chat: Chat = { turns: [] };
+  await converse(f.ws, chat, "Only once", {
+    ...turn(),
+    clock,
+    onRetry(wait) {
+      if (wait) f.behavior.mode = "answer";
+    },
+  });
+  assert.equal(clock.now(), 2000);
+  assert.equal(f.requests.length, 2);
+  assert.ok(chat.id);
+  const saved = await restoreChat(f.ws, chat.id, turn().signal);
+  assert.deepEqual(
+    saved.turns.map((p) => p.query),
+    ["Only once"],
+  );
+  assert.deepEqual(saved.unanswered, []);
+});
+
+test("Revoked history hides interrupted derivatives and blocks replay and queued sends", async (t) => {
+  const f = await provider(t);
+  let exclude: string[] = [];
+  const ws = withScope(f.ws, () => ({ project: { exclude } }));
+  const chat: Chat = { turns: [] };
+  f.behavior.mode = "search";
+  f.behavior.answer = "From the notes [1]";
+  await converse(ws, chat, "Find retrieval", turn());
+  f.behavior.answer = "Derived";
+  await converse(ws, chat, "Next", turn());
+  f.behavior.mode = "partial";
+  f.behavior.pieces = ["Sensitive derivative\n"];
+  await assert.rejects(
+    converse(ws, chat, "Interrupted", {
+      ...turn(),
+      onText() {
+        f.behavior.cut();
+      },
+    }),
+    /Network/,
+  );
+  const row = chat.unanswered?.[0];
+  assert.ok(chat.id && row?.fragment);
+  const count = f.requests.length;
+  exclude = ["Evidence.md"];
+  const saved = await restoreChat(ws, chat.id, turn().signal);
+  assert.equal(saved.unanswered?.[0]?.fragment, undefined);
+  await assert.rejects(
+    converse(ws, saved, row.query, { ...turn(), resumeId: row.id }),
+    /access changed/,
+  );
+  await assert.rejects(converse(ws, chat, "Waiting", { ...turn(), queued: true }), /access changed/);
+  assert.equal(f.requests.length, count);
+});
+
+test("A project change during backoff stops the next request", async (t) => {
+  const f = await provider(t);
+  let project = "first";
+  const ws = withChatScope(f.ws, () => ({ project, revision: "1" }));
+  f.behavior.mode = "retry";
+  await assert.rejects(
+    converse(ws, { turns: [] }, "Stay here", {
+      ...turn(),
+      clock: fakeClock(),
+      onRetry() {
+        project = "second";
+      },
+    }),
+    /access changed|permissions changed/,
+  );
+  assert.equal(f.requests.length, 1);
+});
+
+test("Reply retry cancels before a second admission", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "retry";
+  const stop = new AbortController();
+  await assert.rejects(
+    converse(f.ws, { turns: [] }, "Cancel", {
+      signal: stop.signal,
+      clock: fakeClock(),
+      onRetry(wait) {
+        if (wait) stop.abort();
+      },
+    }),
+    { name: "AbortError" },
+  );
+  assert.equal(f.requests.length, 1);
+});
+
+test("Interrupted output is redacted across pieces and replaced only once the new answer starts", async (t) => {
+  const f = await provider(t);
+  const chat: Chat = { turns: [] };
+  f.behavior.mode = "partial";
+  f.behavior.pieces = ["First paragraph\n", "sk-synthetic", "key01234567", "89 end\n"];
+  let seen = "";
+  await assert.rejects(
+    converse(f.ws, chat, "Question", {
+      ...turn(),
+      clock: fakeClock(),
+      onRetry() {
+        assert.fail("replayed visible text");
+      },
+      onText(s) {
+        seen += s;
+        if (seen.includes("end")) f.behavior.cut();
+      },
+    }),
+    /Network/,
+  );
+  assert.equal(f.requests.length, 1);
+  assert.ok(chat.file && chat.id);
+  assert.doesNotMatch(seen + (await readFile(chat.file, "utf8")), /synthetic|key0123/);
+  const restored = await restoreChat(f.ws, chat.id, turn().signal);
+  const pending = restored.unanswered?.[0];
+  assert.ok(pending);
+  assert.equal(pending.fragment, seen);
+  assert.equal(restored.turns.length, 0);
+  f.behavior.onStart = () => assert.equal(pending.fragment, seen);
+  f.behavior.mode = "answer";
+  f.behavior.answer = "Finished";
+  await converse(f.ws, restored, "Question", { ...turn(), resumeId: pending.id });
+  assert.equal(pending.fragment, "Finished");
+  assert.equal(restored.turns.length, 1);
+  assert.doesNotMatch(JSON.stringify(f.requests[1]), /paragraph/);
+});
 
 test("Conversation restores both speakers. Notes are searched only on request, tool content is transient", async (t) => {
   const f = await provider(t);

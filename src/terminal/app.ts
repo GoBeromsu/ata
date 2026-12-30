@@ -48,10 +48,11 @@ import {
   updateSetting,
   type Workspace,
 } from "../config.ts";
-import { replyText } from "../context.ts";
+import { currentScope, replyText } from "../context.ts";
 import type { Access } from "../permissions.ts";
 import { capturePolicy } from "../policy.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "../profile.ts";
+import { PassingError, type Retry, reason } from "../reply-flow.ts";
 import { explain, RejectedQuestion, redact, statIfPresent, UserError } from "../safety.ts";
 import { allowed } from "../scope.ts";
 import type { Effort, efforts } from "../senpi.ts";
@@ -72,6 +73,7 @@ import {
 } from "./knowledge.ts";
 import { openInEditor, openLogin, overSsh, shelf } from "./library.ts";
 import { navigator, prompts, rejection } from "./prompts.ts";
+import { Outbox } from "./queue.ts";
 import {
   browserPage,
   commands,
@@ -102,6 +104,7 @@ type Recovery = {
   readonly refused?: Refusal;
 };
 type Send = {
+  readonly queued?: boolean;
   readonly resumeId?: string;
   readonly recovery?: Recovery;
   readonly automatic?: boolean;
@@ -256,9 +259,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
     sideRefusals?: Map<string, Recovery>;
     deferred?: () => void;
     draft?: string;
+    activeId?: string;
     stream?: string;
     progress?: string;
-    queued?: string;
+    queue: Outbox;
+    countdown?: Retry;
+    repeat?: PendingTurn;
     refusedCommand?: string;
     choseCompletion?: boolean;
     expansion?: string;
@@ -272,7 +278,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     effort?: Effort;
     editor: ReturnType<typeof makeEditor>;
   };
-  let thread: Room = { chat: { turns: [] }, editor: makeEditor() };
+  let thread: Room = { chat: { turns: [] }, editor: makeEditor(), queue: new Outbox() };
   let side: Room | undefined;
   let room = thread;
   // Set only while a reopened chat keeps the effort of its last turn. Otherwise the config decides.
@@ -335,6 +341,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
   }
   function clearComposer() {
     const text = room.editor.getExpandedText();
+    if (room.repeat) {
+      room.repeat = undefined;
+      room.notice = "";
+    }
     room.refusedCommand = undefined;
     room.editor.browse.finish();
     history.remember(text);
@@ -346,7 +356,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   const main = box((w) => {
     if (pendingQuestion) return show({ title: pendingQuestion }, w, color, t);
     if (page) return show(page, w, color, t);
-    if (room.chat.turns.length || room.draft || room.chat.pending)
+    if (room.chat.turns.length || room.draft || room.chat.unanswered?.length || room.chat.pending)
       return conversation(
         room.chat,
         room.draft ?? "",
@@ -355,6 +365,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         w,
         color,
         t,
+        room.activeId,
       );
     if (room === side)
       return show(
@@ -416,10 +427,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
     side?.editor.browse.finish();
     const texts = [
       thread.editor.getExpandedText(),
-      thread.queued,
+      ...thread.queue.messages,
       unsent,
       side?.editor.getExpandedText(),
-      side?.queued,
+      ...(side?.queue.messages ?? []),
     ];
     if (
       !exitWarning &&
@@ -455,7 +466,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const current = busy ? stage : (room.progress ?? "");
     if (busy?.signal.aborted || room.stop?.signal.aborted) return t("중단 중", "Stopping");
     if (current.startsWith("Model ·"))
-      return room.stream ? t("답변 중", "Writing") : t("생각 중", "Thinking");
+      return room.stream
+        ? t("답변 중", "Writing")
+        : t(
+            `${scope.config.model?.split("/")[0]} 응답 대기 중`,
+            `Waiting for ${scope.config.model?.split("/")[0]}`,
+          );
     return labels[current] ?? current;
   }
 
@@ -566,17 +582,49 @@ export async function terminal(options: Options, signal: AbortSignal) {
             .slice(0, status.includes(".broken-") ? Math.max(3, device.rows - 8) : 3)
             .map((s) => p.accent(s)),
         );
-      if (room.queued)
-        rows.push(p.quiet(clipped(`  ↳  ${redact(room.queued).replace(/\s+/g, " ")}`, w)));
+      const q = room.queue;
+      if (q.size) {
+        rows.push(...q.rows(w, t).map((s) => p.quiet(s)));
+        if (q.selected === undefined)
+          rows.push(
+            p.quiet(
+              room.stop
+                ? t("Alt+↑↓ 편집 · Ctrl+N 바로 전송", "Alt+↑↓ edit · Ctrl+N send next now")
+                : room.editor.getText()
+                  ? t("대기 중 · 입력을 비우고 Enter", "Paused · clear input, Enter sends next")
+                  : t(
+                      `${q.size}개 대기 중 · Enter 다음 전송`,
+                      `${q.size} messages waiting. Enter sends the next one.`,
+                    ),
+            ),
+          );
+      }
+      const wait = room.countdown;
+      if (wait) {
+        const cause = reason(wait.cause, t) + (wait.cause === "timeout" ? ` (${wait.elapsed}s)` : "");
+        const action = room.editor.getText()
+          ? t("Enter 대기열 추가", "Enter queues")
+          : t("Enter 즉시", "Enter now");
+        rows.push(
+          ...wrapTextWithAnsi(
+            t(
+              `${cause} · ${wait.seconds}초 후 재시도 (${wait.attempt}/3) · ${action} · Esc 취소`,
+              `${cause}. Trying again in ${wait.seconds}s (${wait.attempt} of 3) · ${action} · Esc cancel`,
+            ),
+            w,
+          ).map((s) => p.accent(s)),
+        );
+      }
       const active = !!room.stop || !!busy;
       const elapsed = (performance.now() - (busy ? started : (room.started ?? started))) / 1000;
       const spin =
         process.env.ATA_REDUCED_MOTION === "1" ? "·" : ("⠂⠒⠲⠴⠤⠠"[Math.floor(elapsed * 5) % 6] ?? "·");
-      const progress = active
-        ? `${spin}  ${activity()}${elapsed > 5 ? `  ${Math.floor(elapsed)}s` : ""}   Esc`
-        : undefined;
+      const progress =
+        active && !wait
+          ? `${spin}  ${activity()}${elapsed > 5 ? `  ${Math.floor(elapsed)}s` : ""}   Esc`
+          : undefined;
       const activityHints = progress
-        ? [progress, `${spin}  Esc`, "Esc"]
+        ? [progress, `${activity()} · Esc`, `${spin}  Esc`, "Esc"]
         : menu.length
           ? [t("Tab 완성   Esc 닫기", "Tab complete   Esc close"), "Tab  Esc", "Esc"]
           : room === side
@@ -711,6 +759,22 @@ export async function terminal(options: Options, signal: AbortSignal) {
         return refresh();
       }
       if (!busy && !answers) {
+        const queue = room.queue;
+        if (!(isEscape && room.stop) && queue.handle(data, (text) => restoreText(room, text, true)))
+          return refresh();
+        if (queue.size && !room.editor.getText() && matchesKey(data, Key.up)) {
+          room.editor.setText(queue.take(queue.size - 1) ?? "");
+          return refresh();
+        }
+        if (matchesKey(data, Key.enter) && !room.editor.getText()) {
+          if (room.countdown) return room.countdown.now();
+          if (!room.stop && queue.size) return sendNext(room);
+        }
+        if (room.stop && queue.size && matchesKey(data, Key.ctrl("n"))) {
+          queue.steer = true;
+          room.stop.abort();
+          return refresh();
+        }
         if (matchesKey(data, Key.ctrl("p"))) return run("/prompts");
         if (matchesKey(data, Key.ctrl("t"))) return asideChat();
         if (!thread.stop && !side?.stop && room !== side) {
@@ -720,6 +784,15 @@ export async function terminal(options: Options, signal: AbortSignal) {
         }
         if (room.stop && ((isEscape && !room.editor.isShowingAutocomplete()) || interrupt)) {
           message = "";
+          queue.steer = false;
+          const count = queue.size;
+          if (count) {
+            room.editor.setText(queue.restore(room.editor.getExpandedText()));
+            message = t(
+              `대기 메시지 ${count}개를 입력창에 복원했습니다.`,
+              `${count} waiting messages are back in the input.`,
+            );
+          }
           room.stop.abort();
           return refresh();
         }
@@ -902,13 +975,15 @@ export async function terminal(options: Options, signal: AbortSignal) {
 
   function reset(chat: Chat = { turns: [] }, editor = thread.editor, saved?: Draft) {
     const carried = thread.editor.getExpandedText() || thread.cleared;
-    thread = { chat, editor };
+    for (const queued of thread.queue.messages) history.remember(queued);
+    if (thread.queue.size && !thread.editor.getText()) editor.setText(thread.queue.restore(""));
+    thread = { chat, editor, queue: new Outbox(saved?.queued) };
+    thread.queue.revision = saved?.revision;
     closeSide();
     if (editor.getText() && (saved || chat.pending)) editor.setText("");
     const pending = chat.pending && !options.local ? pendingTurn(chat) : undefined;
     if (pending && needsRecovery(pending)) restoreText(thread, pending.query);
     if (saved?.text) restoreText(thread, saved.text);
-    if (saved?.queued) restoreText(thread, saved.queued);
     if (carried) restoreText(thread, carried);
     if (unsent) restoreText(thread, unsent);
     unsent = "";
@@ -1114,9 +1189,14 @@ export async function terminal(options: Options, signal: AbortSignal) {
       : target.sideRefusals?.get(question);
   }
 
-  function resumeQuestion(target: Room, recovery: Recovery, confirmed = false) {
+  function resumeQuestion(
+    target: Room,
+    recovery: Recovery,
+    send: Pick<Send, "confirmed" | "queued"> = {},
+  ) {
     const { pending, question } = recovery;
     const resumeId =
+      target !== side &&
       !(restartedKey(recovery.refused) && !hasProtectedContent(target.chat, target.background)) &&
       pending?.denied &&
       pending.attempt === 1 &&
@@ -1124,7 +1204,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       pending.model === scope.config.model
         ? pending.id
         : undefined;
-    talk(question, target, { recovery, resumeId, confirmed });
+    talk(question, target, { recovery, resumeId, ...send });
   }
 
   function dispatchRecovery() {
@@ -1147,7 +1227,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
         ? error.refusal
         : (send.recovery?.refused ?? pending?.refused);
     const recovery = { question, pending, refused };
-    const action = recoveryAction(error, send, hasProtectedContent(target.chat, target.background));
+    const action = recoveryAction(
+      error,
+      send,
+      !!send.queued ||
+        (!!pending?.binding && !send.resumeId && !send.recovery) ||
+        hasProtectedContent(target.chat, target.background),
+    );
     const provider = scope.config.model?.split("/")[0];
     const reason =
       error instanceof AuthenticationFailed
@@ -1227,7 +1313,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
           }
           target.deferred = () => {
             if (restored && target.editor.getExpandedText() === question) target.editor.setText("");
-            if (value === "continue") return resumeQuestion(target, recovery, true);
+            if (value === "continue") return resumeQuestion(target, recovery, { confirmed: true });
             // The stopped reply may already have returned its queue to editor history.
             const editing = target === side ? target.editor.getExpandedText() : "";
             reset();
@@ -1239,16 +1325,32 @@ export async function terminal(options: Options, signal: AbortSignal) {
     };
   }
 
+  function sendNext(target: Room) {
+    const q = target.queue;
+    if ((q.revision && q.revision !== currentScope(scope).revision) || target.chat.restricted) {
+      target.notice = t(
+        "권한이 변경되었습니다. 입력을 검토하세요.",
+        "Permissions changed. Review the input.",
+      );
+      target.editor.setText(q.restore(target.editor.getExpandedText()));
+      return refresh();
+    }
+    q.paused = false;
+    const next = q.take();
+    if (next) talk(next, target, { queued: true });
+  }
+
   function talk(input: string, target = room, send: Send = {}) {
     const question = normalizeQuestion(input);
     const { resumeId, recovery } = send;
     if (target.stop) {
-      if (target.queued) {
-        restoreText(target, question);
-        message = t("이미 대기 중인 메시지가 있습니다.", "One message is already queued.");
-        return;
+      if (target.queue.size >= 20) {
+        restoreText(target, input);
+        message = t("대기 메시지는 최대 20개입니다.", "Queue full (20 messages).");
+        return refresh();
       }
-      target.queued = input;
+      if (!target.queue.size) target.queue.revision = currentScope(scope).revision;
+      target.queue.messages.push(input);
       refresh();
       return;
     }
@@ -1268,8 +1370,18 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (!resumeId && !recovery) {
       const match = recoveryFor(target, question);
-      if (match) return resumeQuestion(target, match);
+      if (match) return resumeQuestion(target, match, { queued: send.queued });
+      if (
+        !send.queued &&
+        target.repeat?.query === question &&
+        target.chat.unanswered?.includes(target.repeat)
+      ) {
+        if (target === side) resumeQuestion(target, { question, pending: target.repeat });
+        else talk(input, target, { resumeId: target.repeat.id });
+        return;
+      }
     }
+    target.repeat = undefined;
     if (room === target) home();
     retry = undefined;
     target.stream = "";
@@ -1291,6 +1403,16 @@ export async function terminal(options: Options, signal: AbortSignal) {
       .then(async ({ converse }) => {
         const prior = recovery?.pending;
         await converse(scope, target.chat, question, {
+          queued: send.queued,
+          onRetry(wait) {
+            target.countdown = wait;
+            if (!wait) target.started = performance.now();
+            refresh();
+          },
+          onPending(id) {
+            target.activeId = id;
+            refresh();
+          },
           onFailedTurn(id) {
             failedId = id;
           },
@@ -1336,7 +1458,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         const stopped = error instanceof Error && error.name === "AbortError";
         const timeout = error instanceof Error && error.name === "TimeoutError";
         target.notice = stopped
-          ? t("중단했습니다.", "Cancelled")
+          ? t("중단했습니다.", "Stopped")
           : timeout
             ? t("제한 시간에 도달했습니다.", "Time limit reached")
             : explain(error).startsWith("The model returned missing")
@@ -1345,21 +1467,48 @@ export async function terminal(options: Options, signal: AbortSignal) {
                   "Unverified citation. Showing sources only.",
                 )
               : explain(error);
-        if (error instanceof ModelUnavailable || send.automatic) restoreText(target, question);
-        else if (failedId && !resumeId) target.notice += ` · /resume turn ${failedId}`;
+        if (error instanceof PassingError) {
+          const cause =
+            reason(error.cause, t) + (error.cause === "timeout" ? ` (${error.elapsed}s)` : "");
+          const late = error.delay && error.delay > 60;
+          target.notice = late
+            ? t(
+                `${cause}. ${error.delay}초 후 다시 시도하세요.`,
+                `${cause}. Try again in ${error.delay}s.`,
+              )
+            : target.stream
+              ? t(
+                  `응답 중단: ${cause}. /resume 으로 재시도하세요.`,
+                  `Interrupted: ${cause}. /resume to try again.`,
+                )
+              : t(
+                  `응답 없음: ${cause}. Enter로 다시 시도하세요.`,
+                  `No reply: ${cause}. Press Enter to try again.`,
+                );
+          if (!target.stream) {
+            if (restoreText(target, question))
+              target.repeat = target.chat.unanswered?.find((p) => p.id === failedId);
+            else if (!late)
+              target.notice = t(
+                `응답 없음: ${cause}. Ctrl+P로 질문을 불러오세요.`,
+                `No reply: ${cause}. Ctrl+P recalls the question.`,
+              );
+          }
+        } else if (error instanceof ModelUnavailable || send.automatic || (send.queued && !stopped))
+          restoreText(target, question);
       })
       .finally(() => {
         clearInterval(timer);
         target.draft = undefined;
+        target.activeId = undefined;
         target.stream = undefined;
         target.stop = undefined;
         target.done = undefined;
-        const next = target.queued;
-        if (!exiting) target.queued = undefined;
-        if (!exiting && next) {
-          if (ok) talk(next, target);
-          else restoreText(target, next);
-        }
+        const q = target.queue;
+        const advance = q.steer || (ok && !s.aborted && !q.paused && q.selected === undefined);
+        q.steer = false;
+        if (!exiting && q.size && advance) sendNext(target);
+        else if (q.size) q.paused = true;
         if (target === room) dispatchRecovery();
         if (!exiting) refresh();
       });
@@ -1388,6 +1537,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       side = {
         chat: { turns: [] },
         background: thread.chat.turns.slice(),
+        queue: side?.queue ?? new Outbox(),
         sideRefusals: new Map(),
         parent: { id: thread.chat.id, binding: thread.chat.binding },
         editor: side?.editor ?? makeEditor(true),
@@ -1600,6 +1750,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (/^\/copy(?:\s|$)/i.test(value)) return copyAnswer();
     if (room === side && /^\/(back|main|close)$/.test(value)) return changeRoom(thread);
+    if (room === side && !room.stop && value === "/resume") {
+      const pending = activePending(room.chat).at(-1);
+      if (pending)
+        return resumeQuestion(room, { question: pending.query, pending, refused: pending.refused });
+      message = t("다시 시도할 질문이 없습니다.", "No unanswered question.");
+      return refresh();
+    }
     if (!value) return;
     // Only this exact message from the keyboard asks for a save preview. It is never sent as chat.
     const saving = value === "적어";
@@ -1617,7 +1774,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (thread.stop || side?.stop) {
       message = t("응답을 기다리거나 Esc 로 중단하세요.", "Wait for the reply or press Esc to cancel.");
-      return refusedCommand(raw);
+      history.remember(raw, false);
+      return refresh();
     }
     if (room === side && !/^\/(help|details)$/.test(value)) {
       message = saving
@@ -1837,9 +1995,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (cmd === "new" || cmd === "clear") return reset();
     if (cmd === "sessions" || cmd === "session") return openSession(s, arg || true);
     if (cmd === "resume" && ((!arg && !retry) || /^turn(?:\s|$)/.test(arg))) {
-      if (thread.chat.pending || arg) {
+      const fallback = !thread.chat.pending ? activePending(thread.chat).at(-1) : undefined;
+      if (thread.chat.pending || arg || fallback) {
         if (arg && !/^turn\s+\S+$/.test(arg)) throw new UserError("Use /resume turn <id>.");
-        const pending = pendingTurn(thread.chat, arg ? arg.split(/\s+/)[1] : undefined);
+        const pending = pendingTurn(thread.chat, arg ? arg.split(/\s+/)[1] : fallback?.id);
         if (options.local || !resumable(pending, scope.config.model))
           throw new UserError("Select the original model with /model before retrying.");
         if (needsRecovery(pending))
@@ -2151,9 +2310,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
     side?.editor.browse.finish();
     const text = thread.editor.getExpandedText() || unsent;
     if (side) history.remember(side.editor.getExpandedText());
-    if (side?.queued) history.remember(side.queued);
+    for (const queued of side?.queue.messages ?? []) history.remember(queued);
     const [saved, stored] = await Promise.all([
-      saveDraft(scope, thread.chat.id, { text, queued: thread.queued }),
+      saveDraft(scope, thread.chat.id, {
+        text,
+        queued: thread.queue.messages,
+        revision: thread.queue.revision,
+      }),
       history.finish(),
     ]);
     if (!stored)

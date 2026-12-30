@@ -1,0 +1,135 @@
+import type { Workspace } from "./config.ts";
+import { authorized, type Origin } from "./context.ts";
+import { clean, redact, UserError } from "./safety.ts";
+import type { Request } from "./senpi.ts";
+
+// A stream prefix isn't a complete credential. Hold a possible key, URL or
+// numeric field until its boundary is known, even across several deltas.
+export function preview(raw: string) {
+  return redact(
+    clean(raw)
+      .replace(/(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|https?:\/\/)\S*$/g, "")
+      .replace(/token\s*[:=]\s*\d[\d., \t]*$/i, "token: ")
+      .replace(/-+BEGIN [^-\n]*$/, ""),
+  );
+}
+
+export type Cause = "limit" | "server" | "timeout" | "network";
+export function reason(cause: Cause, t: (ko: string, en: string) => string) {
+  return {
+    limit: t("요청 한도 초과 (429)", "Rate limited (429)"),
+    server: t("서버 오류", "Server unavailable"),
+    timeout: t("시간 초과", "Time limit reached"),
+    network: t("네트워크 오류", "Network error"),
+  }[cause];
+}
+export type Retry = {
+  readonly cause: Cause;
+  readonly seconds: number;
+  readonly attempt: number;
+  readonly elapsed: number;
+  readonly now: () => void;
+};
+export type RetryHooks = {
+  readonly onRetry?: (retry?: Retry) => void;
+  readonly clock?: { readonly now: () => number; readonly tick: (done: () => void) => () => void };
+};
+const systemClock = {
+  now: Date.now,
+  tick(done: () => void) {
+    const timer = setTimeout(done, 1000);
+    return () => clearTimeout(timer);
+  },
+};
+export class PassingError extends UserError {
+  readonly cause: Cause;
+  readonly delay?: number;
+  elapsed = 0;
+  constructor(message: string, cause: Cause, delay?: number) {
+    super(delay && delay > 60 ? `${message} Try again in ${delay}s.` : message);
+    this.cause = cause;
+    this.delay = delay;
+  }
+}
+
+async function countdown(hooks: RetryHooks, signal: AbortSignal, state: Omit<Retry, "now">) {
+  const clock = hooks.clock ?? systemClock;
+  const deadline = clock.now() + state.seconds * 1000;
+  let skip = false;
+  try {
+    while (!skip && clock.now() < deadline) {
+      signal.throwIfAborted();
+      const wake = Promise.withResolvers<void>();
+      const finish = () => wake.resolve();
+      const cancel = clock.tick(finish);
+      signal.addEventListener("abort", finish, { once: true });
+      try {
+        hooks.onRetry?.({
+          ...state,
+          seconds: Math.ceil((deadline - clock.now()) / 1000),
+          now() {
+            skip = true;
+            wake.resolve();
+          },
+        });
+        await wake.promise;
+      } finally {
+        cancel();
+        signal.removeEventListener("abort", finish);
+      }
+    }
+  } finally {
+    hooks.onRetry?.();
+  }
+}
+
+export async function answerQuestion(ws: Workspace, job: Request, hooks: RetryHooks) {
+  const { respond } = await import("./senpi.ts");
+  const { signal, admission } = job;
+  const clock = hooks.clock ?? systemClock;
+  let output = false;
+  const origins: Origin[] = [];
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    const start = clock.now();
+    const timeout = AbortSignal.timeout(ws.config.limits.seconds * 1000);
+    try {
+      return await respond(ws, {
+        ...job,
+        signal: AbortSignal.any([signal, timeout]),
+        admission: {
+          ...admission,
+          confirmed: !attempt && admission?.confirmed,
+          accept(binding) {
+            if (!attempt) admission?.accept?.(binding);
+            if (admission) admission.anchor = binding;
+          },
+        },
+        onOrigin(value) {
+          origins.push(value);
+          job.onOrigin?.(value);
+        },
+        onText(delta) {
+          output ||= !!delta;
+          job.onText?.(delta);
+        },
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      const failure = timeout.aborted ? new PassingError("Time limit reached.", "timeout") : error;
+      if (!(failure instanceof PassingError)) throw failure;
+      failure.elapsed = Math.round((clock.now() - start) / 1000);
+      if (output || !hooks.onRetry || attempt >= 3 || !admission?.anchor) throw failure;
+      const seconds = failure.delay ?? 2 ** (attempt + 1);
+      if (seconds > 60) throw failure;
+      await countdown(hooks, signal, {
+        attempt: attempt + 1,
+        seconds,
+        cause: failure.cause,
+        elapsed: failure.elapsed,
+      });
+      if (origins.some((origin) => !authorized(ws, { origin })))
+        throw new UserError("Evidence access changed. Start /new.");
+    }
+  }
+}

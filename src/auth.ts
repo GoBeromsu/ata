@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { AuthStorage, type ModelRuntime } from "@code-yeongyu/senpi";
 import { z } from "zod";
+import { PassingError } from "./reply-flow.ts";
 import {
   directory,
   exclusive,
@@ -61,7 +62,7 @@ export class AdmissionFailure extends DraftRequired {
   }
 }
 
-type Diagnostic = { httpStatus?: number; code?: string };
+type Diagnostic = { httpStatus?: number; code?: string; resetsAt?: number };
 export function modelRejected(detail: string, diagnostic?: Diagnostic) {
   if (!diagnostic?.httpStatus && /\b401\b|unauthori[sz]ed/i.test(detail)) return false;
   if (diagnostic?.httpStatus !== undefined && ![400, 404].includes(diagnostic.httpStatus)) return false;
@@ -89,14 +90,45 @@ export function providerFailure(
     return new ModelUnavailable(
       `${prefix}This model is unavailable for this account. Choose another with /model, then send the draft again.`,
     );
-  if (/\b429\b|rate.?limit|quota/i.test(detail))
-    return new UserError(`${prefix}Rate limit (429). Wait or check your quota before retrying.`);
-  if (/timeout|timed out|deadline|ETIMEDOUT/i.test(detail))
-    return new UserError(`${prefix}Time limit reached. Retry with a shorter request.`);
-  if (/\b503\b|service unavailable|temporarily unavailable/i.test(detail))
-    return new UserError(`${prefix}Service unavailable (503). Try again later.`);
-  if (/network|fetch failed|ECONN|ENOTFOUND|connection|socket|EAI_AGAIN/i.test(detail))
-    return new UserError(`${prefix}Network error. Check your connection and retry.`);
+  const status = diagnostic?.httpStatus ?? Number(detail.match(/\b([45]\d\d)\b/)?.[1]);
+  const marker = detail.match(/\(retry-after-ms: (\d+)\)$/)?.[1];
+  const delay = marker
+    ? Math.ceil(Number(marker) / 1000)
+    : diagnostic?.resetsAt
+      ? Math.ceil((diagnostic.resetsAt - Date.now()) / 1000)
+      : undefined;
+  if (status === 429 || (!status && /rate.?limit|quota/i.test(detail)))
+    return new PassingError(
+      `${prefix}Rate limit (429). Wait or check your quota before retrying.`,
+      "limit",
+      delay,
+    );
+  if (status === 408 || (!status && /timeout|timed out|deadline|ETIMEDOUT|stream stalled/i.test(detail)))
+    return new PassingError(
+      `${prefix}Time limit reached. Retry with a shorter request.`,
+      "timeout",
+      delay,
+    );
+  if (
+    status >= 500 ||
+    (!status && /overloaded|service unavailable|temporarily unavailable/i.test(detail))
+  )
+    return new PassingError(
+      `${prefix}Service unavailable (${status || 503}). Try again later.`,
+      "server",
+      delay,
+    );
+  if (
+    !status &&
+    /network|fetch failed|ECONN|ENOTFOUND|connection|socket|EAI_AGAIN|terminated|stream ended/i.test(
+      detail,
+    )
+  )
+    return new PassingError(
+      `${prefix}Network error. Check your connection and retry.`,
+      "network",
+      delay,
+    );
   if (
     /401|unauthori[sz]ed|authentication|invalid.grant|invalid.api.key|reauthoriz|refresh.token/i.test(
       detail,
@@ -194,6 +226,7 @@ export function restartedKey(refused?: Refusal) {
   return !!refused && (refused.key || refused.binding.ambient) && refused.binding.process !== processId;
 }
 export type Admission = {
+  anchor?: Binding;
   refused?: Refusal;
   observe?: (binding: Binding, key: boolean) => void;
   backgroundSessionId?: string;
@@ -373,6 +406,12 @@ export async function admit(
   // Compare copied history in its original scope, but never authorize the
   // parent session by confirming a side question.
   const comparison = source === scope ? binding : { ...binding, ...identify(resolved, source) };
+  if (admission.anchor)
+    checkContinuity(
+      { continues: true, expected: admission.anchor },
+      binding,
+      credential?.type === "oauth",
+    );
   checkContinuity(admission, comparison, credential?.type === "oauth");
   const refused = admission.refused;
   const prior =
