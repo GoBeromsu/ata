@@ -48,8 +48,10 @@ export function stage(version: string, remote: Remote, local: () => Local) {
 }
 
 function leftover(tag: string, main: string, tagged: boolean) {
-  console.error(`Nothing is public. ${tag} is not on origin.\ngit reset --keep ${main}`);
+  console.error(`Nothing is public. ${tag} is not on origin.`);
   if (tagged) console.error(`git tag -d ${tag}`);
+  // The commit may be newer than the last fetch, and a reset needs it locally.
+  console.error(`git fetch origin\ngit reset --keep ${main}`);
   console.error("Run the same command again.");
   return 1;
 }
@@ -152,7 +154,7 @@ export function result(tag: string, completed?: CompletedRun, state?: "public" |
       lines.push(`${job.name}: ${job.conclusion}`);
       if (!job.steps.length)
         lines.push(
-          `${job.name} never started: the run was cancelled or GitHub did not assign a runner.`,
+          `${job.name} never started: it was cancelled or rejected, or GitHub did not assign a runner.`,
         );
     }
   }

@@ -46,12 +46,12 @@ npm run release -- 0.6.0
 
 The script needs at least one change note. It checks the newest push CI run for `origin/main` and stops unless it succeeded, showing the run URL and why. It bumps both manifests, folds the notes into `CHANGELOG.md`, runs `npm run verify`, commits, tags, pushes `main` and the tag atomically, and follows the run until the release is public. If `vX.Y.Z` is already on origin and is the newest stable tag, the same command follows its release instead and needs no clean tree.
 
-If anything interrupts the command, run it again; never delete a tag to retry. A rejected push leaves nothing public: the script prints the `git reset --keep` and `git tag -d` commands to undo the local commit and tag, then asks you to run the same command again.
+If anything interrupts the command, run it again; never delete a tag to retry. A rejected push leaves nothing public: the script prints the `git tag -d`, `git fetch` and `git reset --keep` commands to undo the local commit and tag, then asks you to run the same command again.
 
 Exit codes:
 
 - `0`: `vX.Y.Z is published.`
-- `1`: the command stopped before publication, or the release is not public; read the message, which names the failed job and the run URL. A job that never started (cancelled with no steps) prints why and `gh run rerun <id> --failed`. If the release is public but the download check failed, do not cut a new version: inspect the job.
+- `1`: the command stopped before publication, or the release is not public; read the message, which names the failed job and the run URL. For a job that never started it lists the possible causes, and it prints `gh run rerun <id> --failed`. If the release is public but the download check failed, do not cut a new version: inspect the job.
 - `2`: the outcome is unknown, or the release could not be confirmed. Keep the local commit and tag, and run the same command again.
 
 `ata update` and the README install link both follow `releases/latest`, so publication ends by downloading the release and comparing it with the tested bytes.
