@@ -6,7 +6,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { TerminalScreen, TerminalSession } from "@earendil-works/pi-pty";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { cover, hud, palette } from "../src/terminal/design.ts";
-import { show } from "../src/terminal/views.ts";
+import { conversation, show } from "../src/terminal/views.ts";
 import { draftClock } from "./draft-clock.ts";
 import { fixture } from "./fixture.ts";
 import { provider } from "./provider.ts";
@@ -225,6 +225,85 @@ test("Queue policy: the singular paused hint describes continuing in order", asy
   await term.see(/1 message waiting\. Enter sends the next/);
   assert.equal(f.requests.length, 1);
   await term.close();
+});
+
+test("Failed row: undoing an edit retries the restored question in place", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "limited";
+  f.behavior.retryAfter = "600";
+  const term = await launch(t, f, chatFlags, 120);
+  await term.enter("Gamma question");
+  await term.see(/600s[\s\S]*│ › Gamma question/);
+  f.behavior.mode = "answer";
+  f.behavior.answer = "Recovered";
+  term.send("x\x7f\r");
+  const grid = await term.see(/Recovered[\s\S]*Type your message/);
+  assert.equal(grid.split("Gamma question").length, 2);
+  await term.close();
+});
+
+test("Failed row: a rule change during a reply restores the original turn", async (t) => {
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const f = await provider(t, { replyGate: gate.promise });
+  const { createProject } = await import("../src/commands.ts");
+  const { exclude } = await import("../src/project.ts");
+  await mkdir(join(f.ws.vault, "Work"));
+  await createProject(f.ws, "alpha", ["Work"]);
+  f.behavior.onStart = started.resolve;
+  f.behavior.answer = "First";
+  const term = await launch(t, f, [...chatFlags, "--project", "alpha"], 120);
+  await term.enter("Check permissions");
+  try {
+    await Promise.race([started.promise, term.pty.waitExit().then(() => assert.fail("No request"))]);
+    await exclude(f.ws, "alpha", { path: "Work/Private.md" });
+  } finally {
+    gate.resolve();
+  }
+  await term.see(/Note access changed[\s\S]*│ › Check permissions/);
+  assert.equal(f.requests.length, 1);
+  f.behavior.answer = "Recovered";
+  term.send("\r");
+  const grid = await term.see(/Recovered[\s\S]*Type your message/);
+  assert.equal(grid.split("Check permissions").length, 2);
+  await term.close();
+});
+
+test("Failed row: rejected citations remain marked after reopening", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "Unsupported [7]";
+  const term = await launch(t, f, chatFlags, 120);
+  await term.enter("Cite");
+  await term.see(/No source was retrieved/);
+  await term.close();
+  const next = await launch(t, f, ["-c"], 120);
+  const grid = await next.see(/Cite[\s\S]*Type your message/);
+  assert.match(grid, /Rejected.*citation/);
+  assert.doesNotMatch(grid, /Interrupted/);
+  await next.close();
+});
+
+test("Failed row: stopping during source checks acknowledges visible text", () => {
+  const row = {
+    query: "Find",
+    at: 1,
+    id: "turn",
+    attempt: 1,
+    cancelled: true,
+    unchecked: true,
+    fragment: "Let me look.",
+  };
+  const grid = conversation(
+    { turns: [], unanswered: [row] },
+    "",
+    "",
+    false,
+    120,
+    palette(false, 0),
+    (_, en) => en,
+  ).join("\n");
+  assert.match(grid, /Let me look[\s\S]*Stopped/);
+  assert.doesNotMatch(grid, /Nothing could be shown/);
 });
 
 test("Queue policy: retyping the same failed draft creates a new question", async (t) => {

@@ -473,26 +473,31 @@ export function conversation(
       if (turn.fragment) answer(turn.fragment);
       if (turn.id === activeId) continue;
       const hint =
-        turn.cancelled && turn.unchecked
+        turn.review === "citation"
           ? t(
-              "중단됨. 출처 확인 전이라 아직 표시할 수 없습니다. /resume 으로 다시 시도하세요.",
-              "Stopped before source checks finished. Nothing could be shown yet. /resume to retry.",
+              "인용을 확인할 수 없어 거부됨 · /resume 으로 재시도",
+              "Rejected: unverified citation. /resume to retry.",
             )
-          : turn.cancelled
+          : turn.cancelled && turn.unchecked && !turn.fragment
             ? t(
-                "중단됨. 다른 질문을 하거나 /resume 으로 다시 시도하세요.",
-                "Stopped. Ask something else, or /resume to try again.",
+                "중단됨. 출처 확인 전이라 아직 표시할 수 없습니다. /resume 으로 다시 시도하세요.",
+                "Stopped before source checks finished. Nothing could be shown yet. /resume to retry.",
               )
-            : turn.failureCode === "model_not_found"
-              ? t("/model 에서 다른 모델을 선택하세요.", "Choose another model with /model.")
-              : needsRecovery(turn)
-                ? t("전송 보류 · /resume", "Not sent · /resume")
-                : turn.fragment
-                  ? t(
-                      `연결이 끊겼습니다${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume 으로 다시 시도하세요.`,
-                      `Interrupted${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume to try again.`,
-                    )
-                  : t("응답 없음 · /resume 으로 재시도", "No reply · /resume to try again");
+            : turn.cancelled
+              ? t(
+                  "중단됨. 다른 질문을 하거나 /resume 으로 다시 시도하세요.",
+                  "Stopped. Ask something else, or /resume to try again.",
+                )
+              : turn.failureCode === "model_not_found"
+                ? t("/model 에서 다른 모델을 선택하세요.", "Choose another model with /model.")
+                : needsRecovery(turn)
+                  ? t("전송 보류 · /resume", "Not sent · /resume")
+                  : turn.fragment
+                    ? t(
+                        `연결이 끊겼습니다${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume 으로 다시 시도하세요.`,
+                        `Interrupted${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume to try again.`,
+                      )
+                    : t("응답 없음 · /resume 으로 재시도", "No reply · /resume to try again");
       for (const line of wrapTextWithAnsi(hint, w - 3)) rows.push(`   ${p.quiet(line)}`);
       rows.push("");
       continue;

@@ -246,8 +246,6 @@ export async function terminal(options: Options, signal: AbortSignal) {
     editor.onChange = (text) => {
       browse.finish();
       if (room.editor === editor) deliberate.clear();
-      // Submit clears the editor before invoking input(). A replacement does not inherit its identity.
-      if (text && room.editor === editor) room.repeat = undefined;
       if (
         exitWarning &&
         text &&
@@ -307,7 +305,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
   function protectDraft(before: string, target = room) {
     deliberate.clear();
     const text = target.editor.getExpandedText();
-    if (!text || text === before || target.repeat || recoveryFor(target, normalizeQuestion(text)))
+    if (
+      !text ||
+      text === before ||
+      target.repeat?.query === text ||
+      recoveryFor(target, normalizeQuestion(text))
+    )
       return;
     if (target !== room) deliberate.begin();
     deliberate.protect();
@@ -620,7 +623,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
                     ? `${count}. Enter sends the next one.`
                     : `${count}. Enter sends the next, then the rest in order.`,
                 )
-              : room.repeat || recoveryFor(room, normalizeQuestion(room.editor.getExpandedText()))
+              : room.repeat?.query === room.editor.getExpandedText() ||
+                  recoveryFor(room, normalizeQuestion(room.editor.getExpandedText()))
                 ? t(
                     `${count} · Enter로 재시도, 성공하면 순서대로 전송`,
                     `${count}. Enter retries, then sends the queue on success.`,
@@ -947,7 +951,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (list && matchesKey(data, Key.enter) && !room.choseCompletion) room.editor.handleInput("\x1b");
       room.choseCompletion = list && (matchesKey(data, Key.up) || matchesKey(data, Key.down));
       const unseen = awaitingDraft ? room.editor.getText() : undefined;
+      // Submit clears the editor before input() consumes the restored turn.
+      const editing = room;
       edit(room.editor, data);
+      if (!editing.editor.getText()) editing.repeat = undefined;
       if (unseen !== undefined && unseen !== room.editor.getText()) awaitingDraft = false;
       refresh();
     },
@@ -1050,7 +1057,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (pending && needsRecovery(pending)) restoreText(thread, pending.query);
     if (saved?.text && restoreText(thread, saved.text) && saved.retryId)
       thread.repeat = activePending(chat).find(
-        (row) => row.id === saved.retryId && row.query === saved.text && row.cause,
+        (row) =>
+          row.id === saved.retryId && row.query === saved.text && (row.cause || row.review === "access"),
       );
     if (carried) restoreText(thread, carried);
     if (unsent) restoreText(thread, unsent);
@@ -1583,7 +1591,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
           target.notice = error.project
             ? t("프로젝트가 바뀌었습니다. 원래 프로젝트를 다시 여세요.", error.message)
             : t("접근 권한이 바뀌었습니다. 질문을 검토하세요.", error.message);
-          restoreText(target, question);
+          if (restoreText(target, question))
+            target.repeat = target.chat.unanswered?.find((p) => p.id === failedId);
         } else if (
           error instanceof ModelUnavailable ||
           send.automatic ||

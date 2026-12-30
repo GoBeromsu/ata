@@ -40,6 +40,7 @@ const systemClock = {
     return () => clearTimeout(timer);
   },
 };
+export class CitationRejected extends UserError {}
 export class ScopeChanged extends UserError {
   readonly project: boolean;
   constructor(project: boolean) {

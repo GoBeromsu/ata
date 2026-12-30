@@ -34,7 +34,7 @@ import {
 } from "./context.ts";
 import { instructions, type Mode } from "./profile.ts";
 import { reusable } from "./project.ts";
-import { PassingError, ScopeChanged, SourceEdited } from "./reply-flow.ts";
+import { CitationRejected, PassingError, ScopeChanged, SourceEdited } from "./reply-flow.ts";
 import { clean, directory, hash, redact, UserError } from "./safety.ts";
 import { accessRevision } from "./scope.ts";
 import { selectedSkills, skillPrompt } from "./skills.ts";
@@ -184,7 +184,7 @@ export async function models(provider: string | undefined, signal: AbortSignal) 
 export function validateCitations(answer: string, count: number) {
   const ids = [...answer.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1]));
   if (!ids.length || ids.some((n) => n < 1 || n > count))
-    throw new UserError(
+    throw new CitationRejected(
       "The model returned missing or unknown citations. Use ata search to inspect the original evidence.",
     );
 }
@@ -512,7 +512,9 @@ export async function respondCore(
     const answer = redact(session.getLastAssistantText()?.trim() ?? "");
     if (!answer) throw new UserError("The model returned an empty answer. Try a shorter request.");
     if (chat && !items.length && /\[\d+\]/.test(answer))
-      throw new UserError("No source was retrieved for this citation. Use /ask to look up the claim.");
+      throw new CitationRejected(
+        "No source was retrieved for this citation. Use /ask to look up the claim.",
+      );
     if (!chat || (tools && items.length) || /\[\d+\]/.test(answer))
       validateCitations(answer, items.length);
     job.onContext?.(

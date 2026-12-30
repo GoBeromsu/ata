@@ -88,45 +88,52 @@ test("Reply retry recovers automatically after a 429 on the same question", asyn
   assert.deepEqual(saved.unanswered, []);
 });
 
-test("Revoked history hides interrupted derivatives but allows a clean explicit resume", async (t) => {
-  const f = await provider(t);
-  let exclude: string[] = [];
-  const ws = withScope(f.ws, () => ({ project: { exclude } }));
-  const chat: Chat = { turns: [] };
-  f.behavior.mode = "search";
-  f.behavior.answer = "From the notes [1]";
-  await converse(ws, chat, "Find retrieval", turn());
-  f.behavior.answer = "Derived";
-  await converse(ws, chat, "Next", turn());
-  f.behavior.mode = "partial";
-  f.behavior.pieces = ["Sensitive derivative\n"];
-  await assert.rejects(
-    converse(ws, chat, "Interrupted", {
-      ...turn(),
-      onText() {
-        f.behavior.cut();
-      },
-    }),
-    /Network/,
-  );
-  const row = chat.unanswered?.[0];
-  assert.ok(chat.id && row?.fragment);
-  const count = f.requests.length;
-  exclude = ["Evidence.md"];
-  const saved = await restoreChat(ws, chat.id, turn().signal);
-  assert.equal(saved.unanswered?.[0]?.fragment, undefined);
-  f.behavior.mode = "answer";
-  f.behavior.answer = "Fresh reply";
-  const fresh = await converse(ws, saved, row.query, { ...turn(), resumeId: row.id });
-  assert.equal(fresh.turnId, row.id);
-  assert.equal(f.requests.length, count + 1);
-  const sent = JSON.stringify(f.requests.at(-1));
-  assert.match(sent, /Interrupted/);
-  assert.doesNotMatch(
-    sent,
-    /Sensitive derivative|PRIVATE_PASSAGE|Derived|From the notes|Find retrieval/,
-  );
-});
+for (const state of ["open", "reopened"])
+  test(`Revoked history hides interrupted derivatives but allows a clean explicit resume (${state})`, async (t) => {
+    const f = await provider(t);
+    let exclude: string[] = [];
+    const ws = withScope(f.ws, () => ({ project: { exclude } }));
+    const chat: Chat = { turns: [] };
+    f.behavior.mode = "search";
+    f.behavior.answer = "From the notes [1]";
+    await converse(ws, chat, "Find retrieval", turn());
+    f.behavior.answer = "Derived";
+    await converse(ws, chat, "Next", turn());
+    f.behavior.mode = "partial";
+    f.behavior.pieces = ["Sensitive derivative\n"];
+    await assert.rejects(
+      converse(ws, chat, "Interrupted", {
+        ...turn(),
+        onText() {
+          f.behavior.cut();
+        },
+      }),
+      /Network/,
+    );
+    const row = chat.unanswered?.[0];
+    assert.ok(chat.id && row?.fragment);
+    const count = f.requests.length;
+    exclude = ["Evidence.md"];
+    const saved = await restoreChat(ws, chat.id, turn().signal);
+    assert.equal(saved.unanswered?.[0]?.fragment, undefined);
+    const target = state === "open" ? chat : saved;
+    let visible: string | undefined;
+    f.behavior.onStart = () => {
+      visible = target.unanswered?.[0]?.fragment;
+    };
+    f.behavior.mode = "answer";
+    f.behavior.answer = "Fresh reply";
+    const fresh = await converse(ws, target, row.query, { ...turn(), resumeId: row.id });
+    assert.equal(visible, undefined);
+    assert.equal(fresh.turnId, row.id);
+    assert.equal(f.requests.length, count + 1);
+    const sent = JSON.stringify(f.requests.at(-1));
+    assert.match(sent, /Interrupted/);
+    assert.doesNotMatch(
+      sent,
+      /Sensitive derivative|PRIVATE_PASSAGE|Derived|From the notes|Find retrieval/,
+    );
+  });
 
 test("Queue policy: changed access rules block even an unrelated pending send", async (t) => {
   const f = await provider(t);
@@ -422,6 +429,25 @@ test("A side question sees a stable transcript, has no tools and never joins the
   assert.doesNotMatch(JSON.stringify(f.requests[4]), /SIDE_INPUT|SIDE_REPLY/);
   assert.equal((await sessions(f.ws, turn().signal)).length, 1);
   assert.equal((await restoreChat(f.ws, main.id, turn().signal)).pending, undefined);
+});
+
+test("Failed row: two rejected source checks do not consume account recovery", async (t) => {
+  const f = await provider(t);
+  const chat: Chat = { turns: [] };
+  f.behavior.answer = "Wrong [7]";
+  for (let i = 0; i < 2; i++) {
+    f.behavior.mode = "search";
+    await assert.rejects(
+      converse(f.ws, chat, "retrieval", { ...turn(), resumeId: chat.unanswered?.[0]?.id }),
+      /unknown citations/,
+    );
+  }
+  const id = chat.unanswered?.[0]?.id;
+  assert.ok(id && chat.id);
+  const saved = await restoreChat(f.ws, chat.id, turn().signal);
+  f.behavior.answer = "Corrected";
+  const result = await converse(f.ws, saved, "retrieval", { ...turn(), resumeId: id });
+  assert.equal(result.turnId, id);
 });
 
 test("An unsupported evidence citation fails closed and preserves source access", async (t) => {

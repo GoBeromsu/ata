@@ -17,6 +17,7 @@ import { authorized, currentScope, type Omissions, type Origin } from "./context
 import {
   answerQuestion,
   type Cause,
+  CitationRejected,
   PassingError,
   preview,
   type RetryHooks,
@@ -69,6 +70,7 @@ export type PendingTurn = {
   failureCode?: AdmissionFailureCode | "model_not_found";
   cancelled?: boolean;
   unchecked?: boolean;
+  review?: "citation" | "access";
   fragment?: string;
   origin?: Origin;
   cause?: Cause;
@@ -257,6 +259,7 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
         row.failureCode = data.failureCode;
         row.cancelled = data.cancelled;
         row.unchecked = data.unchecked;
+        row.review = data.review;
         row.revision = data.revision;
         row.cause = data.cause;
         row.position = data.position;
@@ -346,7 +349,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
     retry &&
     !replacement &&
     retry.attempt !== 1 &&
-    (retry.denied || (!retry.cancelled && !retry.cause && !retry.fragment));
+    (retry.denied || (!retry.cancelled && !retry.cause && !retry.fragment && !retry.review));
   if (retry && (!retry.binding?.account || spent)) {
     hooks.onFailedTurn?.(retry.id);
     throw new DraftRequired();
@@ -499,6 +502,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
               meta.attempt = row.attempt;
               row.binding = binding;
               row.cause = undefined;
+              row.review = undefined;
               row.failureCode = undefined;
               record();
             },
@@ -601,6 +605,11 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       if (row && (error instanceof AdmissionFailure || error instanceof ModelUnavailable)) {
         if (!replacement || row.failureCode !== "model_not_found")
           row.failureCode = error instanceof AdmissionFailure ? error.code : "model_not_found";
+        record();
+      }
+      if (row && (error instanceof CitationRejected || error instanceof ScopeChanged)) {
+        row.review = error instanceof CitationRejected ? "citation" : "access";
+        row.cancelled = false;
         record();
       }
       if (error instanceof SourceEdited || error instanceof ScopeChanged) {
