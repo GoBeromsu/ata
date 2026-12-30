@@ -38,7 +38,7 @@ import { instructions, type Mode } from "./profile.ts";
 import { reusable } from "./project.ts";
 import { CitationRejected, PassingError, ScopeChanged, SourceEdited } from "./reply-flow.ts";
 import { clean, directory, hash, redact, UserError } from "./safety.ts";
-import { accessRevision } from "./scope.ts";
+import { accessRevision, noteStamp } from "./scope.ts";
 import { selectedSkills, skillPrompt } from "./skills.ts";
 import { loginEvents } from "./terminal/library.ts";
 import type { Evidence } from "./vault.ts";
@@ -558,8 +558,13 @@ export async function respondCore(
     const { api, provider: origin, model: used, usage, timestamp } = last;
     const responseModel =
       last.responseModel || (reported && reported.id === last.responseId ? reported.model : undefined);
-    checkHistory();
-    job.onOrigin?.(provenance(ws, history, items));
+    // A completed answer can be read after an edit, but never after access loss.
+    checkScope();
+    if (job.onOrigin) {
+      const originAtCompletion = provenance(ws, history, items);
+      if (originAtCompletion.notes.some((n) => !noteStamp(ws, n.path))) throw new SourceEdited();
+      job.onOrigin(originAtCompletion);
+    }
     // Only a validated note answer may become a checkpoint while the session closes.
     if (chat && (items.length || tools)) job.onText?.(answer);
     job.onExecution?.({

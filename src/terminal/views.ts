@@ -518,6 +518,12 @@ export function conversation(
     }
     const body = turn.reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
     answer(body);
+    if (turn.earlier)
+      for (const line of wrapTextWithAnsi(
+        t("노트의 이전 버전을 바탕으로 한 답변입니다.", "Based on an earlier version of the note."),
+        w - 3,
+      ))
+        rows.push(`   ${p.warm(line)}`);
     const cited = new Set([...body.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
     for (const [i, ref] of turn.sources.entries()) {
       if (!expanded && !cited.has(i + 1)) continue;

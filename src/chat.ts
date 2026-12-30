@@ -13,7 +13,7 @@ import {
   restartedKey,
 } from "./auth.ts";
 import type { Workspace } from "./config.ts";
-import { authorized, currentScope, type Omissions, type Origin } from "./context.ts";
+import { authorized, currentScope, type Omissions, type Origin, readable } from "./context.ts";
 import {
   answerQuestion,
   type Cause,
@@ -40,6 +40,7 @@ import type { Evidence } from "./vault.ts";
 export { context, withChatScope } from "./context.ts";
 
 type Details = {
+  earlier?: boolean;
   execution?: Execution;
   omissions?: Omissions;
   origin?: Origin;
@@ -290,7 +291,7 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
       };
       chat.binding = turn.binding;
       if (
-        authorized(ws, turn) ||
+        readable(ws, turn) ||
         (!turn.origin && !chat.project && !turn.sources.length && !("chatScope" in ws))
       )
         chat.turns.push(turn);
@@ -433,7 +434,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       }
     }
     if (previous?.origin) {
-      const visible = chat.turns.filter((turn) => authorized(ws, turn));
+      const visible = chat.turns.filter((turn) => readable(ws, turn));
       chat.restricted = (chat.restricted ?? 0) + chat.turns.length - visible.length;
       chat.turns = visible;
     }
@@ -556,6 +557,10 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       signal.throwIfAborted();
       const cited = new Set([...replyText(reply).matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
       if (cited.size) meta.sources = items.map(({ text: _, ...ref }) => ref);
+      if (!authorized(ws, meta)) {
+        meta.earlier = true;
+        if (!readable(ws, { ...meta, query, at, reply })) throw new SourceEdited();
+      }
       chat.excerpts = items.filter((_, i) => cited.has(i + 1)).slice(0, 5);
       if (sm) {
         sm.appendCustomEntry("ata-references", meta);

@@ -1,6 +1,7 @@
 import type { ToolDefinition } from "@code-yeongyu/senpi";
 import { Type } from "typebox";
 import type { Workspace } from "./config.ts";
+import { bindEvidence } from "./context.ts";
 import type { Mode } from "./profile.ts";
 import { clean, redact, UserError } from "./safety.ts";
 import { buildIndex, type Evidence, passage, readNote } from "./vault.ts";
@@ -47,6 +48,7 @@ function searchTool(
       const incomplete = found.incomplete > 0 || !!index.skipped;
       if (incomplete) job.onPartial?.();
       for (const item of found.items) {
+        bindEvidence(item, index.version);
         let n = items.findIndex((e) => e.path === item.path && e.line === item.line);
         if (n < 0) {
           if (items.length >= 12) break;
@@ -76,6 +78,7 @@ function contextTool(
   ws: Workspace,
   items: Evidence[],
   stop: (message: string) => void,
+  chat: boolean,
 ): ToolDefinition<typeof schema> {
   const read = new Set<number>();
   return {
@@ -94,7 +97,7 @@ function contextTool(
       }
       read.add(source);
       const note = await readNote(ws, item.path);
-      if (note.digest !== item.digest) {
+      if (!chat && note.digest !== item.digest) {
         stop("A cited note changed during the answer. Retry with fresh evidence.");
         throw new UserError("Evidence changed.");
       }
@@ -121,6 +124,6 @@ export function registerKnowledgeTools(
 ): ToolDefinition[] {
   return [
     ...(job.mode === "chat" ? [searchTool(ws, items, stop, job)] : []),
-    contextTool(ws, items, stop),
+    contextTool(ws, items, stop, job.mode === "chat"),
   ];
 }

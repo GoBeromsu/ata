@@ -203,7 +203,7 @@ test("Queue policy: a note edit during the current answer does not strand the ne
     gate.resolve();
   }
   await term.see(/Following question[\s\S]*Independent answer/);
-  assert.doesNotMatch(term.bytes(), /Stale output/);
+  await term.see(/Stale output[\s\S]*earlier version/);
   assert.doesNotMatch(
     JSON.stringify(f.requests.at(-1)),
     /PRIVATE_PASSAGE|Retrieved evidence|Stale output/,

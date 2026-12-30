@@ -52,15 +52,41 @@ export function authorized(ws: Workspace, turn: Pick<History, "origin" | "source
   );
 }
 
+// Private to live evidence: never expose filesystem stamps in tool output.
+const versions = new WeakMap<Evidence, Map<string, string>>();
+export function bindEvidence(item: Evidence, version: (path: string) => string | undefined) {
+  const reads = new Map<string, string>();
+  for (const path of [item.path, ...(item.route ?? [])]) {
+    const stamp = version(path);
+    if (!stamp) throw new UserError("Evidence access changed. Start /new.");
+    reads.set(path, stamp);
+  }
+  versions.set(item, reads);
+}
+
+export function readable(ws: Workspace, turn: History & { earlier?: boolean }) {
+  if (!turn.earlier) return authorized(ws, turn);
+  const scope = currentScope(ws);
+  const origin = turn.origin;
+  return (
+    origin &&
+    origin.project === scope.project &&
+    origin.revision === scope.revision &&
+    origin.notes.every((n) => !!noteStamp(ws, n.path)) &&
+    (turn.sources ?? []).every((ref) => origin.notes.some((n) => n.path === ref.path))
+  );
+}
+
 export function provenance(ws: Workspace, history: History[], items: Evidence[]): Origin {
   const { project, revision } = currentScope(ws);
   const notes = new Map<string, string>();
-  for (const turn of history) for (const n of turn.origin?.notes ?? []) notes.set(n.path, n.stamp);
+  for (const turn of history)
+    for (const n of turn.origin?.notes ?? []) if (!notes.has(n.path)) notes.set(n.path, n.stamp);
   for (const item of items)
     for (const path of [item.path, ...(item.route ?? [])]) {
       const stamp = noteStamp(ws, path);
       if (!stamp) throw new UserError("Evidence access changed. Start /new.");
-      notes.set(path, stamp);
+      if (!notes.has(path)) notes.set(path, versions.get(item)?.get(path) ?? stamp);
     }
   return { project, revision, notes: Array.from(notes, ([path, stamp]) => ({ path, stamp })) };
 }
