@@ -56,8 +56,8 @@ export function resolveRelease(run: Run): { channel: Channel; version: string; t
   }
 
   const manual = run.event === "workflow_dispatch" && run.mode === "nightly";
-  if (manual && !["refs/heads/main", "refs/heads/dev"].includes(run.ref))
-    throw new Error(`Nightlies are published from main or dev, not ${run.ref}`);
+  if (manual && run.ref !== "refs/heads/main")
+    throw new Error(`Nightlies are published from main, not ${run.ref}`);
   // A commit that already shipped has nothing new to publish; the run still verifies it.
   if ((manual || run.event === "schedule") && !run.tagsAtCommit.length) {
     const nightly = nightlyVersion(version, run.committedAt, run.sha);
