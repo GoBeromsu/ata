@@ -194,8 +194,10 @@ test("Print mode accepts text and a pipe, keeps citations, and never dispatches 
   assert.equal(await run("-v"), await run("--version"));
 });
 
-test("Saving a new default folder clears the previous model, a temporary override leaves it intact", async (t) => {
-  const { env, ws, root, requests } = await provider(t);
+test("The saved model applies in every folder and survives a new default folder, --local and --model stay unsaved", async (t) => {
+  const { env, ws, root, requests, behavior } = await provider(t);
+  behavior.answer = "Hello!";
+  const config = join(ws.home, "config.yaml");
   await invoke(env, "model", "fixture/fixture");
   await invoke(env, "init", ws.vault);
   assert.equal((await invoke(env, "model")).model, "fixture/fixture");
@@ -203,18 +205,44 @@ test("Saving a new default folder clears the previous model, a temporary overrid
   await mkdir(other);
   await writeFile(join(other, "A.md"), "retrieval from another folder");
   const alternate = { ...env, ATA_VAULT: other };
-  assert.equal((await invoke(alternate, "model")).model, "off");
-  await assert.rejects(invoke(alternate, "model", "fixture/fixture"), /ata init/);
-  assert.equal((await invoke(alternate, "-p", "retrieval")).job.model, undefined);
-  assert.equal((await invoke(env, "model")).model, "fixture/fixture");
+  assert.equal((await invoke(alternate, "model")).model, "fixture/fixture");
+  assert.equal((await invoke(alternate, "model", "fixture/fixture")).model, "fixture/fixture");
+  const saved = await readFile(config, "utf8");
+  assert.equal((await invoke(alternate, "-p", "retrieval")).model, "fixture/fixture");
+  assert.equal(requests.length, 1);
+  const local = await invoke(alternate, "--local", "-p", "retrieval");
+  assert.equal(local.job.model, undefined);
+  assert.equal(local.items[0].path, "A.md");
+  assert.equal(requests.length, 1);
+  assert.equal((await invoke(alternate, "--model", "other/model", "model")).model, "other/model");
+  assert.equal(await readFile(config, "utf8"), saved);
+  assert.equal((await invoke(env, "doctor")).vault, ws.vault);
   await invoke(env, "init", other);
-  assert.equal((await invoke(env, "model")).model, "off");
-  assert.equal((await invoke(env, "-p", "retrieval")).job.model, undefined);
-  assert.equal(requests.length, 0);
-  await assert.rejects(
-    invoke({ ...env, ATA_HOME: join(root, "empty") }, "model", "fixture/fixture"),
-    /ata init/,
-  );
+  assert.equal((await invoke(env, "model")).model, "fixture/fixture");
+  assert.equal((await invoke(env, "-p", "retrieval")).model, "fixture/fixture");
+  assert.equal(requests.length, 2);
+  await invoke(env, "model", "off");
+  assert.equal((await invoke(alternate, "model")).model, "off");
+});
+
+test("A model can be saved and reported without any folder, also from the home directory", async (t) => {
+  const { env, root } = await fixture(t);
+  const home = join(root, "empty");
+  const run = async (...args: string[]) =>
+    JSON.parse(
+      (
+        await promisify(execFile)(process.execPath, [cli, "--json", ...args], {
+          env: { ...env, ATA_HOME: home },
+          cwd: root,
+          timeout: 18000,
+        })
+      ).stdout,
+    );
+  assert.equal((await run("model", "fixture/fixture")).model, "fixture/fixture");
+  assert.equal((await run("model")).model, "fixture/fixture");
+  const config = await readFile(join(home, "config.yaml"), "utf8");
+  assert.match(config, /^model: fixture\/fixture$/m);
+  assert.doesNotMatch(config, /^vault:/m);
 });
 
 test("ata sessions lists usable IDs and titles without excerpts, paths or replies", async (t) => {

@@ -170,6 +170,16 @@ const done = (pattern: RegExp, prompt = ready) =>
   new RegExp(`${pattern.source}[\\s\\S]*${prompt.source}`);
 const asking = /→ 취소[\s\S]*Enter 확인/;
 
+test("/init keeps --model in this session without saving it", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "en"]);
+  await term.see(/Type your message/);
+  await term.enter("/init Second");
+  await term.see(/◢ fixture +\/ +Second/);
+  await term.close();
+  assert.doesNotMatch(await readFile(join(f.ws.home, "config.yaml"), "utf8"), /^model:/m);
+});
+
 const harbor = {
   "Work/Plan.md": "# Harbor plan\n\nSee [[Work/Detail]].",
   "Work/Detail.md": "# Quiet detail\n\nLINKED_MARK",

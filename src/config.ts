@@ -167,7 +167,6 @@ async function settings(options: Location) {
 
 export async function conversationOnly(options: Location): Promise<Workspace> {
   const { home, config } = await settings(options);
-  config.model = options.model;
   return { home, config, vault: "", state: join(home, "workspaces", "chat") };
 }
 
@@ -194,15 +193,8 @@ export async function resolveWorkspace(
     if (inferred) return;
     throw new UserError("Keep your Ataraxia profile outside your vault.");
   }
-  // A model configured for one default folder is not consent to transmit another.
   if (config.knowledge && (!saved || vault !== (await realpath(saved).catch(() => undefined))))
     delete config.knowledge;
-  if (
-    config.model &&
-    !options.model &&
-    (!saved || (chosen && vault !== (await realpath(saved).catch(() => undefined))))
-  )
-    delete config.model;
   const state = join(home, "workspaces", hash(vault).slice(0, 24));
   return { home, config, vault, state };
 }
@@ -215,7 +207,7 @@ export async function workspace(options: Location = {}, currentFolder?: string):
 
 export async function updateSetting(
   home: string,
-  change: { vault: string; model?: string } | { model: string | undefined; folder?: string },
+  change: { vault: string; model?: string } | { model: string | undefined },
 ) {
   await directory(home);
   const file = join(home, "config.yaml");
@@ -223,30 +215,18 @@ export async function updateSetting(
     const original = await configText(home);
     const previous = parseConfig(original);
     const doc = parseDocument(original);
-    const saved = previous.vault
-      ? await realpath(resolve(home, previous.vault)).catch(() => undefined)
-      : undefined;
     if ("vault" in change) {
-      if (previous.model && saved !== change.vault) doc.delete("model");
+      const saved = previous.vault
+        ? await realpath(resolve(home, previous.vault)).catch(() => undefined)
+        : undefined;
       if (previous.knowledge && saved !== change.vault) doc.delete("knowledge");
       doc.set("vault", change.vault);
-      if (change.model) doc.set("model", modelName.parse(change.model));
-    } else {
-      const folder = change.folder || process.env.ATA_VAULT;
-      if (folder && (!saved || saved !== (await realpath(folder).catch(() => undefined))))
-        throw new UserError(
-          "Select the default folder with ata init first, or use --model for one session.",
-        );
-      if (change.model) {
-        if (!saved)
-          throw new UserError(
-            "Choose a default folder with ata init . first, or use --model for one session.",
-          );
-        if (!modelName.safeParse(change.model).success)
-          throw new UserError("Use ata model provider/id or ata model off.");
-        doc.set("model", change.model);
-      } else doc.delete("model");
     }
+    if (change.model) {
+      if (!modelName.safeParse(change.model).success)
+        throw new UserError("Use ata model provider/id or ata model off.");
+      doc.set("model", change.model);
+    } else if (!("vault" in change)) doc.delete("model");
     const next = doc.toString();
     parseConfig(next);
     await replaceOwned(file, next);

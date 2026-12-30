@@ -410,6 +410,7 @@ command
   .option("--api-key", "prompt for a masked API key instead of OAuth")
   .action(async (provider: string | undefined, opts: { apiKey?: boolean }) => {
     interactive();
+    const { model } = (await conversationOnly({ home: flags().home })).config;
     const { login } = await import("./senpi.ts");
     const result = await login(
       provider ?? (opts.apiKey ? "openai" : "chatgpt-subscription"),
@@ -417,7 +418,10 @@ command
       AbortSignal.any([signal, AbortSignal.timeout(600000)]),
       homePath(flags()),
     );
-    print(result, `Signed in to ${result.provider}. Choose a model with ata models and ata model.`);
+    const next = model?.startsWith(`${result.provider}/`)
+      ? `Model · ${model}`
+      : "Choose a model with ata models and ata model.";
+    print(result, `Signed in to ${result.provider}. ${next}`);
   });
 command
   .command("models [provider]")
@@ -436,16 +440,10 @@ command
   .command("model [id]")
   .description("Show, select or turn off a saved model")
   .action(async (id?: string) => {
-    if (id)
-      await updateSetting(homePath(flags()), {
-        model: id === "off" ? undefined : id,
-        folder: flags().vault,
-      });
-    const model =
-      id ??
-      (flags().local
-        ? "off"
-        : ((await resolveWorkspace(flags(), process.cwd()))?.config.model ?? "off"));
+    if (id) await updateSetting(homePath(flags()), { model: id === "off" ? undefined : id });
+    const scope = async () =>
+      (await resolveWorkspace(flags(), process.cwd())) ?? (await conversationOnly(flags()));
+    const model = id ?? (flags().local ? "off" : ((await scope()).config.model ?? "off"));
     print({ model }, `Model · ${model}`);
   });
 

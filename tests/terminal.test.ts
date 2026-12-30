@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { type TestContext, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -392,6 +392,8 @@ else {console.error("PRIVATE_DIAGNOSTIC"); console.log(JSON.stringify({outcome:"
 for (const same of [true, false])
   test(`401 recovery: ${same ? "one explicit retry" : "different key restores only the draft"}`, async (t) => {
     const f = await provider(t);
+    const config = join(f.ws.home, "config.yaml");
+    const saved = await readFile(config, "utf8");
     const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "en"]);
     await term.see(/Type your message/);
     f.behavior.mode = "expired";
@@ -400,9 +402,8 @@ for (const same of [true, false])
     await term.enter("/login fixture --api-key");
     await term.see(/Hidden input/);
     await term.enter(same ? f.secret : "different-synthetic-key");
-    await term.see(/Choose a model/);
-    term.send("\r");
     await term.see(/Use \/resume/);
+    assert.equal(await readFile(config, "utf8"), saved);
     assert.equal(f.requests.length, 1);
     f.behavior.mode = "answer";
     f.behavior.answer = "합성 답변 A";
@@ -427,6 +428,8 @@ for (const same of [true, false])
 test("One masked login in a PTY authenticates two later turns in a fresh terminal", async (t) => {
   const f = await provider(t);
   await unlink(join(f.env.SENPI_CODING_AGENT_DIR, "auth.json"));
+  const config = join(f.ws.home, "config.yaml");
+  await writeFile(config, `${await readFile(config, "utf8")}\nmodel: fixture/fixture\n`);
   const login = await launch(t, f, ["login", "fixture", "--api-key"]);
   await login.see(/API key/i);
   login.send(f.secret);
@@ -435,7 +438,7 @@ test("One masked login in a PTY authenticates two later turns in a fresh termina
   const result = await login.pty.waitExit();
   assert.ok(!login.bytes().includes(f.secret));
   assert.equal(result.exitCode, 0);
-  assert.match(login.bytes(), /Signed in to fixture/);
+  assert.match(login.bytes(), /Signed in to fixture[^\n]*fixture\/fixture/);
   const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "en"]);
   await term.see(/Type your message/);
   await term.enter("/ask retrieval");
@@ -507,22 +510,103 @@ test("The home directory opens a quiet start screen and never an implicit vault 
   assert.deepEqual(await readdir(join(f.root, "new notes")), []);
 });
 
-test("ata . opens the current folder for one session without inheriting a different folder's model", async (t) => {
+test("ata . opens the current folder for one session with the remembered model and saves nothing", async (t) => {
   const f = await provider(t);
   const config = join(f.ws.home, "config.yaml");
   const saved = `${await readFile(config, "utf8")}\nmodel: fixture/fixture\n`;
   await writeFile(config, saved);
   const root = join(f.root, "Other");
   await mkdir(join(root, ".obsidian"), { recursive: true });
-  await writeFile(join(root, ".obsidian", "private.md"), "DO_NOT_READ hidden note");
+  await writeFile(join(root, ".obsidian", "private.md"), "DO_NOT_READ hidden note about Review");
   await writeFile(join(root, "Reading.md"), "# Other notes\n\nReview the first chapter.");
   const term = await launch(t, { ...f, root }, ["."], 49, 20);
   await term.see(/Ataraxia[\s\S]*Other[\s\S]*Type your message/);
-  await term.enter("/ask Review");
-  await term.see(/Source excerpt[\s\S]*first chapter/);
-  await term.close();
   assert.equal(f.requests.length, 0);
+  await term.enter("/ask Review");
+  await term.see(/Retrieved evidence/);
+  await term.close();
+  assert.equal(f.requests.length, 1);
+  assert.match(JSON.stringify(f.requests), /first chapter/);
+  assert.doesNotMatch(JSON.stringify(f.requests), /DO_NOT_READ|PRIVATE_PASSAGE/);
   assert.equal(await readFile(config, "utf8"), saved);
+});
+
+test("The model chosen with Enter is ready in another folder after a restart, and /init keeps it off once off", async (t) => {
+  const f = await provider(t);
+  const env = { ...f.env, ATA_HOME: join(f.root, "blank") };
+  const [first, second] = [join(f.root, "First"), join(f.root, "Second")];
+  await mkdir(first);
+  await mkdir(second);
+  const chooser = await launch(t, { ...f, env, root: first }, []);
+  await chooser.see(/No model/);
+  chooser.send("\x0c");
+  await chooser.see(/Choose a model[\s\S]*fixture/);
+  chooser.send("\r");
+  await chooser.see(/◢ fixture/);
+  await chooser.close();
+  const config = await readFile(join(env.ATA_HOME, "config.yaml"), "utf8");
+  assert.match(config, /^model: fixture\/fixture$/m);
+  assert.doesNotMatch(config, /^vault:/m);
+  const term = await launch(t, { ...f, env, root: second }, []);
+  await term.see(/◢ fixture +\/ +Second[\s\S]*Type your message/);
+  assert.equal(f.requests.length, 0);
+  f.behavior.answer = "Hello again";
+  await term.enter("Hi");
+  await term.see(/Hello again[\s\S]*Type your message/);
+  assert.equal(f.requests.length, 1);
+  await term.enter("/model off");
+  await term.see(/Model off for this session/);
+  await term.enter("/init ../Third");
+  await term.see(/◢ No model +\/ +Third/);
+  await term.close();
+});
+
+test("A retired saved model reopens the picker after sign-in, and keeping the chat saves nothing", async (t) => {
+  const f = await provider(t);
+  const models = join(f.env.SENPI_CODING_AGENT_DIR, "models.json");
+  const { providers } = JSON.parse(await readFile(models, "utf8"));
+  const other = { ...providers.fixture, apiKey: "synthetic", models: [{ id: "second" }] };
+  await writeFile(models, JSON.stringify({ providers: { ...providers, other } }));
+  const config = join(f.ws.home, "config.yaml");
+  const saved = `${await readFile(config, "utf8")}\nmodel: fixture/retired\n`;
+  await writeFile(config, saved);
+  const term = await launch(t, f, [], 90, 26);
+  await term.see(/◢ retired/);
+  await term.enter("/login fixture --api-key");
+  await term.see(/Hidden input/);
+  await term.enter(f.secret);
+  await term.see(/Choose a model/);
+  term.send("\x1b");
+  await term.see(/◢ retired[\s\S]*Type your message/);
+  assert.equal(await readFile(config, "utf8"), saved);
+  await term.enter("/model fixture/fixture");
+  await term.see(/◢ fixture/);
+  const chosen = await readFile(config, "utf8");
+  assert.match(chosen, /^model: fixture\/fixture$/m);
+  f.behavior.answer = "Kept reply";
+  await term.enter("Hi");
+  await term.see(/Kept reply[\s\S]*Type your message/);
+  await term.enter("/model other/second");
+  await term.see(/Switch provider in a new chat/);
+  term.send("\r");
+  await term.see(/Kept reply[\s\S]*◢ fixture/);
+  await term.close();
+  assert.equal(await readFile(config, "utf8"), chosen);
+  assert.equal(f.requests.length, 1);
+});
+
+test("A model that cannot be saved still applies to this session and says why", async (t) => {
+  const f = await provider(t);
+  const config = join(f.ws.home, "config.yaml");
+  const before = await readFile(config, "utf8");
+  await chmod(f.ws.home, 0o500);
+  f.cleanup.defer(() => chmod(f.ws.home, 0o700));
+  const term = await launch(t, f, []);
+  await term.see(/No model/);
+  await term.enter("/model fixture/fixture");
+  await term.see(/this session only[\s\S]*Permission denied[\s\S]*◢ fixture/);
+  await term.close();
+  assert.equal(await readFile(config, "utf8"), before);
 });
 
 test("Continue, picker and ID reopen editable questions with no automatic model calls or slash actions", async (t) => {

@@ -13,7 +13,9 @@ npm install --global --ignore-scripts https://github.com/GoBeromsu/ata/releases/
 ata
 ```
 
-Use `/login` to connect a provider through Senpi, then choose a model. **Enter** selects it for this session. **Ctrl+S** saves the folder and model as your defaults. `ata .` explicitly opens the current folder. For account-free search, use `/search` or start with `ata --local`.
+Use `/login` to connect a provider through Senpi, then choose a model. **Enter** selects it and remembers it for every folder and restart. **Ctrl+S** also saves the current folder as your default. `--model` and `/model off` apply to one session; `ata model off` clears the remembered model. `ata .` explicitly opens the current folder.
+
+A question asked in any folder, in the terminal or with `ata -p`, can send relevant excerpts to the remembered model's provider. Opening ata sends it nothing. To keep a folder local, start with `ata --local`. `/search` needs no account.
 
 Alternatively, install with `bun add --global --ignore-scripts https://github.com/GoBeromsu/ata/releases/latest/download/ata.tgz`. Node is still required to run the CLI. Updates require both commands on PATH pointing to the same global npm installation or standard `~/.bun` installation. Remove competing installations before updating.
 

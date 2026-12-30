@@ -874,6 +874,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return;
     }
     const current = scope.config.model;
+    // Signing in again keeps the model in use. It may be a --model override, so nothing is saved.
+    if (provider && current && available.includes(current)) {
+      home();
+      message = t("로그인했습니다.", `Signed in · ${provider}`);
+      return;
+    }
     if (current && available.includes(current))
       available.unshift(...available.splice(available.indexOf(current), 1));
     if (query.includes("/") && !available.includes(query))
@@ -913,7 +919,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (consent.value !== "new") return;
       reset();
     }
-    if (pick.save && ws) await updateSetting(ws.home, { vault: ws.vault, model: pick.value });
+    // Input stays closed until this command ends, so save before the screen shows the new model.
+    const folder = pick.save && ws ? { vault: ws.vault } : {};
+    const unsaved = await updateSetting(scope.home, { ...folder, model: pick.value }).then(
+      () => undefined,
+      (error: unknown) => localized(explain(error), t),
+    );
     if (pick.value !== scope.config.model) side = undefined;
     scope.config.model = pick.value;
     if (pick.value !== current) thinking = undefined;
@@ -922,7 +933,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
       room.editor.setText(unsent);
       unsent = "";
     }
-    message = pick.save ? t("기본 폴더와 모델을 저장했습니다.", "Default folder and model saved.") : "";
+    if (unsaved)
+      message = t(
+        `이번 세션에만 적용합니다. 저장하지 못했습니다. ${unsaved}`,
+        `Model applies to this session only. ${unsaved}`,
+      );
+    else if (pick.save)
+      message = t("기본 폴더와 모델을 저장했습니다.", "Default folder and model saved.");
   }
   async function connect(arg: string, s: AbortSignal): Promise<void> {
     if (options.local) throw new UserError("Sign-in is disabled under --local.");
@@ -1214,7 +1231,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (cmd === "init") {
       const folder = arg.startsWith("~/") ? join(homedir(), arg.slice(2)) : arg;
       ws = await initialize({ home: options.home, vault: folder });
-      if (options.local) delete ws.config.model;
+      // The new folder keeps this session's model, including --local, --model and /model off.
+      ws.config.model = scope.config.model;
       observed.clear();
       adopt({ ws, check() {} });
       composed = undefined;
