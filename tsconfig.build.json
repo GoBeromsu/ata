@@ -5,7 +5,5 @@
     "tsBuildInfoFile": "node_modules/.cache/ata-build.tsbuildinfo",
     "rootDir": "src"
   },
-  "include": [
-    "src/**/*.ts"
-  ]
+  "include": ["src/**/*.ts"]
 }

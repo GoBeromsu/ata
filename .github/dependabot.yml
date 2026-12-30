@@ -17,3 +17,8 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      # One release published under aliases; Dependabot moves only @code-yeongyu/senpi.
+      - dependency-name: "@code-yeongyu/senpi"
+      - dependency-name: "@earendil-works/pi-ai"
+      - dependency-name: "@earendil-works/pi-tui"
+      - dependency-name: "@earendil-works/pi-pty"
