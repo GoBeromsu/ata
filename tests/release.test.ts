@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import semver from "semver";
 import { parse } from "yaml";
 import { fold, guard, parseFragment, pending, released, render } from "../scripts/changelog.ts";
@@ -104,6 +108,36 @@ test("only a successful newest main push passes the release gate", () => {
   release.checkCI([{ ...green, databaseId: 3 }, red]);
 });
 
+test("a red main stops the release command before it changes anything", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ata-release-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, "bin");
+  const env = {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    // npm test sets a relative cache folder, which would show up as a change in this repository.
+    NODE_DISABLE_COMPILE_CACHE: "1",
+    PATH: `${bin}${delimiter}${process.env.PATH}`,
+  };
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, env, encoding: "utf8" });
+  const red = [{ databaseId: 1, status: "completed", conclusion: "failure", url: "run/1" }];
+  mkdirSync(bin);
+  writeFileSync(join(bin, "gh"), `#!/bin/sh\necho '${JSON.stringify(red)}'\n`, { mode: 0o755 });
+  git("init", "-q", "-b", "main");
+  git("add", ".");
+  git("-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "Work");
+  git("remote", "add", "origin", ".");
+  const script = fileURLToPath(new URL("../scripts/release.ts", import.meta.url));
+  const { status, stderr } = spawnSync(process.execPath, [script, "1.2.3"], {
+    cwd: root,
+    env,
+    encoding: "utf8",
+  });
+  assert.equal(status, 1);
+  assert.match(stderr, /Main CI: failure\. run\/1/);
+  assert.equal(git("status", "--porcelain") + git("tag", "-l"), "");
+});
+
 test("a lost push reply is resolved by the remote tag's commit", () => {
   for (const [refs, expected] of [
     [undefined, "unknown"],
@@ -163,7 +197,7 @@ test("cancelled jobs without steps never started, but skipped jobs are not failu
   for (const name of names)
     assert.ok(
       outcome.message.includes(
-        `${name} never started: the run was cancelled or GitHub did not assign a runner.`,
+        `${name} never started: it was cancelled or rejected, or GitHub did not assign a runner.`,
       ),
     );
   assert.doesNotMatch(outcome.message, /Skipped/);
@@ -264,6 +298,8 @@ test("workflow actions are pinned and write access never meets repository code",
     assert.deepEqual(workflow.permissions, { contents: "read" }, file);
     for (const [name, job] of Object.entries<Job>(workflow.jobs)) {
       assert.equal(typeof job["timeout-minutes"], "number", `${file} ${name}`);
+      // write-all and read-all are strings, which would hide the scopes from the check below.
+      assert.notEqual(typeof job.permissions, "string", `${file} ${name}`);
       if (file === "ci.yml" && name === "publish")
         assert.deepEqual(job.concurrency, {
           group: `publish-\${{ needs.metadata.outputs.tag }}`,
@@ -280,6 +316,10 @@ test("workflow actions are pinned and write access never meets repository code",
       }
     }
   }
+  const ci = parse(readFileSync(new URL("ci.yml", folder), "utf8"));
+  const notes = ci.jobs.metadata.steps.find((step: Step) => step.run?.includes("changelog.ts --check"));
+  // The first parent is the base GitHub merged with; any other base blames main's releases on the PR.
+  assert.match(notes.run, /--check HEAD\^1$/m);
   assert.deepEqual(writers, {
     "ci.yml attest": ["id-token", "attestations"],
     "ci.yml publish": ["contents"],
