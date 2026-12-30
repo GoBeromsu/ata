@@ -36,7 +36,6 @@ try {
   writeFileSync("CHANGELOG.md", changelog);
   for (const { path } of fragments) rmSync(path);
   run("npm", "version", version, "--no-git-tag-version", "--ignore-scripts");
-  run("npm", "run", "lint");
   run("npm", "run", "verify");
 } catch (error) {
   run("git", "restore", ...files);

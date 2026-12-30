@@ -31,9 +31,9 @@
     "dev": "node src/cli.ts",
     "test": "NODE_COMPILE_CACHE=node_modules/.cache/ata-test node --test tests/*.test.ts",
     "bench": "node scripts/bench-retrieval.ts --fixture tests/fixtures/recall-ko.json && node scripts/bench-runtime.ts",
-    "format": "biome format --write src tests scripts",
-    "lint": "biome check src tests scripts",
-    "verify": "npm run check && npm run build && npm test",
+    "format": "biome check --write .",
+    "lint": "biome check --error-on-warnings .",
+    "verify": "npm run lint && npm run check && npm run build && npm test",
     "release": "node scripts/release.ts"
   },
   "dependencies": {
