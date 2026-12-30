@@ -51,7 +51,7 @@ import { replyText } from "../context.ts";
 import type { Access } from "../permissions.ts";
 import { capturePolicy } from "../policy.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "../profile.ts";
-import { explain, redact, statIfPresent, UserError } from "../safety.ts";
+import { explain, RejectedQuestion, redact, statIfPresent, UserError } from "../safety.ts";
 import { allowed } from "../scope.ts";
 import type { Effort, efforts } from "../senpi.ts";
 import type { Answer, Job } from "../tasks.ts";
@@ -69,7 +69,7 @@ import {
   type Target,
 } from "./knowledge.ts";
 import { openInEditor, openLogin, overSsh, shelf } from "./library.ts";
-import { navigator, prompts } from "./prompts.ts";
+import { navigator, prompts, rejection } from "./prompts.ts";
 import {
   browserPage,
   commands,
@@ -206,7 +206,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
   };
   const catalog = commands(t);
   const paste = pasteGuard();
-  let history = prompts(scope);
+  const privateHistory = new Map<string, string[]>();
+  let history = prompts(scope, privateHistory);
   let exitWarning = "";
   function makeEditor(side = false) {
     const available = catalog.filter(({ name }) => {
@@ -233,7 +234,17 @@ export async function terminal(options: Options, signal: AbortSignal) {
       );
     });
     const editor = composerInput(ui, () => color, listTheme, available, scope.state, input);
-    return Object.assign(editor, { browse: navigator(editor, (text) => history.remember(text)) });
+    const browse = navigator(editor, (text) => history.remember(text));
+    editor.onChange = (text) => {
+      browse.finish();
+      if (
+        exitWarning &&
+        text &&
+        !["/quit", "/exit"].some((command) => command.startsWith(text.toLowerCase()))
+      )
+        exitWarning = "";
+    };
+    return Object.assign(editor, { browse });
   }
   type Room = {
     chat: Chat;
@@ -389,7 +400,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     ];
     if (
       !exitWarning &&
-      (history.withheld || texts.some((text) => text && !safe.safeParse(text).success))
+      (privateHistory.size || texts.some((text) => text && !safe.safeParse(text).success))
     ) {
       exitWarning = t(
         "민감한 입력은 저장되지 않습니다. Ctrl+D 또는 /quit을 한 번 더 누르면 종료합니다.",
@@ -846,11 +857,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
     thread.editor.browse.finish();
     closeSide();
     const saved = await history.finish();
-    history = prompts(scope);
-    const opened = await history.open();
+    history = prompts(scope, privateHistory);
+    const warning = await history.open(t);
     await restoreDraft({ turns: [] }, makeEditor());
-    if (!saved || !opened)
-      thread.notice = t("입력 기록에 접근할 수 없습니다.", "Prompt history unavailable.");
+    if (warning) thread.notice = warning;
+    else if (!saved) thread.notice = t("입력 기록에 접근할 수 없습니다.", "Prompt history unavailable.");
   }
 
   async function selectProject(name?: string) {
@@ -867,9 +878,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
     // Text read under the previous project must not reach the next one.
     composed = undefined;
     await switchHistory();
-    message = now
-      ? t(`프로젝트 ${now} · 새 대화를 시작합니다.`, `Project ${now} · new chat`)
-      : t("프로젝트 없음 · 새 대화를 시작합니다.", "No project · new chat");
+    message =
+      thread.notice ||
+      (now
+        ? t(`프로젝트 ${now} · 새 대화를 시작합니다.`, `Project ${now} · new chat`)
+        : t("프로젝트 없음 · 새 대화를 시작합니다.", "No project · new chat"));
   }
 
   // After a rule of the open project changed: open it again and drop what the new rules hide.
@@ -1150,7 +1163,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         message = t("이미 대기 중인 메시지가 있습니다.", "One message is already queued.");
         return;
       }
-      target.queued = question;
+      target.queued = input;
       refresh();
       return;
     }
@@ -1231,6 +1244,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
         if (exiting) return;
         if (error instanceof DraftRequired || error instanceof AuthenticationFailed)
           return recover(target, error, { ...send, failedId });
+        if (error instanceof RejectedQuestion) {
+          target.notice = rejection(error, t);
+          restoreText(target, input, true);
+          return;
+        }
         const stopped = error instanceof Error && error.name === "AbortError";
         const timeout = error instanceof Error && error.name === "TimeoutError";
         target.notice = stopped
@@ -1495,8 +1513,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
       !options.local &&
       !(page && /^\d{1,2}$/.test(value) && (page.items || page.recent || page.tasks || page.select))
     ) {
-      history.remember(value);
-      return talk(value);
+      history.remember(raw);
+      return talk(raw);
     }
     if (/^\/(?:quit|exit)$/i.test(value)) {
       return leave(room.cleared);
@@ -1923,6 +1941,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
           : submit(text, request, raw)
     )
       .catch((error) => {
+        if (error instanceof RejectedQuestion && raw !== undefined) {
+          restoreText(room, raw, true);
+          message = rejection(error, t);
+          return;
+        }
         // Held and partial results are failures and get their own page, never a saved message.
         const refusal = failure(error);
         if (refusal.status) {
@@ -1983,9 +2006,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
           `Project ${name} is paired with this folder · /project to change`,
         );
     }
-    history = prompts(scope);
-    if (!(await history.open()))
-      message = t("입력 기록을 읽지 못했습니다.", "Could not read prompt history.");
+    history = prompts(scope, privateHistory);
+    message = (await history.open(t)) ?? message;
     if (!options.continue && !options.resume) {
       const launchMessage = message;
       await restoreDraft(thread.chat);
@@ -2025,7 +2047,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       saveDraft(scope, thread.chat.id, { text, queued: thread.queued }),
       history.finish(),
     ]);
-    if (!saved || !stored || history.withheld)
+    if (!saved || !stored || privateHistory.size)
       process.stderr.write(
         t(
           "민감한 내용이 있거나 저장할 수 없어 초안 일부를 저장하지 않았습니다.\n",

@@ -211,8 +211,8 @@ export function help(t: Translate): Page {
         "Ctrl+P or /prompts finds earlier prompts. Enter recalls without sending. Use ↑↓ to browse or /prompts clear to clear this folder and project's history.",
       ),
       t(
-        "별도 대화의 입력도 기록합니다. 민감한 글은 저장하지 않습니다. 경고 뒤 Ctrl+D나 /quit을 반복하면 종료합니다.",
-        "Side prompts share this history. Sensitive text is not saved. Repeat Ctrl+D or /quit after a warning to leave.",
+        "여러 줄에서는 ↑↓가 먼저 줄을 이동합니다. 별도 대화도 같은 기록을 씁니다. 민감한 입력은 이번 실행 중에만 불러올 수 있습니다. 종료 경고 뒤 Ctrl+D나 /quit을 반복하면 종료합니다.",
+        "Arrows move between lines first. Side chats share this history. Sensitive prompts are recalled only in this session. Repeat Ctrl+D or /quit after a warning to leave.",
       ),
       t(
         "Ctrl+T 별도 대화 전환 · Ctrl+- 또는 Ctrl+_ 실행 취소 · Esc 두 번 또는 Ctrl+C로 지우고 ↑로 복원",

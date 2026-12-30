@@ -14,7 +14,15 @@ import {
 } from "./auth.ts";
 import type { Workspace } from "./config.ts";
 import { authorized, currentScope, type Omissions, type Origin } from "./context.ts";
-import { clean, directory, exclusive, redact, statIfPresent, UserError } from "./safety.ts";
+import {
+  clean,
+  directory,
+  exclusive,
+  RejectedQuestion,
+  redact,
+  statIfPresent,
+  UserError,
+} from "./safety.ts";
 import { noteStamp } from "./scope.ts";
 import { type Effort, type Exchange, type Execution, replyText, respond, type Usage } from "./senpi.ts";
 import type { Evidence } from "./vault.ts";
@@ -240,7 +248,11 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
   const query = normalizeQuestion(input);
   const model = ws.config.model;
   if (!query || query.length > 16000 || query !== redact(query))
-    throw new UserError("Use a message without credentials, up to 16,000 characters.");
+    throw new RejectedQuestion(
+      "Use a message without credentials, up to 16,000 characters.",
+      query,
+      16000,
+    );
   if (!model) throw new UserError("Choose a model with /model or sign in with /login.");
   if (chat.model && model.split("/")[0] !== chat.model.split("/")[0])
     throw new UserError("Start /new before sending a conversation to another provider.");

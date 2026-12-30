@@ -24,6 +24,7 @@ import {
   exclusive,
   hash,
   publicUrl,
+  RejectedQuestion,
   readBounded,
   redact,
   statIfPresent,
@@ -182,7 +183,11 @@ export async function history(ws: Workspace, limit = 20, signal?: AbortSignal, i
 function checked(mode: Mode, raw: string) {
   const query = clean(raw).trim();
   if (!query || query.length > 4000 || query !== redact(query))
-    throw new UserError("Enter a question without credentials (up to 4000 characters).");
+    throw new RejectedQuestion(
+      "Enter a question without credentials (up to 4000 characters).",
+      query,
+      4000,
+    );
   if (mode === "research" && /^[a-z][a-z0-9+.-]*:\/\//i.test(query)) publicUrl(query);
   return query;
 }

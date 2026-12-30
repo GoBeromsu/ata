@@ -23,7 +23,16 @@ export function redact(value: string): string {
     )
     .replace(
       /((?:authorization|(?:api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret|token))["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s&"']+/gi,
-      "$1[redacted]",
+      (match: string, prefix: string, offset: number, text: string) => {
+        // Only an unquoted, standalone count in prose. Never a URL/key suffix or bearer value.
+        if (
+          /^token\s*[:=]\s*\d{1,7}$/i.test(match) &&
+          (!offset || /\s/.test(text.charAt(offset - 1))) &&
+          (offset + match.length === text.length || /\s/.test(text.charAt(offset + match.length)))
+        )
+          return match;
+        return `${prefix}[redacted]`;
+      },
     )
     .replace(/\bBearer\s+[\w.~+/=-]+/gi, "Bearer [redacted]")
     .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, "$1[redacted]@")
@@ -31,6 +40,24 @@ export function redact(value: string): string {
       /-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g,
       "[redacted]",
     );
+}
+
+// A local refusal happens before a request or transcript write. Never put the raw value in errors.
+export class RejectedQuestion extends UserError {
+  readonly hint?: string;
+  readonly limit: number;
+  constructor(message: string, query: string, limit: number) {
+    super(message);
+    this.limit = limit;
+    const masked = redact(query);
+    const original = clean(query);
+    if (masked !== original) {
+      let start = 0;
+      while (start < masked.length && masked[start] === original[start]) start++;
+      const at = masked.lastIndexOf("[redacted]", start);
+      this.hint = masked.slice(Math.max(0, at - 24), at + "[redacted]".length).replace(/\s+/g, " ");
+    }
+  }
 }
 
 export function explain(error: unknown): string {

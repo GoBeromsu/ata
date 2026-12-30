@@ -198,6 +198,34 @@ test("Explicit preferences and scoped, reversible memory never load from an untr
   assert.equal(await profileText(ws, "USER.md"), "manual edit");
 });
 
+test("Only a bare token count of at most seven digits is public", () => {
+  for (const text of ["Budget token: 500 per call", "token: 0", "TOKEN=1234567"])
+    assert.equal(redact(text), text);
+  for (const text of [
+    "access_token: 500",
+    "access-token: 500",
+    "refreshToken=500",
+    "password: 1234",
+    "token: 12345678",
+    "token: abc123",
+    "token: 123abc",
+    "token: 1.23",
+    "token: -1",
+    "token: Bearer 123",
+    "token: '123'",
+    '{"token":500}',
+    "mytoken=123",
+    "x-token: 500",
+    "https://example.org/?token=500",
+    "secret=123",
+    "authorization: 123",
+    "api_key=123",
+  ])
+    assert.match(redact(text), /\[redacted\]/, text);
+  assert.equal(redact("token: 500 password: 1234"), "token: 500 password: [redacted]");
+  assert.throws(() => publicUrl("https://example.org/?token=500"));
+});
+
 test("Public inputs and terminal output reject common credential and control sequences", () => {
   for (const url of [
     "file:///etc/hosts",

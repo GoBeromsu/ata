@@ -1,12 +1,25 @@
-import { unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { readdir, rename, unlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { type Editor, Key, matchesKey } from "@earendil-works/pi-tui";
 import { privateBytes } from "../capture-state.ts";
 import type { Workspace } from "../config.ts";
-import { exclusive, redact, replaceOwned, statIfPresent } from "../safety.ts";
+import { exclusive, type RejectedQuestion, redact, replaceOwned, statIfPresent } from "../safety.ts";
 import type { Select } from "./choose.ts";
 import type { Translate } from "./design.ts";
 import { composerFolder, composerKey, limit, safe } from "./drafts.ts";
+
+export function rejection(error: RejectedQuestion, t: Translate) {
+  return error.hint
+    ? t(
+        `민감한 내용이 있어 보내지 않았습니다: ${error.hint}`,
+        `Not sent: possible sensitive text near ${error.hint}`,
+      )
+    : t(
+        `보내지 않았습니다. 메시지를 1~${error.limit}자로 입력하세요.`,
+        `Not sent. Enter a message of 1 to ${error.limit} characters.`,
+      );
+}
 
 // Newest first in memory; oldest first on disk. Count the actual JSONL bytes.
 function recent(values: readonly string[]) {
@@ -45,13 +58,13 @@ export function navigator(editor: Editor, remember: (text: string) => void) {
     if (browse?.draft) remember(browse.draft);
     browse = undefined;
   }
-  editor.onChange = finish;
   function move(key: string, entries: string[]) {
     if (editor.isShowingAutocomplete()) return false;
     const up = matchesKey(key, Key.up);
     if (!up && !matchesKey(key, Key.down)) return false;
     const { line, col } = editor.getCursor();
     if (!browse && (!up || line || col)) return false;
+    if (browse && (up ? line > 0 : line < editor.getLines().length - 1)) return false;
     const state = browse ?? { entries, index: -1, draft: editor.getExpandedText() };
     const index = state.index + (up ? 1 : -1);
     const value = index < 0 ? state.draft : state.entries[index];
@@ -70,20 +83,45 @@ export function navigator(editor: Editor, remember: (text: string) => void) {
   };
 }
 
-export function prompts(ws: Workspace) {
+export function prompts(ws: Workspace, session: Map<string, string[]>) {
   const file = `${composerKey(ws)}.v1.jsonl`;
+  const key = join(ws.state, file);
   const path = async () => join(await composerFolder(ws, "prompts"), file);
   let entries: string[] = [];
   let pending: string[] = [];
-  let withheld = false;
   let writing = Promise.resolve(true);
-  async function open() {
+  async function open(t: Translate) {
+    const retained = session.get(key);
+    if (retained) {
+      entries = retained;
+      return;
+    }
     try {
-      if (await statIfPresent(join(ws.state, "prompts"))) entries = await load(await path());
-      return true;
+      if (!(await statIfPresent(join(ws.state, "prompts")))) return;
+      const target = await path();
+      try {
+        entries = await load(target);
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        // A different terminal may have replaced the file. Recheck it under the writer lock.
+        return await exclusive(target, async () => {
+          const info = await statIfPresent(target);
+          if (!info) return;
+          if (!info.isFile() || info.nlink !== 1) throw error;
+          if (info.size <= limit && !(info.mode & 0o077) && info.mode & 0o400) {
+            entries = await load(target);
+            return;
+          }
+          await rename(target, `${target}.broken-${randomUUID()}`);
+          return t(
+            `읽지 못해 옮긴 입력 기록: ${file}`,
+            `Moved unreadable prompt history aside: ${file}`,
+          );
+        });
+      }
     } catch (error) {
       if (!(error instanceof Error)) throw error;
-      return false;
+      return t(`입력 기록 읽기 실패: ${file}`, `Could not read prompt history: ${file}`);
     }
   }
   async function flush() {
@@ -111,12 +149,11 @@ export function prompts(ws: Workspace) {
   }
   function remember(text: string, persist = true) {
     if (!text || text === entries[0]) return;
-    if (!safe.safeParse(text).success) {
-      withheld = true;
-      return;
-    }
     entries = recent([text, ...entries]);
-    if (!persist) return;
+    const storable = safe.safeParse(text).success;
+    // Only scopes with memory-only prompts need a snapshot when switching projects.
+    if (!storable || session.has(key)) session.set(key, entries);
+    if (!storable || !persist) return;
     pending = recent([text, ...pending]);
     // A first question on the setup screen must not initialize the profile.
     if (ws.vault) writing = writing.then(flush);
@@ -125,11 +162,20 @@ export function prompts(ws: Workspace) {
     await writing;
     const target = await path();
     await exclusive(target, async () => {
-      if (await statIfPresent(target)) await unlink(target);
+      // write-file-atomic appends a decimal uint32 to this exact filename.
+      const folder = dirname(target);
+      for (const name of await readdir(folder)) {
+        const suffix = name.slice(file.length);
+        if (
+          name === file ||
+          (name.startsWith(file) && /^\.(?:\d{1,10}|broken-[a-f\d-]{36})$/.test(suffix))
+        )
+          await unlink(join(folder, name));
+      }
     });
     pending = [];
     entries = [];
-    withheld = false;
+    session.delete(key);
   }
   async function pick(choose: Select, t: Translate, s: AbortSignal) {
     const snapshot = entries;
@@ -153,9 +199,6 @@ export function prompts(ws: Workspace) {
     pick,
     get entries() {
       return entries;
-    },
-    get withheld() {
-      return withheld;
     },
     finish: () => (ws.vault ? writing : flush()),
   };

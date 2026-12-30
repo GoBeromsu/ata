@@ -180,6 +180,216 @@ const empty = /Type your message/;
 const up = "\x1b[A";
 const draftText = /│ › Harbor draft/;
 
+const sensitiveText = "Budget token: abc123XYZ per call";
+const sensitiveEditor = /│ › Budget token: abc123XYZ per call +│/;
+
+for (const route of ["Enter", "/btw", "Ctrl+C", "Esc twice", "queue", "side", "picker", "edit"]) {
+  test(`Session prompts: ${route} keeps sensitive text in memory only`, async (t) => {
+    const f = await provider(t);
+    const ko = route === "/btw";
+    const term = await launch(t, f, [...chatArgs, "--lang", ko ? "ko" : "en"]);
+    await term.see(ko ? ready : empty);
+    if (route === "Enter" || ko) {
+      await term.enter(ko ? `/btw ${sensitiveText}` : sensitiveText);
+      await term.see(ko ? /민감[\s\S]*token: \[redacted\]/ : /sensitive[\s\S]*token: \[redacted\]/);
+      await term.see(sensitiveEditor);
+      term.send("\x15");
+      await term.see(ko ? /별도 질문/ : empty);
+    } else if (route === "queue") {
+      f.behavior.mode = "stall";
+      const started = Promise.withResolvers<void>();
+      f.behavior.onStart = started.resolve;
+      await term.enter("Running");
+      await bounded(started.promise, () => "Missing request");
+      await term.enter(sensitiveText);
+      await term.see(/↳ +Budget/);
+      term.send("Live draft\x1b");
+      await term.see(/Cancelled[\s\S]*│ › Live draft/);
+      term.send("\x01");
+    } else if (route === "side") {
+      term.send("\x14");
+      await term.see(/Ask on the side/);
+      term.send(`${sensitiveText}\x14`);
+      await term.see(empty);
+      await term.enter("/new");
+      await term.see(empty);
+    } else if (route === "picker" || route === "edit") {
+      term.send(`Earlier\x03${sensitiveText}`);
+      await term.see(sensitiveEditor);
+      if (route === "picker") {
+        term.send("\x10");
+        await term.see(/→ Earlier/);
+        term.send("\r");
+      } else term.send(`\x01${up}`);
+      await term.see(/│ › Earlier/);
+      if (route === "edit") term.send("X");
+      term.send("\x01");
+    } else {
+      term.send(sensitiveText);
+      await term.see(sensitiveEditor);
+      if (route === "Ctrl+C") term.send("\x03");
+      else {
+        term.send("\x1b");
+        await term.see(/Press Esc again/);
+        term.send("\x1b");
+      }
+      await term.see(empty);
+    }
+    term.send(up);
+    await term.see(sensitiveEditor);
+    term.send("\x15\x10Budget");
+    const list = await term.see(/→ Budget token: \[redacted\]/);
+    assert.doesNotMatch(list, /abc123XYZ/);
+    term.send("\r");
+    await term.see(sensitiveEditor);
+    term.send("\x04");
+    await term.see(/Ctrl\+D/);
+    await term.close();
+    assert.equal(f.requests.length, route === "queue" ? 1 : 0);
+    assert.doesNotMatch(JSON.stringify(f.requests), /abc123XYZ/);
+    for (const path of await tree(f.ws.state)) {
+      const file = join(f.ws.state, path);
+      if ((await stat(file)).isFile())
+        assert.equal((await readFile(file)).includes("abc123XYZ"), false, path);
+    }
+  });
+}
+
+test("Session prompts: token count reaches the model and survives restart", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "Budget accepted";
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("Budget token: 500 per call");
+  await term.see(/Budget accepted[\s\S]*Type your message/);
+  await term.close();
+  assert.match(JSON.stringify(f.requests), /Budget token: 500 per call/);
+  const next = await launch(t, f, chatArgs);
+  await next.see(empty);
+  next.send(up);
+  await next.see(/│ › Budget token: 500 per call/);
+  await next.close();
+  assert.equal(f.requests.length, 1);
+});
+
+test("Session prompts: private entries stay in their project until the session ends", async (t) => {
+  const f = await fixture(t);
+  await mkdir(join(f.ws.vault, "Work"));
+  await createProject(f.ws, "alpha", ["Work"]);
+  const term = await launch(t, f, []);
+  await term.see(empty);
+  await term.enter(`/ask ${sensitiveText}`);
+  await term.see(/sensitive[\s\S]*│ › \/ask Budget token: abc123XYZ/);
+  term.send("\x15");
+  await term.see(empty);
+  await term.enter("/project alpha");
+  await term.see(/alpha · vault/);
+  term.send("\x10");
+  await term.see(/No matches/);
+  term.send("\x1b");
+  await term.see(empty);
+  await term.enter("/project off");
+  await term.see(/No project/);
+  term.send("\x10Budget");
+  await term.see(/→ \/ask Budget token: \[redacted\]/);
+  term.send("\r");
+  await term.see(/│ › \/ask Budget token: abc123XYZ/);
+  term.signal("SIGHUP");
+  assert.equal(await term.exitCode(), 0);
+  const next = await launch(t, f, []);
+  await next.see(empty);
+  next.send("\x10Budget");
+  await next.see(/No matches/);
+  await next.close();
+});
+
+test("Session prompts: changed text after a warning needs a fresh confirmation", async (t) => {
+  const f = await fixture(t);
+  const term = await launch(t, f, []);
+  await term.see(empty);
+  term.send("password=one\x04");
+  await term.see(/sensitive[\s\S]*password=one/);
+  term.send("two");
+  await term.see(/^(?![\s\S]*sensitive)[\s\S]*password=onetwo/);
+  term.send("\x04");
+  await term.see(/sensitive[\s\S]*password=onetwo/);
+  await term.close();
+});
+
+test("Session prompts: a second /quit leaves after a sensitive draft was cleared", async (t) => {
+  const f = await fixture(t);
+  const term = await launch(t, f, []);
+  await term.see(empty);
+  term.send(`${sensitiveText}\x03`);
+  await term.see(empty);
+  await term.enter("/quit");
+  await term.see(/sensitive[\s\S]*Ctrl\+D/);
+  await term.enter("/quit");
+  assert.equal(await term.exitCode(), 0);
+});
+
+test("Session prompts: arrows move between lines before leaving a recalled entry", async (t) => {
+  const f = await fixture(t);
+  const term = await launch(t, f, []);
+  await term.see(empty);
+  term.send("Older\x03\x1b[200~First\nMiddle\nLast\x1b[201~");
+  await term.see(/First[\s\S]*Last/);
+  term.send("\x03");
+  await term.see(empty);
+  term.send(`${up}${up}\x01X`);
+  await term.see(/First[\s\S]*XMiddle[\s\S]*Last/);
+  term.send("\x03");
+  await term.see(empty);
+  term.send(`${up}${up}${up}\x1b[B\x01Y`);
+  await term.see(/First[\s\S]*YXMiddle[\s\S]*Last/);
+  await term.close();
+});
+
+for (const damage of ["oversize", "permissions", "crash copies"]) {
+  test(`Session prompts: ${damage} does not leave stale history`, async (t) => {
+    const f = await fixture(t);
+    const seed = await launch(t, f, []);
+    await seed.see(empty);
+    seed.send("Seed\x03\x04");
+    assert.equal(await seed.exitCode(), 0);
+    const dir = join(f.ws.state, "prompts");
+    const [name] = await readdir(dir);
+    assert.ok(name);
+    const path = join(dir, name);
+    if (damage === "crash copies") {
+      for (const suffix of [".1234", ".4294967295", ".locknote"])
+        await writeFile(path + suffix, "old", { mode: 0o600 });
+      const other = join(dir, "other.v1.jsonl.1234");
+      await writeFile(other, "other", { mode: 0o600 });
+      const term = await launch(t, f, []);
+      await term.see(empty);
+      await term.enter("/prompts clear");
+      await term.see(/→ Cancel/);
+      await term.accept("Clear");
+      await term.see(/cleared/);
+      await term.close();
+      assert.deepEqual((await readdir(dir)).sort(), [`${name}.locknote`, "other.v1.jsonl.1234"].sort());
+      return;
+    }
+    if (damage === "oversize") await writeFile(path, "x".repeat(8388609));
+    else await chmod(path, 0o644);
+    const before = await readFile(path);
+    const term = await launch(t, f, []);
+    const start = await term.see(empty);
+    assert.ok(start.replace(/\s/g, "").includes(name));
+    const [aside] = await readdir(dir);
+    assert.ok(aside && aside !== name);
+    assert.equal(before.equals(await readFile(join(dir, aside))), true);
+    term.send("Replacement\x03\x04");
+    assert.equal(await term.exitCode(), 0);
+    const again = await launch(t, f, []);
+    assert.ok(!(await again.see(empty)).replace(/\s/g, "").includes(name));
+    again.send(up);
+    await again.see(/│ › Replacement/);
+    await again.close();
+  });
+}
+
 test("Prompts: NFD and invisible separators survive a crashed draft reader", async (t) => {
   const f = await provider(t);
   const term = await launch(t, f, chatArgs);
