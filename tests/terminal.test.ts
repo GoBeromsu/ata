@@ -390,7 +390,7 @@ else {console.error("PRIVATE_DIAGNOSTIC"); console.log(JSON.stringify({outcome:"
 });
 
 for (const same of [true, false])
-  test(`401 recovery: ${same ? "one explicit retry" : "different key restores only the draft"}`, async (t) => {
+  test(`401 recovery: ${same ? "one explicit retry" : "different key answers in the same session"}`, async (t) => {
     const f = await provider(t);
     const config = join(f.ws.home, "config.yaml");
     const saved = await readFile(config, "utf8");
@@ -398,32 +398,88 @@ for (const same of [true, false])
     await term.see(/Type your message/);
     f.behavior.mode = "expired";
     await term.enter("합성 질문 A");
-    await term.see(/401/);
-    await term.enter("/login fixture --api-key");
+    await term.see(/401[\s\S]*Sign in to fixture[\s\S]*Not now/);
+    term.send("\r");
     await term.see(/Hidden input/);
-    await term.enter(same ? f.secret : "different-synthetic-key");
-    await term.see(/Use \/resume/);
+    term.send(`${same ? f.secret : "different-synthetic-key"}\r`);
+    await term.see(/Press Enter to send[\s\S]*│ › 합성 질문 A/);
     assert.equal(await readFile(config, "utf8"), saved);
     assert.equal(f.requests.length, 1);
     f.behavior.mode = "answer";
     f.behavior.answer = "합성 답변 A";
-    await term.enter("/resume");
-    if (same) await term.see(/합성 답변 A[\s\S]*Type your message/);
-    else await term.see(/Not sent[\s\S]*│ › 합성 질문 A/);
+    term.send("\r");
+    await term.see(/합성 답변 A[\s\S]*Type your message/);
     assert.ok(!term.bytes().includes(f.secret));
     await term.close();
-    assert.equal(f.requests.length, same ? 2 : 1);
-    const { sessions } = await import("../src/chat.ts");
-    const [session] = await sessions(f.ws, AbortSignal.timeout(5000));
+    assert.equal(f.requests.length, 2);
+    assert.deepEqual(f.authorized, [true, same]);
+    const { sessions, restoreChat } = await import("../src/chat.ts");
+    const savedChats = await sessions(f.ws, AbortSignal.timeout(5000));
+    assert.equal(savedChats.length, 1);
+    const [session] = savedChats;
     assert.ok(session);
+    const chat = await restoreChat(f.ws, session.id, AbortSignal.timeout(5000));
+    assert.deepEqual(chat.unanswered, []);
+    assert.deepEqual(
+      chat.turns.map((turn) => turn.query),
+      ["합성 질문 A"],
+    );
     const data = await readFile(session.path, "utf8");
     const roles = data
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line))
       .flatMap((e) => (e.type === "message" ? [e.message.role] : []));
-    assert.deepEqual(roles, same ? ["user", "assistant"] : ["user"]);
+    assert.deepEqual(roles, same ? ["user", "assistant"] : ["user", "user", "assistant"]);
   });
+
+test("A remembered model without credentials offers sign-in; cancelling masked input keeps the draft", async (t) => {
+  const f = await provider(t);
+  await unlink(join(f.env.SENPI_CODING_AGENT_DIR, "auth.json"));
+  const config = join(f.ws.home, "config.yaml");
+  await writeFile(config, `${await readFile(config, "utf8")}\nmodel: fixture/fixture\n`);
+  const term = await launch(t, f, []);
+  await term.see(/Type your message/);
+  term.send("Missing key\r");
+  const panel = await term.see(/Sign in to fixture[\s\S]*Not now/);
+  assert.doesNotMatch(panel, /ata login|Filter/);
+  term.send("\r");
+  await term.see(/Hidden input/);
+  term.send("\x1b");
+  await term.see(/│ › Missing key/);
+  assert.equal(f.requests.length, 0);
+  await term.close();
+  const print = await launch(t, f, ["-p", "Missing key"]);
+  assert.notEqual((await print.pty.waitExit()).exitCode, 0);
+  assert.match(print.bytes(), /login/);
+  assert.doesNotMatch(print.bytes(), /Not now|Hidden input/);
+  assert.equal(f.requests.length, 0);
+});
+
+test("A replaced models.json key resolves a refusal without signing in", async (t) => {
+  const f = await provider(t);
+  const dir = f.env.SENPI_CODING_AGENT_DIR;
+  await writeFile(join(dir, "auth.json"), "{}");
+  const path = join(dir, "models.json");
+  const models = JSON.parse(await readFile(path, "utf8"));
+  models.providers.fixture.apiKey = "expired-key";
+  await writeFile(path, JSON.stringify(models));
+  const term = await launch(t, f, ["--model", "fixture/fixture"]);
+  await term.see(/Type your message/);
+  f.behavior.mode = "expired";
+  term.send("Key question\r");
+  await term.see(/Not now/);
+  term.send("\x1b");
+  await term.see(/│ › Key question/);
+  models.providers.fixture.apiKey = f.secret;
+  await writeFile(path, JSON.stringify(models));
+  f.behavior.mode = "answer";
+  f.behavior.answer = "Key accepted";
+  term.send("\r");
+  await term.see(/Key accepted/);
+  assert.deepEqual(f.authorized, [false, true]);
+  await term.close();
+});
 
 test("One masked login in a PTY authenticates two later turns in a fresh terminal", async (t) => {
   const f = await provider(t);

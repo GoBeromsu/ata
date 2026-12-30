@@ -17,9 +17,24 @@ import {
 } from "@earendil-works/pi-tui";
 import wordWrap from "wrap-ansi";
 import { type AuditItem, watchAudit } from "../audit.ts";
-import { AdmissionFailure, DraftRequired, ModelUnavailable } from "../auth.ts";
+import {
+  AdmissionFailure,
+  AuthenticationFailed,
+  DraftRequired,
+  ModelUnavailable,
+  type Refusal,
+  restartedKey,
+} from "../auth.ts";
 import { capture, textSource } from "../capture.ts";
-import type { Chat } from "../chat.ts";
+import {
+  activePending,
+  type Chat,
+  hasProtectedContent,
+  needsRecovery,
+  normalizeQuestion,
+  type PendingTurn,
+  pendingTurn,
+} from "../chat.ts";
 import { failure, openKnowledge, openSearch, searchMode } from "../commands.ts";
 import {
   conversationOnly,
@@ -35,7 +50,7 @@ import { capturePolicy } from "../policy.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "../profile.ts";
 import { explain, redact, statIfPresent, UserError } from "../safety.ts";
 import { allowed } from "../scope.ts";
-import type { Effort, Exchange } from "../senpi.ts";
+import type { Effort } from "../senpi.ts";
 import type { Answer, Job } from "../tasks.ts";
 import { passage, readNote } from "../vault.ts";
 import { type Panel, prompt, signIn } from "./choose.ts";
@@ -73,6 +88,45 @@ type Options = Location & {
   project?: string | boolean;
 };
 const box = (render: (w: number) => string[]): Component => ({ render, invalidate() {} });
+
+type Recovery = {
+  readonly question: string;
+  readonly pending?: PendingTurn;
+  readonly refused?: Refusal;
+};
+type Send = {
+  readonly resumeId?: string;
+  readonly recovery?: Recovery;
+  readonly automatic?: boolean;
+  readonly confirmed?: boolean;
+};
+
+function recoveryAction(
+  error: DraftRequired | AuthenticationFailed,
+  send: Send,
+  protectedChat: boolean,
+) {
+  if (send.automatic) return "notice";
+  if (error instanceof AuthenticationFailed) return error.refusal?.signedIn ? "notice" : "login";
+  if (!(error instanceof AdmissionFailure)) return send.resumeId && !protectedChat ? "fresh" : "notice";
+  switch (error.code) {
+    case "multiple_slots":
+    case "account_unavailable":
+    case "pin_changed":
+    case "sign_in_required":
+      return "login";
+    case "account_changed_before_refresh":
+    case "account_changed_after_refresh":
+      return protectedChat ? "changed" : "fresh";
+    case "account_unverified":
+      return protectedChat ? "confirm" : "fresh";
+    case "auth_busy":
+    case "auth_failed":
+      return "notice";
+    default:
+      return error.code satisfies never;
+  }
+}
 function view(answer: Answer, t: Translate): Page {
   const { job, items, source, summary, notices } = answer;
   const research = job.mode === "research";
@@ -173,7 +227,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
   }
   type Room = {
     chat: Chat;
-    background?: Exchange[];
+    background?: Chat["turns"];
+    parent?: Pick<Chat, "binding" | "id">;
+    sideRefusals?: Map<string, Recovery>;
+    deferred?: () => void;
     draft?: string;
     stream?: string;
     progress?: string;
@@ -348,7 +405,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
         p = color;
       const wrap = (lines: string[]) => lines.map((line) => spaces(x) + clipped(line, w));
       if (panel || notice) {
-        const rows = notice ? wrapTextWithAnsi(notice, w).map((s) => p.ink(s)) : [];
+        const text = visibleWidth(notice) > w ? notice.replace("  ·  ", "\n") : notice;
+        const rows = text ? wrapTextWithAnsi(text, w).map((s) => p.ink(s)) : [];
         if (loginLink)
           rows.push(
             p.warm(
@@ -406,7 +464,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
           ? [t("Tab 완성   Esc 닫기", "Tab complete   Esc close"), "Tab  Esc", "Esc"]
           : room === side
             ? [thread.stop ? "BTW  ·  main working" : "BTW  ·  Esc return", "BTW  Esc", "BTW"]
-            : undefined;
+            : side?.deferred
+              ? [t("BTW · Ctrl+_ 로 돌아가기", "BTW · Ctrl+_ to return"), "BTW"]
+              : undefined;
       const folder = [projectName(), ws && basename(ws.vault).normalize("NFC")]
         .flatMap((name) => (name ? [redact(name).replace(/\s+/g, " ")] : []))
         .join(" · ");
@@ -531,8 +591,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
         if (room.editor.isShowingAutocomplete()) {
           room.editor.handleInput(data);
           room.editor.setText("");
-        } else if (room.editor.getText()) room.editor.setText("");
-        else if (room === side) return changeRoom(thread);
+        } else if (room.editor.getText()) {
+          room.editor.setText("");
+        } else if (room === side) return changeRoom(thread);
         else if (room.notice) room.notice = "";
         else if (message) message = "";
         else if (!page && room.expanded) return details();
@@ -559,8 +620,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     },
   };
 
-  function reset(chat: Chat = { turns: [] }) {
-    thread = { chat, editor: makeEditor() };
+  function reset(chat: Chat = { turns: [] }, editor = makeEditor()) {
+    thread = { chat, editor };
     side = undefined;
     room = thread;
     unsent = "";
@@ -710,10 +771,155 @@ export async function terminal(options: Options, signal: AbortSignal) {
     };
   }
 
-  function talk(question: string, target = room, resumeId?: string) {
+  function restoreText(target: Room, text: string) {
+    if (target.editor.getText()) {
+      target.editor.addToHistory(text);
+      return false;
+    }
+    target.editor.setText(text);
+    return true;
+  }
+
+  function recoveryFor(target: Room, question: string): Recovery | undefined {
+    const pending = activePending(target.chat).findLast(
+      (row) => row.query === question && needsRecovery(row),
+    );
+    return pending
+      ? { question, pending, refused: pending.refused }
+      : target.sideRefusals?.get(question);
+  }
+
+  function resumeQuestion(target: Room, recovery: Recovery, confirmed = false) {
+    const { pending, question } = recovery;
+    const resumeId =
+      !(restartedKey(recovery.refused) && !hasProtectedContent(target.chat, target.background)) &&
+      pending?.denied &&
+      pending.attempt === 1 &&
+      pending.binding?.account &&
+      pending.model === scope.config.model
+        ? pending.id
+        : undefined;
+    talk(question, target, { recovery, resumeId, confirmed });
+  }
+
+  function dispatchRecovery() {
+    if (busy || exiting || room.stop) return;
+    const action = room.deferred;
+    room.deferred = undefined;
+    action?.();
+  }
+
+  function recover(
+    target: Room,
+    error: DraftRequired | AuthenticationFailed,
+    send: Send & { failedId?: string },
+  ) {
+    const question = target.draft;
+    if (!question) return;
+    const pending = send.failedId ? pendingTurn(target.chat, send.failedId) : undefined;
+    const refused =
+      error instanceof AuthenticationFailed
+        ? error.refusal
+        : (send.recovery?.refused ?? pending?.refused);
+    const recovery = { question, pending, refused };
+    const action = recoveryAction(error, send, hasProtectedContent(target.chat, target.background));
+    const provider = scope.config.model?.split("/")[0];
+    const reason =
+      error instanceof AuthenticationFailed
+        ? t(
+            !error.denied
+              ? "로그인이 필요합니다."
+              : refused?.signedIn
+                ? "다시 거부되었습니다. 다른 계정으로 로그인하세요."
+                : "인증이 만료되었습니다 (401).",
+            error.denied ? error.reason : "Sign-in required.",
+          )
+        : error instanceof AdmissionFailure
+          ? t(
+              {
+                sign_in_required: "다시 로그인한 뒤 보내세요.",
+                multiple_slots: "계정이 여러 개입니다. 다시 로그인해 계정을 선택하세요.",
+                pin_changed: "고정한 계정이 없습니다. 다시 로그인해 계정을 선택하세요.",
+                account_unavailable: "선택한 계정을 사용할 수 없습니다.",
+                account_changed_before_refresh: "계정이 바뀌어 이 대화를 보내지 않았습니다.",
+                account_changed_after_refresh: "인증 갱신 중 계정이 바뀌어 이 대화를 보내지 않았습니다.",
+                account_unverified: "이 대화의 계정을 확인할 수 없습니다.",
+                auth_busy: "인증 저장소가 사용 중입니다. 잠시 후 다시 보내세요.",
+                auth_failed: "인증 저장소를 확인할 수 없습니다.",
+              }[error.code],
+              error.message,
+            )
+          : t("계정을 확인할 수 없습니다.", error.message);
+    target.notice = reason;
+    target.sideRefusals?.set(question, recovery);
+    const restored = restoreText(target, question);
+    if (action === "notice") return;
+    target.deferred = () => {
+      if (action === "fresh") {
+        if (!restored) return;
+        target.editor.setText("");
+        return talk(question, target, { recovery, automatic: true });
+      }
+      run({
+        waits: true,
+        async task(s) {
+          let label = provider;
+          if (action === "login") {
+            const { loginOptions } = await import("../senpi.ts");
+            label =
+              (await loginOptions(s)).find((option) => option.provider === provider)?.label || provider;
+          }
+          const choices =
+            action === "login"
+              ? [
+                  { value: "login", label: t(`${label} 로그인`, `Sign in to ${label}`) },
+                  { value: "keep", label: t("나중에", "Not now") },
+                ]
+              : [
+                  action === "confirm"
+                    ? { value: "keep", label: t("초안 유지", "Keep the draft") }
+                    : { value: "keep", label: t("이 대화 유지", "Keep this chat") },
+                  { value: "new", label: t("새 대화에서 보내기", "Send in a new chat") },
+                  ...(action === "confirm"
+                    ? [{ value: "continue", label: t("이 대화 계속하기", "Continue this chat") }]
+                    : []),
+                ];
+          const title =
+            action === "confirm"
+              ? `${reason} ${t("계속하면 이 대화의 이전 메시지도 현재 계정으로 전송합니다.", "Continuing sends earlier messages in this chat to the current account.")}`
+              : reason;
+          const { value } = await choose({ title, choices, fixed: true }, s);
+          s.throwIfAborted();
+          if (value === "keep") return;
+          if (value === "login") {
+            target.deferred = () => run(`/login ${provider}`);
+            return;
+          }
+          if (value === "new" && thread.stop) {
+            thread.stop.abort();
+            await thread.done;
+            s.throwIfAborted();
+          }
+          target.deferred = () => {
+            if (restored) target.editor.setText("");
+            if (value === "continue") return resumeQuestion(target, recovery, true);
+            // The stopped reply may already have returned its queue to editor history.
+            const editing = target === side ? target.editor.getText() : "";
+            reset({ turns: [] }, thread.editor);
+            if (editing) restoreText(room, editing);
+            talk(question, room, { recovery, automatic: true });
+          };
+        },
+      });
+    };
+  }
+
+  function talk(input: string, target = room, send: Send = {}) {
+    const question = normalizeQuestion(input);
+    const { resumeId, recovery } = send;
     if (target.stop) {
       if (target.queued) {
-        room.editor.setText(question);
+        restoreText(target, question);
         message = t("이미 대기 중인 메시지가 있습니다.", "One message is already queued.");
         return;
       }
@@ -735,6 +941,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
         ],
       });
     }
+    if (!resumeId && !recovery) {
+      const match = recoveryFor(target, question);
+      if (match) return resumeQuestion(target, match);
+    }
     if (room === target) home();
     retry = undefined;
     target.stream = "";
@@ -748,10 +958,23 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const timer = setInterval(refresh, process.env.ATA_REDUCED_MOTION === "1" ? 1000 : 160);
     const s = AbortSignal.any([controller.signal, signal]);
     let ok = false;
+    let failedId: string | undefined;
     target.done = import("../chat.ts")
       .then(async ({ converse }) => {
+        const prior = recovery?.pending;
         await converse(scope, target.chat, question, {
+          onFailedTurn(id) {
+            failedId = id;
+          },
           resumeId,
+          recovery: recovery ? true : undefined,
+          refused: recovery?.refused,
+          confirmed: send.confirmed,
+          supersedes:
+            !resumeId && prior && target.chat.unanswered?.includes(prior)
+              ? [prior.id, ...(prior.supersedes ?? [])]
+              : undefined,
+          parent: target.parent,
           signal: s,
           thinking,
           background: target.background,
@@ -768,23 +991,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
               navigate({ title: question, items, caption: t("원문 발췌", "Source excerpts") });
           },
         });
+        target.sideRefusals?.delete(question);
         ok = true;
       })
       .catch((error) => {
-        if (error instanceof DraftRequired && target === thread && room === thread && !exiting) {
-          const editing = target.editor.getText();
-          reset();
-          if (editing) room.editor.addToHistory(editing);
-          if (target.queued) room.editor.addToHistory(target.queued);
-          room.editor.setText(question);
-          message = t(
-            "전송하지 않았습니다. Senpi 계정을 확인한 뒤 새 대화에서 질문을 보내세요.",
-            "Not sent. Check the selected account in Senpi, then send this draft in a new chat.",
-          );
-          if (error instanceof AdmissionFailure)
-            message = `${t("전송하지 않았습니다.", "Not sent.")} [${error.code}] ${error.message}`;
-          return;
-        }
+        if (exiting) return;
+        if (error instanceof DraftRequired || error instanceof AuthenticationFailed)
+          return recover(target, error, { ...send, failedId });
         const stopped = error instanceof Error && error.name === "AbortError";
         const timeout = error instanceof Error && error.name === "TimeoutError";
         target.notice = stopped
@@ -797,11 +1010,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
                   "Unverified citation. Showing sources only.",
                 )
               : explain(error);
-        const pending = target.chat.unanswered?.at(-1);
-        if (error instanceof ModelUnavailable) {
-          if (!target.editor.getText()) target.editor.setText(question);
-          else target.editor.addToHistory(question);
-        } else if (pending && !resumeId) target.notice += ` · /resume turn ${pending.id}`;
+        if (error instanceof ModelUnavailable || send.automatic) restoreText(target, question);
+        else if (failedId && !resumeId) target.notice += ` · /resume turn ${failedId}`;
       })
       .finally(() => {
         clearInterval(timer);
@@ -813,9 +1023,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
         target.queued = undefined;
         if (!exiting && next) {
           if (ok) talk(next, target);
-          else if (!target.editor.getText()) target.editor.setText(next);
-          else target.editor.addToHistory(next);
+          else restoreText(target, next);
         }
+        if (target === room) dispatchRecovery();
         if (!exiting) refresh();
       });
     refresh();
@@ -824,6 +1034,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   function changeRoom(next: Room) {
     room = next;
     home();
+    dispatchRecovery();
   }
   function asideChat(question?: string) {
     if (!scope.config.model) {
@@ -834,14 +1045,20 @@ export async function terminal(options: Options, signal: AbortSignal) {
       changeRoom(thread);
       return;
     }
-    if (!side || (room === thread && question !== undefined && !side.stop))
+    if (room === thread && question && side?.deferred) {
+      thread.editor.setText(`/btw ${question}`);
+      return changeRoom(side);
+    }
+    if (!side || (room === thread && question && !side.stop))
       side = {
         chat: { turns: [] },
         background: thread.chat.turns.slice(),
+        sideRefusals: new Map(),
+        parent: { id: thread.chat.id, binding: thread.chat.binding },
         editor: side?.editor ?? makeEditor(true),
       };
     if (room !== side) changeRoom(side);
-    if (question) talk(question);
+    if (question && !busy) talk(question);
   }
 
   async function chooseModel(s: AbortSignal, query = "", provider?: string) {
@@ -958,11 +1175,19 @@ export async function terminal(options: Options, signal: AbortSignal) {
     );
     s.throwIfAborted();
     await chooseModel(s, "", provider);
+    const pending = room.chat.pending ? pendingTurn(room.chat) : undefined;
     if (
-      thread.chat.pending &&
-      scope.config.model === thread.chat.model &&
-      !thread.chat.unanswered?.some((row) => row.failureCode === "model_not_found")
-    )
+      !room.editor.getText() &&
+      pending &&
+      pending.model === scope.config.model &&
+      pending.failureCode !== "model_not_found"
+    ) {
+      room.editor.setText(pending.query);
+    }
+    if (recoveryFor(room, normalizeQuestion(room.editor.getText()))) {
+      room.notice = "";
+      message = t("Enter로 보내세요.", "Press Enter to send");
+    } else if (pending)
       message = t("질문을 보내려면 /resume", "Use /resume to retry the pending question.");
   }
   async function openSession(s: AbortSignal, which: boolean | string = true) {
@@ -1003,6 +1228,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
       thinking = scope.config.model === chat.model ? chat.turns.at(-1)?.thinking : undefined;
     }
     reset(chat);
+    if (chat.pending && !options.local) {
+      const pending = pendingTurn(chat);
+      if (needsRecovery(pending)) {
+        room.editor.setText(pending.query);
+      }
+    }
     if (!scope.config.model)
       message = t(
         "대화를 계속하려면 /model 에서 모델을 고르세요.",
@@ -1209,7 +1440,6 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (cmd === "sessions" || cmd === "session") return openSession(s, arg || true);
     if (cmd === "resume" && ((!arg && !retry) || /^turn(?:\s|$)/.test(arg))) {
       if (thread.chat.pending || arg) {
-        const { pendingTurn } = await import("../chat.ts");
         if (arg && !/^turn\s+\S+$/.test(arg)) throw new UserError("Use /resume turn <id>.");
         const pending = pendingTurn(thread.chat, arg ? arg.split(/\s+/)[1] : undefined);
         if (
@@ -1220,7 +1450,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
             pending.model !== scope.config.model)
         )
           throw new UserError("Select the original model with /model before retrying.");
-        return talk(pending.query, thread, pending.id);
+        if (needsRecovery(pending))
+          return resumeQuestion(thread, { question: pending.query, pending, refused: pending.refused });
+        return talk(pending.query, thread, { resumeId: pending.id });
       }
       return openSession(s);
     }
@@ -1376,8 +1608,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
       t("알 수 없는 명령입니다. /help 로 목록을 확인하세요.", "Unknown command. Try /help."),
     );
   }
-  function run(text: string, restore?: string | boolean, raw = text) {
+  function run(
+    command: string | { waits: boolean; task(s: AbortSignal): Promise<void> },
+    restore?: string | boolean,
+    raw?: string,
+  ) {
     if (busy || exiting) return;
+    const text = typeof command === "string" ? command : "";
     if (text && !answers && !/^\/(aside|login|note|edit|remember|init|approve)\b/i.test(text.trim()))
       room.editor.addToHistory(redact(text));
     message = "";
@@ -1387,6 +1624,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const timer = setInterval(refresh, process.env.ATA_REDUCED_MOTION === "1" ? 1000 : 125);
     // A command that stops for the person's answer is not held to the limit of one request.
     const waits =
+      (typeof command !== "string" && command.waits) ||
       /^\/(?:login|model|project|save|edit|restore|drafts)\b/i.test(text.trim()) ||
       (!!page?.select && /^\d{1,2}$/.test(text.trim()));
     const request = AbortSignal.any([
@@ -1394,7 +1632,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
       busy.signal,
       AbortSignal.timeout((waits ? 600 : scope.config.limits.seconds) * 1000),
     ]);
-    current = (restore !== undefined ? openSession(request, restore) : submit(text, request, raw))
+    current = (
+      typeof command !== "string"
+        ? command.task(request)
+        : restore !== undefined
+          ? openSession(request, restore)
+          : submit(text, request, raw)
+    )
       .catch((error) => {
         // Held and partial results are failures and get their own page, never a saved message.
         const refusal = failure(error);
@@ -1423,6 +1667,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         pendingQuestion = "";
         busy = undefined;
         current = undefined;
+        dispatchRecovery();
         if (!exiting) refresh();
       });
   }

@@ -19,7 +19,7 @@ A question asked in any folder, in the terminal or with `ata -p`, can send relev
 
 Alternatively, install with `bun add --global --ignore-scripts https://github.com/GoBeromsu/ata/releases/latest/download/ata.tgz`. Node is still required to run the CLI. Updates require both commands on PATH pointing to the same global npm installation or standard `~/.bun` installation. Remove competing installations before updating.
 
-For local browser sign-in, ata opens the authorization URL and keeps a manual link available. On SSH, use the manual link. If access expires, sign in again and use `/resume` to retry the pending question. Signing in alone does not send it. If ata cannot confirm the same account, review the restored text before starting a new conversation.
+If access expires, choose **Sign in** or **Not now**. For browser sign-in, ata opens the page only after you choose to sign in. On SSH, use the manual link. Your question stays in the editor. Signing in sends nothing: press **Enter** to send it. Your first question stays in the same conversation even if you sign in with a different account. If the conversation already has history, you can keep it or send just the question in a new chat. If ata cannot verify the account, **Keep the draft** is selected by default. **Continue this chat** shares the history for that message only.
 
 ## In a conversation
 

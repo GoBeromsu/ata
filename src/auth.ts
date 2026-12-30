@@ -19,9 +19,19 @@ export class DraftRequired extends UserError {
     super(message);
   }
 }
-export class AuthenticationFailed extends UserError {}
+export class AuthenticationFailed extends UserError {
+  readonly denied: boolean;
+  readonly reason: string;
+  refusal?: Refusal;
+  constructor(reason: string, denied = true, message = reason) {
+    super(message);
+    this.reason = reason;
+    this.denied = denied;
+  }
+}
 export class ModelUnavailable extends UserError {}
 export type AdmissionFailureCode =
+  | "sign_in_required"
   | "auth_busy"
   | "auth_failed"
   | "multiple_slots"
@@ -32,17 +42,15 @@ export type AdmissionFailureCode =
   | "account_changed_after_refresh";
 
 const admissionMessages: Record<AdmissionFailureCode, string> = {
+  sign_in_required: "Sign in again before sending this question.",
   auth_busy: "The credential store is busy. Retry after the other sign-in finishes.",
   auth_failed: "The credential store could not be verified. Check Senpi sign-in and retry.",
-  multiple_slots: "Multiple accounts are saved. Pin the intended account in Senpi before sending.",
-  pin_changed: "The pinned account is missing. Verify the pin in Senpi before sending.",
+  multiple_slots: "Multiple accounts are saved. Sign in again to choose an account.",
+  pin_changed: "The pinned account is missing. Sign in again to choose an account.",
   account_unavailable: "The selected account is unavailable. Sign in again before sending.",
-  account_unverified:
-    "Cannot verify the same account for this conversation. Start /new to send without its history.",
-  account_changed_before_refresh:
-    "The selected account changed before refresh. Verify the account in Senpi before sending.",
-  account_changed_after_refresh:
-    "The selected account changed during refresh. Verify the account in Senpi before sending.",
+  account_unverified: "Cannot confirm the account for this conversation.",
+  account_changed_before_refresh: "The selected account changed before refresh. This chat was not sent.",
+  account_changed_after_refresh: "The selected account changed during refresh. This chat was not sent.",
 };
 
 export class AdmissionFailure extends DraftRequired {
@@ -93,25 +101,29 @@ export function providerFailure(
     /401|unauthori[sz]ed|authentication|invalid.grant|invalid.api.key|reauthoriz|refresh.token/i.test(
       detail,
     )
-  )
+  ) {
+    if (retry) return new AuthenticationFailed("Access still denied. Sign in with another account.");
+    const reason = /invalid.grant|reauthoriz|refresh.token/i.test(detail)
+      ? "Refresh refused (401)"
+      : "Access denied (401)";
     return new AuthenticationFailed(
-      retry
-        ? "Access still denied. Check the selected account and pin in Senpi before sending again."
-        : `${prefix}${/invalid.grant|reauthoriz|refresh.token/i.test(detail) ? "Refresh refused" : "Access denied"} (401). Use ata login ${provider} or /login, then /resume.`,
+      reason,
+      true,
+      `${prefix}${reason}. Use ata login ${provider} or /login, then send again.`,
     );
+  }
   return new UserError(`${prefix}Check provider availability and model settings.`);
 }
 
 // Exact API key continuity is only provable in this process. Never persist a key or
 // a reusable key fingerprint. A new process can still verify an unchanged login ID.
 const processSalt = randomUUID();
-const signIns = new Map<string, string>();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const accountSchema = z.strictObject({
   version: z.literal(1),
   accounts: z.record(
     z.string().regex(/^[a-f0-9]{64}:[a-z0-9_-]{1,64}$/),
-    z.strictObject({ slot: digest, pin: digest.optional() }),
+    z.strictObject({ slot: digest, pin: digest.optional(), signIn: z.string().uuid() }),
   ),
 });
 
@@ -149,13 +161,12 @@ export async function saveAccount(
 ) {
   if (!rt.authStorage) throw new AdmissionFailure("auth_failed");
   const { key, pinHash } = accountScope(rt.authStorage, login.provider);
-  signIns.set(key, randomUUID());
   if (!login.slot) return;
   const slot = hash(login.slot);
   const path = join(await directory(home), "accounts.json");
   await exclusive(path, async () => {
     const accounts = await readAccount(path, true);
-    accounts[key] = { slot, pin: pinHash };
+    accounts[key] = { slot, pin: pinHash, signIn: randomUUID() };
     await replaceOwned(path, JSON.stringify({ version: 1, accounts }));
   });
 }
@@ -173,7 +184,18 @@ export type Binding = {
   readonly process?: string;
   readonly generation?: string;
 };
+export type Refusal = {
+  readonly binding: Binding;
+  readonly sessionId: string;
+  readonly signedIn: boolean;
+  readonly key?: boolean;
+};
+export function restartedKey(refused?: Refusal) {
+  return !!refused && (refused.key || refused.binding.ambient) && refused.binding.process !== processId;
+}
 export type Admission = {
+  refused?: Refusal;
+  observe?: (binding: Binding, key: boolean) => void;
   backgroundSessionId?: string;
   expected?: Binding;
   conversation?: Binding;
@@ -288,7 +310,7 @@ export async function admit(
   const first = slots[0];
   const sameKey = first?.key && slots.every((s) => s.key === first.key && !s.env);
   const slot = preferred ?? (pin ? slots.find((s) => s.name === pin) : first);
-  const recent = signIns.get(key);
+  const recent = saved?.signIn;
   if (!preferred && slots.length > 1 && !pin && !sameKey) throw new AdmissionFailure("multiple_slots");
   if (pin && !slot) throw new AdmissionFailure("pin_changed");
   if (slot?.signedOut) throw new AdmissionFailure("account_unavailable");
@@ -352,14 +374,24 @@ export async function admit(
   // parent session by confirming a side question.
   const comparison = source === scope ? binding : { ...binding, ...identify(resolved, source) };
   checkContinuity(admission, comparison, credential?.type === "oauth");
-  const prior = admission.expected;
-  if (
-    admission.resume &&
-    admission.denied &&
-    !(recent && recent !== prior?.stamp) &&
-    !(binding.login && prior?.login && binding.login !== prior.login)
-  )
-    throw new UserError("Sign in to the same account with /login before using /resume.");
+  const refused = admission.refused;
+  const prior =
+    refused?.binding ?? (admission.resume && admission.denied ? admission.expected : undefined);
+  if (prior && !(recent && recent !== prior.stamp)) {
+    // Only the original process can compare key hashes. After restart allow one
+    // attempt; a refusal records the current process. Continuity was checked above.
+    const candidate = refused ? identify(resolved, `${refused.sessionId}:${provider}:`) : identity;
+    const changed =
+      (resolved?.type === "api_key" && prior.process !== processId) ||
+      candidate.account !== prior.account;
+    if (
+      !changed &&
+      binding.slot === prior.slot &&
+      !(candidate.login && prior.login && candidate.login !== prior.login)
+    )
+      throw new AdmissionFailure("sign_in_required");
+  }
+  admission.observe?.(binding, resolved?.type === "api_key");
   if (!generation) admission.accept?.(binding);
   if (!resolved) return;
   if (credential?.type === "oauth") {

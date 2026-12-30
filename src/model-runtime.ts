@@ -10,7 +10,14 @@ import {
   SettingsManager,
   type ToolDefinition,
 } from "@code-yeongyu/senpi";
-import { type Admission, admit, modelRejected, providerFailure, saveAccount } from "./auth.ts";
+import {
+  type Admission,
+  AuthenticationFailed,
+  admit,
+  modelRejected,
+  providerFailure,
+  saveAccount,
+} from "./auth.ts";
 import type { Workspace } from "./config.ts";
 import {
   authorized,
@@ -311,7 +318,10 @@ export async function respondCore(
     const model = rt.getModel(provider, modelId);
     if (!model) throw new UserError("Unknown model. Check ata models or your Senpi models.json.");
     if (!(await rt.getAvailable(provider, { signal })).some((m) => m.id === modelId))
-      throw new UserError(`Sign in first with ata login ${provider} or configure this Senpi provider.`);
+      throw new AuthenticationFailed(
+        `Sign in first with ata login ${provider} or configure this Senpi provider.`,
+        false,
+      );
     let customTools: ToolDefinition[];
     try {
       customTools = await registerTools(stop);

@@ -70,6 +70,7 @@ test("A side question sees a stable transcript, has no tools and never joins the
   f.behavior.answer = "MAIN_ANSWER";
   await converse(f.ws, main, "MAIN_INPUT", turn());
   const background = context(main.turns);
+  const parent = { id: main.id, binding: main.binding };
   const started = Promise.withResolvers<void>();
   f.behavior.onStart = started.resolve;
   const stop = new AbortController();
@@ -79,11 +80,11 @@ test("A side question sees a stable transcript, has no tools and never joins the
   await Promise.race([started.promise, pending]);
   f.behavior.mode = "answer";
   f.behavior.answer = "SIDE_REPLY";
-  await converse(f.ws, side, "SIDE_INPUT", { ...turn(), background });
+  await converse(f.ws, side, "SIDE_INPUT", { ...turn(), background, parent });
   assert.equal(f.requests[2]?.tools?.length ?? 0, 0);
   assert.match(JSON.stringify(f.requests[2]), /MAIN_ANSWER/);
   assert.doesNotMatch(JSON.stringify(f.requests[2]), /ACTIVE_INPUT/);
-  await converse(f.ws, side, "follow up", { ...turn(), background });
+  await converse(f.ws, side, "follow up", { ...turn(), background, parent });
   assert.match(JSON.stringify(f.requests[3]), /SIDE_REPLY/);
   stop.abort();
   await cancelled;
@@ -131,7 +132,11 @@ test("Only the cited passage carries into the next live turn. Private threads an
   f.behavior.answer = "The first interval was short [1].";
   await converse(f.ws, chat, "Find the retrieval experiment", turn());
   f.behavior.answer = "A separate discussion";
-  await converse(f.ws, { turns: [] }, "Off the record", { ...turn(), background: chat.turns });
+  await converse(f.ws, { turns: [] }, "Off the record", {
+    ...turn(),
+    background: chat.turns,
+    parent: { id: chat.id, binding: chat.binding },
+  });
   assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE|Nearby paragraph/);
   f.behavior.answer = "They used spaced intervals [1].";
   const answer = await converse(f.ws, chat, "How did they space it?", turn());

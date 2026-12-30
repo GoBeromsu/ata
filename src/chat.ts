@@ -9,6 +9,8 @@ import {
   type Binding,
   DraftRequired,
   ModelUnavailable,
+  type Refusal,
+  restartedKey,
 } from "./auth.ts";
 import type { Workspace } from "./config.ts";
 import { authorized, currentScope, type Omissions, type Origin } from "./context.ts";
@@ -43,6 +45,9 @@ export type PendingTurn = {
   attempt: number;
   binding?: Binding;
   denied?: boolean;
+  refused?: Refusal;
+  recovery?: boolean;
+  supersedes?: string[];
   failureCode?: AdmissionFailureCode | "model_not_found";
   cancelled?: boolean;
   revision?: string;
@@ -61,6 +66,11 @@ export type Chat = {
   binding?: Binding;
 };
 type Hooks = {
+  recovery?: boolean;
+  onFailedTurn?: (id: string) => void;
+  refused?: Refusal;
+  supersedes?: string[];
+  parent?: Pick<Chat, "id" | "binding">;
   confirmed?: boolean;
   resumeId?: string;
   signal: AbortSignal;
@@ -75,10 +85,25 @@ export function hasProtectedContent(chat: Chat, background?: readonly Exchange[]
   return !!(chat.turns.length || chat.restricted || background?.length);
 }
 
+export function needsRecovery(row: PendingTurn) {
+  return (
+    !row.cancelled &&
+    row.failureCode !== "model_not_found" &&
+    !!(row.recovery || row.refused || row.failureCode)
+  );
+}
+
 const dir = (ws: Workspace) => join(ws.state, "conversations");
 
+export function activePending(chat: Chat) {
+  const hidden = new Set(chat.unanswered?.flatMap((row) => row.supersedes ?? []));
+  return chat.unanswered?.filter((row) => !hidden.has(row.id)) ?? [];
+}
+
 function defaultPending(chat: Chat) {
-  return chat.unanswered?.find((row) => !row.cancelled || !chat.turns.some((turn) => turn.at > row.at));
+  return activePending(chat).find(
+    (row) => !row.cancelled || !chat.turns.some((turn) => turn.at > row.at),
+  );
 }
 
 function syncPending(chat: Chat) {
@@ -86,7 +111,7 @@ function syncPending(chat: Chat) {
 }
 
 export function pendingTurn(chat: Chat, id?: string) {
-  const pending = id === undefined ? defaultPending(chat) : chat.unanswered?.find((p) => p.id === id);
+  const pending = id === undefined ? defaultPending(chat) : activePending(chat).find((p) => p.id === id);
   if (!pending) throw new UserError("Choose an unanswered turn in this conversation.");
   return pending;
 }
@@ -114,6 +139,11 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
       chat.model = entry.data;
     if (entry.type === "custom" && entry.customType === "ata-references")
       details = entry.data as Details;
+    if (entry.type === "custom" && entry.customType === "ata-superseded" && Array.isArray(entry.data)) {
+      const ids = new Set(entry.data);
+      for (const row of unanswered.slice())
+        if (ids.has(row.id)) unanswered.splice(unanswered.indexOf(row), 1);
+    }
     if (entry.type === "custom" && entry.customType === "ata-attempt") {
       const data = entry.data as Omit<PendingTurn, "query" | "at">;
       const row = unanswered.find((p) => p.id === data?.id);
@@ -123,6 +153,9 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
         row.thinking = data.thinking;
         row.binding = data.binding;
         row.denied = data.denied;
+        row.refused = data.refused;
+        row.recovery = data.recovery;
+        row.supersedes = data.supersedes;
         row.failureCode = data.failureCode;
         row.cancelled = data.cancelled;
         row.revision = data.revision;
@@ -169,8 +202,12 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
   return chat;
 }
 
+export function normalizeQuestion(input: string) {
+  return clean(input).trim();
+}
+
 export async function converse(ws: Workspace, chat: Chat, input: string, hooks: Hooks) {
-  const query = clean(input).trim();
+  const query = normalizeQuestion(input);
   const model = ws.config.model;
   if (!query || query.length > 16000 || query !== redact(query))
     throw new UserError("Use a message without credentials, up to 16,000 characters.");
@@ -183,12 +220,17 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
   const retry =
     hooks.resumeId !== undefined
       ? pendingTurn(chat, hooks.resumeId)
-      : chat.unanswered?.findLast((p) => p.failureCode === "model_not_found" && p.query === query);
+      : hooks.supersedes
+        ? undefined
+        : chat.unanswered?.findLast((p) => p.failureCode === "model_not_found" && p.query === query);
   const replacement = retry?.failureCode === "model_not_found";
+  const refused = retry?.refused ?? hooks.refused;
   if (replacement && retry.model === model)
     throw new ModelUnavailable("Choose another model with /model before sending the draft.");
-  if (retry && (!retry.binding?.account || (!replacement && retry.attempt !== 1)))
+  if (retry && (!retry.binding?.account || (!replacement && retry.attempt !== 1))) {
+    hooks.onFailedTurn?.(retry.id);
     throw new DraftRequired();
+  }
   if (retry && retry.revision !== revision)
     throw new UserError("Permissions changed. Review the question in /new.");
   if (retry && (side || retry.query !== query || (!replacement && retry.model !== model) || !chat.file))
@@ -208,6 +250,9 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         thinking,
         binding,
         denied,
+        refused: row.refused,
+        recovery: row.recovery,
+        supersedes: row.supersedes,
         failureCode,
         cancelled,
         revision,
@@ -229,9 +274,21 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       if (!row) {
         sm.appendCustomEntry("ata-model", model);
         const id = sm.appendMessage({ role: "user", content: query, timestamp: at });
-        row = { id, query, at, model, attempt: 1, thinking: hooks.thinking, revision };
+        row = {
+          id,
+          query,
+          at,
+          model,
+          attempt: 1,
+          thinking: hooks.thinking,
+          revision,
+          supersedes: hooks.supersedes,
+          recovery: hooks.recovery,
+          refused,
+        };
         chat.unanswered ??= [];
         chat.unanswered.push(row);
+        if (row.recovery || row.supersedes?.length || refused) record();
         syncPending(chat);
       }
       chat.leaf = sm.getLeafId();
@@ -255,8 +312,12 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
     };
     const meta: Details = { sources: [], turnId: row?.id, omissions };
     const background = hasProtectedContent(chat) ? undefined : hooks.background?.at(-1);
-    const conversation = chat.binding ?? background?.binding;
+    const parent =
+      hooks.parent ?? (background && { id: background.sessionId, binding: background.binding });
+    const conversation = chat.binding ?? (background && parent?.binding);
     const sessionId = chat.id ?? previous?.sessionId ?? randomUUID();
+    let observed: Binding | undefined;
+    let key = false;
     try {
       const reply = await respond(ws, {
         mode: side ? "side" : "chat",
@@ -280,9 +341,14 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
             : (hooks.thinking ?? (same ? previous?.thinking : undefined)),
         admission: {
           resume: !!retry,
-          denied: retry?.denied,
+          denied: retry?.denied || !!refused,
+          refused,
+          observe(binding, usingKey) {
+            observed = binding;
+            key = usingKey;
+          },
           continues: hasProtectedContent(chat, hooks.background),
-          backgroundSessionId: background?.sessionId,
+          backgroundSessionId: background && parent?.id,
           confirmed: hooks.confirmed,
           expected: retry ? retry.binding : conversation,
           conversation,
@@ -328,8 +394,10 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       if (sm) {
         sm.appendCustomEntry("ata-references", meta);
         sm.appendMessage(reply);
+        const ids = new Set(row?.supersedes);
+        if (ids.size) sm.appendCustomEntry("ata-superseded", [...ids]);
         chat.leaf = sm.getLeafId();
-        chat.unanswered = chat.unanswered?.filter((p) => p.id !== row?.id);
+        chat.unanswered = chat.unanswered?.filter((p) => p.id !== row?.id && !ids.has(p.id));
       }
       const turn = { query, at, reply, ...meta, sessionId };
       chat.binding = meta.binding;
@@ -337,6 +405,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       syncPending(chat);
       return turn;
     } catch (error) {
+      if (row) hooks.onFailedTurn?.(row.id);
       if (signal.aborted) {
         if (row && signal.reason?.name === "AbortError") {
           row.cancelled = true;
@@ -344,9 +413,21 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         }
         throw signal.reason;
       }
-      if (row && error instanceof AuthenticationFailed) {
-        row.denied = true;
-        record();
+      if (error instanceof AuthenticationFailed && observed) {
+        error.refusal = {
+          binding: observed,
+          sessionId,
+          key,
+          signedIn:
+            !!refused &&
+            ((refused.signedIn && !restartedKey(refused)) ||
+              (!!observed.stamp && observed.stamp !== refused.binding.stamp)),
+        };
+        if (row) {
+          row.denied = error.denied;
+          row.refused = error.refusal;
+          record();
+        }
       }
       if (row && (error instanceof AdmissionFailure || error instanceof ModelUnavailable)) {
         if (!replacement || row.failureCode !== "model_not_found")

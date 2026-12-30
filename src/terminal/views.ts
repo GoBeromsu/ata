@@ -9,7 +9,7 @@ import wrap from "wrap-ansi";
 import { type AsideResult, asideDocs } from "../aside.ts";
 import { type AuditItem, type AuditReport, formatFindings } from "../audit.ts";
 import type { Receipt, Source } from "../capture.ts";
-import type { Chat } from "../chat.ts";
+import { activePending, type Chat, needsRecovery } from "../chat.ts";
 import type { Difference, DraftDetail, draftList, Failure, openSearch } from "../commands.ts";
 import type { ChangePreview, HistoryEntry } from "../history.ts";
 import { interview } from "../profile.ts";
@@ -457,8 +457,9 @@ export function conversation(
   if (chat.restricted)
     rows.push(`   ${p.warm(t(`권한 제외 ${chat.restricted}`, `Restricted turns: ${chat.restricted}`))}`);
   if (!draft && chat.unanswered?.length) {
-    for (const row of chat.unanswered) {
+    for (const row of activePending(chat)) {
       user(row.query);
+      if (needsRecovery(row)) continue;
       const hint =
         row.failureCode === "model_not_found"
           ? t("/model 에서 다른 모델을 선택하세요.", "Choose another model with /model.")

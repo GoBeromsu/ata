@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { watch } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { type TestContext, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { TerminalScreen, TerminalSession } from "@earendil-works/pi-pty";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { restoreChat, sessions } from "../src/chat.ts";
 import { createProject, editProject, loadProject } from "../src/commands.ts";
 import type { Workspace } from "../src/config.ts";
 import { palette } from "../src/terminal/design.ts";
@@ -893,8 +894,15 @@ test("A long preview scrolls with PgDn while the confirmation stays open", async
 });
 
 // Preload for the child process: no browser can launch, and the child exits unless that holds.
-// The synthetic sign-in only announces its address and waits.
-const withoutBrowser = (senpi: string) => `
+// The loopback fixture controls the callback; without it the manual link stays open.
+const withoutBrowser = (senpi: string, server?: { origin: string; model: string }) => `
+import { existsSync, appendFileSync } from "node:fs";
+const server = ${JSON.stringify(server)};
+const open = () => {
+  if (!server) return Promise.reject(new Error("Synthetic browser failure"));
+  appendFileSync("opened", "1");
+  return Promise.resolve({ stdout: "", stderr: "" });
+};
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
@@ -909,7 +917,7 @@ const blocked = (file, ...rest) => {
 };
 Object.defineProperty(blocked, promisify.custom, {
   value: (file, args, options) =>
-    opener(file) ? Promise.reject(new Error("Synthetic browser failure")) : run(file, args, options),
+    opener(file) ? open() : run(file, args, options),
 });
 childProcess.execFile = blocked;
 syncBuiltinESMExports();
@@ -918,9 +926,13 @@ if ((await import("node:child_process")).execFile !== blocked) process.exit(97);
 const create = ModelRuntime.create.bind(ModelRuntime);
 ModelRuntime.create = async (config) => {
   const runtime = await create(config);
+  if (server && runtime.authStorage) {
+    const reload = runtime.authStorage.reload.bind(runtime.authStorage);
+    runtime.authStorage.reload = () => existsSync("busy") ? "busy" : reload();
+  }
   await runtime.registerProvider("fixture-oauth", {
     name: "Fixture OAuth",
-    baseUrl: "http://127.0.0.1:9/v1",
+    baseUrl: server?.model ?? "http://127.0.0.1:9/v1",
     api: "openai-completions",
     authHeader: true,
     models: [
@@ -938,12 +950,15 @@ ModelRuntime.create = async (config) => {
       name: "Fixture OAuth",
       login({ onAuth, signal }) {
         onAuth({ url: "https://login.fixture.invalid/authorize?state=synthetic" });
+        if (server) return fetch(server.origin + "/callback", { signal }).then(r => r.json());
         return new Promise((_, reject) => {
           signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
         });
       },
-      async refreshToken() {
-        throw new Error("Not used");
+      async refreshToken(_, signal) {
+        const r = await fetch(server.origin + "/token", { signal });
+        if (r.status === 401) throw new Error("invalid_grant 401");
+        return r.json();
       },
       getApiKey: ({ access }) => access,
     },
@@ -951,6 +966,880 @@ ModelRuntime.create = async (config) => {
   return runtime;
 };
 `;
+
+async function recovery(t: TestContext, anonymous = false) {
+  const f = await provider(t);
+  f.behavior.answer = "Harbor ready";
+  const auth = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const grant = (name: string, hidden: boolean) => {
+    const access = crypto.randomUUID();
+    f.tokens.set(access, name);
+    return {
+      access,
+      refresh: crypto.randomUUID(),
+      expires: Date.UTC(2100, 0),
+      subject: hidden ? undefined : name,
+    };
+  };
+  const store = async (pin = "first", expired = false) => {
+    const accounts = ["first", "second"].map((name) => ({
+      ...grant(name, anonymous),
+      name,
+      source: "login",
+      ...(expired ? { expires: 1 } : {}),
+    }));
+    const entry = { ...accounts[0], type: "oauth", accounts, pinned: pin, loginId: "shared" };
+    await writeFile(auth, JSON.stringify({ "fixture-oauth": entry }));
+  };
+  await store("first", true);
+  const callbacks: import("node:http").ServerResponse[] = [];
+  const events = new Set<() => void>();
+  const refresh = Promise.withResolvers<import("node:http").ServerResponse>();
+  let hold = false;
+  let refreshes = 0;
+  const server = createServer((req, res) => {
+    if (req.url === "/callback") {
+      callbacks.push(res);
+      for (const event of events) event();
+      return;
+    }
+    refreshes++;
+    if (hold) return refresh.resolve(res);
+    res.writeHead(401).end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  f.cleanup.defer(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const preload = join(f.root, "recovery.mjs");
+  await writeFile(
+    preload,
+    withoutBrowser(import.meta.resolve("@code-yeongyu/senpi"), { origin, model: f.baseUrl }),
+  );
+  const node = ["--import", pathToFileURL(preload).href];
+  const start = (args: string[] = []) =>
+    launch(t, f, ["--model", "fixture-oauth/fixture", "--lang", "en", ...args], { node, cols: 100 });
+  const opened = join(f.root, "opened");
+  async function callback(n = 1) {
+    const waiter = Promise.withResolvers<void>();
+    const check = () => {
+      if (callbacks[n - 1]) waiter.resolve();
+    };
+    events.add(check);
+    check();
+    await bounded(waiter.promise, () => "No callback").finally(() => events.delete(check));
+    await fileState(f.root, async () => (await readFile(opened, "utf8")).length === n || undefined);
+    const response = callbacks[n - 1];
+    assert.ok(response);
+    return (name = "second", hidden = anonymous) => response.end(JSON.stringify(grant(name, hidden)));
+  }
+  function pauseRefresh() {
+    hold = true;
+    return bounded(refresh.promise, () => "Refresh never started");
+  }
+  return { ...f, store, start, callback, opened, refreshes: () => refreshes, pauseRefresh };
+}
+
+const signChoice = /→ Sign in to Fixture OAuth[\s\S]*Not now/;
+const restored = /Press Enter to send[\s\S]*│ › Harbor question/;
+const answered = /Harbor ready[\s\S]*Type your message/;
+
+for (const [form, pasted, question] of [
+  ["NFD", "하버 질문 테스트".normalize("NFD"), "하버 질문 테스트"],
+  ["zero-width space", "Harbor\u200b question", "Harbor question"],
+] as const)
+  for (const side of [false, true])
+    test(`Pasted ${form} recovers once in ${side ? "side" : "main"} chat`, async (t) => {
+      const f = await recovery(t);
+      const term = await f.start();
+      await term.see(/Type your message/);
+      if (side) {
+        term.send("\x1f");
+        await term.see(/Ask on the side/);
+      }
+      term.send(`\x1b[200~${pasted}\x1b[201~`);
+      await term.see(/│ › (?!Type your|Ask on the side)\S/);
+      term.send("\r");
+      await term.see(signChoice);
+      if (side) {
+        await term.accept("Not now");
+        await term.see(/│ › (?!Ask on the side)\S/);
+        term.send("\x1b");
+        await term.see(/Ask on the side/);
+        await term.enter(question);
+        await term.see(signChoice);
+        assert.equal(f.refreshes(), 1);
+      }
+      term.send("\r");
+      (await f.callback())("first");
+      const draft = await term.see(/(Press Enter to send|Use \/resume)[\s\S]*│ › \S/);
+      assert.equal(f.requests.length, 0);
+      term.send("\r");
+      const reply = await term.see(done(/Harbor ready/, side ? /Ask on the side/ : /Type your message/));
+      if (!side) {
+        f.behavior.answer = "Second copy";
+        await term.enter("/resume");
+        await term.see(/Resume session|Second copy/);
+      }
+      await term.close();
+      assert.equal(f.requests.length, 1);
+      assert.ok(draft.includes(`│ › ${question}`) && draft.includes("Press Enter to send"));
+      assert.equal(reply.split(question).length, 2);
+      assert.ok(JSON.stringify(f.requests[0]?.messages).includes(question));
+      const signal = AbortSignal.timeout(LIMIT);
+      const saved = await sessions(f.ws, signal);
+      assert.equal(saved.length, side ? 0 : 1);
+      if (saved[0]) {
+        const chat = await restoreChat(f.ws, saved[0].id, signal);
+        assert.deepEqual(
+          chat.turns.map((turn) => turn.query),
+          [question],
+        );
+        assert.deepEqual(chat.unanswered, []);
+      }
+    });
+
+for (const route of [
+  "automatic",
+  "new chat",
+  "history",
+  "intervening",
+  "changed",
+  "restart",
+  "queued",
+]) {
+  test(`Pending recovery: ${route} keeps the original identity until answered`, async (t) => {
+    const f = await recovery(t);
+    const idle = /Type your message/;
+    const question = "Harbor question";
+    let term = await f.start();
+    await term.see(idle);
+    if (route === "new chat") {
+      await f.store();
+      await term.enter("Earlier question");
+      await term.see(answered);
+      await f.store("second");
+      f.behavior.mode = "unavailable";
+      await term.enter(question);
+      await term.see(/Keep this chat/);
+      await term.accept("Send in a new chat");
+    } else {
+      const paused = route === "history" ? f.pauseRefresh() : undefined;
+      await term.enter(question);
+      if (paused) {
+        const response = await paused;
+        term.send("Separate draft");
+        await term.see(typed("Separate draft"));
+        response.writeHead(401).end();
+      }
+      await term.see(signChoice);
+      term.send("\r");
+      (await f.callback())(route === "intervening" ? "first" : "second");
+      if (route === "history") {
+        await term.see(/Use \/resume[\s\S]*│ › Separate draft/);
+        term.send("\x1b");
+        await term.see(idle);
+        term.send("\x1b[A");
+        await term.see(typed(question));
+      } else await term.see(restored);
+      if (route === "automatic") {
+        f.behavior.mode = "unavailable";
+        term.send("\r");
+      }
+    }
+    if (route === "automatic" || route === "new chat") {
+      await term.see(/503[\s\S]*│ › Harbor question/);
+      f.behavior.mode = "answer";
+      term.send("\r");
+    } else if (route === "history") term.send("\r");
+    else {
+      term.send("\x1b");
+      await term.see(idle);
+      if (route === "restart") {
+        await f.store("first", true);
+        await term.enter("Other refusal");
+        await term.see(signChoice);
+        await term.close();
+        await f.store("second");
+        term = await f.start(["-c"]);
+        await term.see(typed(question));
+        term.send("\x1b");
+        await term.see(idle);
+        await term.enter("Other refusal");
+      } else {
+        f.behavior.answer = "Other answer";
+        if (route === "queued") {
+          const paused = f.pauseRefresh();
+          await f.store("first", true);
+          await term.enter("Other message");
+          const response = await paused;
+          await term.enter(question);
+          await term.see(/↳ +Harbor question/);
+          await f.store("second");
+          response.writeHead(401).end();
+          await term.see(signChoice);
+          await term.accept("Not now");
+          await term.see(typed("Other message"));
+          term.send("\x1b");
+          await term.see(idle);
+          term.send("\x1b[A");
+          await term.see(typed(question));
+          f.behavior.answer = "Harbor ready";
+          term.send("\r");
+        } else {
+          await term.enter("Other message");
+          await term.see(/Other answer[\s\S]*Type your message/);
+          f.behavior.answer = "Harbor ready";
+          for (const c of question) term.send(c);
+          await term.see(/│ › Harbor question/);
+          term.send("\r");
+          if (route === "changed") {
+            await term.see(/Keep this chat/);
+            assert.deepEqual(f.accounts, ["second"]);
+            await term.close();
+            return;
+          }
+        }
+      }
+    }
+    await term.see(answered);
+    const count = f.requests.length;
+    if (route !== "restart" && route !== "queued") {
+      f.behavior.answer = "Sent again";
+      await term.enter("/resume");
+      const result = await term.see(/Resume session|Sent again|Not now|Keep this chat/);
+      assert.match(result, /Resume session/);
+      assert.equal(f.requests.length, count);
+    }
+    await term.close();
+    const signal = AbortSignal.timeout(LIMIT);
+    const [saved] = await sessions(f.ws, signal);
+    assert.ok(saved);
+    const chat = await restoreChat(f.ws, saved.id, signal);
+    assert.deepEqual(
+      chat.unanswered?.map((row) => row.query),
+      route === "restart" ? [question] : route === "queued" ? ["Other message"] : [],
+    );
+    assert.equal(
+      chat.turns.filter((turn) => turn.query === (route === "restart" ? "Other refusal" : question))
+        .length,
+      1,
+    );
+  });
+}
+
+async function failedTurnHint(term: Awaited<ReturnType<typeof launch>>) {
+  const hint = /503[\s\S]*·\s+\/resume\s+turn\s+(\S+)[\s\S]*Type your message/;
+  const id = (await term.see(hint)).match(hint)?.[1];
+  assert.ok(id);
+  return id;
+}
+
+test("A separate 503 with identical text is not retired by sign-in recovery", async (t) => {
+  const f = await recovery(t);
+  await f.store();
+  const term = await f.start();
+  await term.see(/Type your message/);
+  f.behavior.mode = "unavailable";
+  await term.enter("Harbor question");
+  const original = await failedTurnHint(term);
+  f.behavior.mode = "expired";
+  await term.enter("Harbor question");
+  await term.see(signChoice);
+  term.send("\r");
+  (await f.callback())("second");
+  await term.see(restored);
+  f.behavior.mode = "answer";
+  term.send("\r");
+  await term.see(answered);
+  await term.close();
+  const signal = AbortSignal.timeout(LIMIT);
+  const [saved] = await sessions(f.ws, signal);
+  assert.ok(saved);
+  const chat = await restoreChat(f.ws, saved.id, signal);
+  assert.deepEqual(
+    chat.unanswered?.map((row) => row.id),
+    [original],
+  );
+  assert.equal(chat.turns.length, 1);
+});
+
+test("Automatic resend stops at a second refusal even without a completed login", async (t) => {
+  const f = await recovery(t);
+  const term = await f.start();
+  await term.see(/Type your message/);
+  await term.enter("Harbor question");
+  await term.see(signChoice);
+  await term.accept("Not now");
+  await term.see(typed("Harbor question"));
+  await f.store("second");
+  f.behavior.mode = "expired";
+  term.send("\r");
+  const result = await term.see(/Access still denied[\s\S]*(Not now|│ › Harbor question)/);
+  assert.doesNotMatch(result, /Not now/);
+  term.send(" x");
+  await term.see(/│ › Harbor question x/);
+  assert.deepEqual(f.accounts, ["second"]);
+  await term.close();
+});
+
+for (const state of ["draft", "running", "queued", "queued and draft"]) {
+  test(`Review: leaving a refused side chat preserves main work (${state})`, async (t) => {
+    const working = state !== "draft";
+    const queued = state.startsWith("queued");
+    const draft = state.endsWith("draft");
+    const f = await recovery(t);
+    await f.store();
+    const term = await f.start();
+    await term.see(/Type your message/);
+    await term.enter("Main turn");
+    await term.see(answered);
+    if (working) {
+      const started = Promise.withResolvers<void>();
+      f.behavior.mode = "stall";
+      f.behavior.onStart = started.resolve;
+      await term.enter("Work in progress");
+      await bounded(started.promise, () => "Main request never started");
+      if (queued) {
+        await term.enter("Queued next");
+        await term.see(/↳ +Queued next/);
+      }
+      f.behavior.mode = "answer";
+    }
+    await f.store("second");
+    await term.enter("/btw Harbor question");
+    await term.see(/Keep this chat/);
+    if (draft) {
+      term.send("\r");
+      await term.see(typed("Harbor question"));
+      term.send("\x1f");
+      await term.see(working ? /Queue a message/ : answered);
+      term.send("Main unsent draft");
+      await term.see(typed("Main unsent draft"));
+      term.send("\x1f");
+      await term.see(typed("Harbor question"));
+      term.send("\r");
+      await term.see(/Keep this chat/);
+    }
+    f.behavior.answer = "New main reply";
+    await term.accept("Send in a new chat");
+    const shown = await term.see(
+      /New main reply[\s\S]*│ › (Main unsent draft|Queued next|Type your message)/,
+    );
+    assert.doesNotMatch(
+      JSON.stringify(f.requests.at(-1)),
+      /Main unsent draft|Main turn|Work in progress|Queued next/,
+    );
+    if (draft) assert.match(shown, /│ › Main unsent draft/);
+    if (queued && draft) {
+      term.send("\x1b");
+      await term.see(/Type your message/);
+      term.send("\x1b[A");
+      await term.see(/│ › Queued next/);
+    } else if (queued) assert.match(shown, /│ › Queued next/);
+    term.send("\x04");
+    assert.equal(await term.exitCode(), 0);
+  });
+}
+
+for (const failure of ["expired", "unavailable"])
+  test(`Review: a replaced model retries the older failed ID, not the last unanswered one (${failure})`, async (t) => {
+    const f = await provider(t, { alternate: true });
+    const term = await launch(t, f, ["--model", "fixture/fixture"], { cols: 100 });
+    await term.see(/Type your message/);
+    f.behavior.answer = "Earlier ok";
+    await term.enter("Earlier turn");
+    await term.see(/Earlier ok[\s\S]*Type your message/);
+    f.behavior.mode = "unsupported";
+    await term.enter("Alpha question");
+    await term.see(/unavailable for this account[\s\S]*│ › Alpha question/);
+    term.send("\x1b");
+    await term.see(/Type your message/);
+    f.behavior.mode = "unavailable";
+    await term.enter("Beta unrelated");
+    await term.see(/503/);
+    await term.enter("/model fixture/alternate");
+    await term.see(/◢ alternate[\s\S]*Type your message/);
+    f.behavior.mode = failure;
+    await term.enter("Alpha question");
+    if (failure === "unavailable") {
+      const hinted = await failedTurnHint(term);
+      await term.close();
+      const signal = AbortSignal.timeout(LIMIT);
+      const [session] = await sessions(f.ws, signal);
+      assert.ok(session);
+      const chat = await restoreChat(f.ws, session.id, signal);
+      const alpha = chat.unanswered?.find((row) => row.query === "Alpha question");
+      assert.ok(alpha);
+      assert.equal(hinted, alpha.id);
+      return;
+    }
+    await term.see(/Sign in to fixture[\s\S]*Not now/);
+    term.send("\r");
+    await term.see(/Hidden input/);
+    term.send(`${f.secret}\r`);
+    await term.see(/Press Enter to send[\s\S]*│ › Alpha question/);
+    f.behavior.mode = "answer";
+    f.behavior.answer = "Alpha answered";
+    term.send("\r");
+    await term.see(/Alpha answered[\s\S]*Type your message/);
+    await term.close();
+    const signal = AbortSignal.timeout(LIMIT);
+    const [session] = await sessions(f.ws, signal);
+    assert.ok(session);
+    const chat = await restoreChat(f.ws, session.id, signal);
+    assert.deepEqual(
+      chat.turns.map((turn) => turn.query),
+      ["Earlier turn", "Alpha question"],
+    );
+    assert.deepEqual(
+      chat.unanswered?.map((row) => row.query),
+      ["Beta unrelated"],
+    );
+  });
+
+test("A key refused after completed sign-in offers sign-in again after restart", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "expired";
+  const args = ["--model", "fixture/fixture"];
+  let term = await launch(t, f, args);
+  await term.see(/Type your message/);
+  await term.enter("Key question");
+  await term.see(/Sign in to fixture[\s\S]*Not now/);
+  term.send("\r");
+  await term.see(/Hidden input/);
+  term.send(`${f.secret}\r`);
+  await term.see(/Press Enter to send[\s\S]*│ › Key question/);
+  term.send("\r");
+  await term.see(/Access still denied[\s\S]*│ › Key question/);
+  assert.equal(f.requests.length, 2);
+  await term.close();
+  term = await launch(t, f, ["-c", ...args]);
+  await term.see(typed("Key question"));
+  term.send("\r");
+  await term.see(/Sign in to fixture[\s\S]*Not now/);
+  await term.accept("Not now");
+  await term.see(typed("Key question"));
+  term.send("\r");
+  await term.see(/Sign in to fixture[\s\S]*Not now/);
+  assert.deepEqual(f.authorized, [true, true, true]);
+  await term.close();
+});
+
+for (const change of ["adding", "replacing", "refused again"]) {
+  test(`Review: restart with a model key (${change})`, async (t) => {
+    const configured = change !== "adding";
+    const f = await provider(t);
+    const dir = f.env.SENPI_CODING_AGENT_DIR;
+    await writeFile(join(dir, "auth.json"), "{}");
+    const path = join(dir, "models.json");
+    const models = JSON.parse(await readFile(path, "utf8"));
+    if (configured) {
+      models.providers.fixture.apiKey = "stale";
+      await writeFile(path, JSON.stringify(models));
+    }
+    const args = ["--model", "fixture/fixture"];
+    f.behavior.mode = "expired";
+    let term = await launch(t, f, args);
+    await term.see(/Type your message/);
+    await term.enter("Key question");
+    await term.see(/Not now/);
+    await term.accept("Not now");
+    await term.see(typed("Key question"));
+    await term.close();
+    models.providers.fixture.apiKey = f.secret;
+    await writeFile(path, JSON.stringify(models));
+    f.behavior.mode = change === "refused again" ? "expired" : "answer";
+    f.behavior.answer = "Key accepted";
+    term = await launch(t, f, ["-c", ...args]);
+    await term.see(typed("Key question"));
+    term.send("\r");
+    if (change === "refused again") {
+      await term.see(/Sign in to fixture[\s\S]*Not now/);
+      await term.accept("Not now");
+      await term.see(typed("Key question"));
+      term.send("\r");
+      await term.see(/Not now/);
+    } else assert.match(await term.see(/Key accepted|Not now/), /Key accepted/);
+    assert.deepEqual(f.authorized, configured ? [false, true] : [true]);
+    await term.close();
+  });
+}
+
+for (const retype of [false, true]) {
+  test(`Review: one saved answer after ${retype ? "clearing and retyping" : "changing account"}`, async (t) => {
+    const f = await recovery(t);
+    let term = await f.start();
+    await term.see(/Type your message/);
+    await term.enter("Harbor question");
+    await term.see(signChoice);
+    term.send("\r");
+    (await f.callback())(retype ? "first" : "second");
+    await term.see(restored);
+    if (retype) {
+      term.send("\x1b");
+      await term.see(/Type your message/);
+      await term.enter("Harbor question");
+    } else term.send("\r");
+    await term.see(answered);
+    assert.equal(JSON.stringify(f.requests[0]?.messages).match(/Harbor question/g)?.length, 1);
+    await term.close();
+    const signal = AbortSignal.timeout(LIMIT);
+    const saved = await sessions(f.ws, signal);
+    assert.equal(saved.length, 1);
+    const [session] = saved;
+    assert.ok(session);
+    const chat = await restoreChat(f.ws, session.id, signal);
+    assert.deepEqual(chat.unanswered, []);
+    assert.equal(chat.turns.length, 1);
+    term = await f.start(["-c"]);
+    const display = await term.see(answered);
+    assert.equal(display.match(/Harbor question/g)?.length, 1);
+    await term.enter("/sessions");
+    const picker = await term.see(/Resume session[\s\S]*Esc cancel/);
+    assert.equal(
+      picker
+        .split("Resume session")
+        .at(-1)
+        ?.match(/Harbor question/g)?.length,
+      1,
+    );
+    await term.close();
+  });
+}
+
+test("Recovery: manual /resume asks again; editing releases the refused question", async (t) => {
+  const f = await recovery(t);
+  const term = await f.start();
+  await term.see(/Type your message/);
+  await term.enter("Harbor question");
+  await term.see(signChoice);
+  await term.accept("Not now");
+  await term.see(typed("Harbor question"));
+  term.send("\x1b");
+  await term.see(/Type your message/);
+  await term.enter("/resume");
+  await term.see(signChoice);
+  assert.equal(f.refreshes(), 1);
+  assert.equal(f.requests.length, 0);
+  await term.accept("Not now");
+  await term.see(typed("Harbor question"));
+  await f.store();
+  term.send(" edited");
+  await term.see(/│ › Harbor question edited/);
+  term.send("\r");
+  await term.see(answered);
+  assert.equal(f.requests.length, 1);
+  assert.match(JSON.stringify(f.requests[0]), /Harbor question edited/);
+  await term.close();
+});
+for (const mode of ["typing", "queued", "hidden"]) {
+  test(`Recovery: ${mode} during an outstanding refresh`, async (t) => {
+    const f = await recovery(t);
+    const term = await f.start();
+    await term.see(/Type your message/);
+    const waiting = f.pauseRefresh();
+    await term.enter(mode === "hidden" ? "/btw Harbor question" : "Harbor question");
+    const response = await waiting;
+    if (mode === "hidden") {
+      term.send("\x1f");
+      await term.see(/Type your message/);
+    } else if (mode === "queued") {
+      await term.enter("Next draft");
+      await term.see(/↳ +Next draft/);
+    } else {
+      term.send("Next draft");
+      await term.see(typed("Next draft"));
+    }
+    response.writeHead(401).end();
+    if (mode === "hidden") {
+      await term.see(/BTW · Ctrl\+_ to return/);
+      term.send("Main draft");
+      await term.see(typed("Main draft"));
+      term.send("\x1f");
+    }
+    await term.see(signChoice);
+    await term.accept("Not now");
+    await term.see(typed(mode === "typing" ? "Next draft" : "Harbor question"));
+    if (mode === "hidden") {
+      term.send("\x1f");
+      await term.see(typed("Main draft"));
+    } else {
+      term.send("\x1b");
+      await term.see(/Type your message/);
+      term.send("\x1b[A");
+      await term.see(typed(mode === "typing" ? "Harbor question" : "Next draft"));
+    }
+    assert.equal(f.requests.length, 0);
+    await term.close();
+  });
+}
+
+for (const anonymous of [false, true]) {
+  test(`Recovery: another terminal signs in with unchanged login ID (anonymous: ${anonymous})`, async (t) => {
+    const f = await recovery(t, anonymous);
+    if (anonymous) await f.store();
+    const term = await f.start();
+    await term.see(/Type your message/);
+    await term.enter("Harbor question");
+    if (anonymous) await term.see(answered);
+    else {
+      await term.see(signChoice);
+      await term.accept("Not now");
+      await term.see(typed("Harbor question"));
+    }
+    const other = await f.start();
+    await other.see(/Type your message/);
+    await other.enter("/login fixture-oauth");
+    (await f.callback())("first");
+    await other.see(/Signed in/);
+    await other.close();
+    // Same pin, slot, subject and login ID as the refusal: only ata's sign-in receipt changed.
+    await f.store();
+    if (anonymous) {
+      await term.enter("Protected followup");
+      await term.see(/Continue this chat/);
+      term.send("\x1b");
+      await term.see(typed("Protected followup"));
+    } else {
+      term.send("\r");
+      await term.see(answered);
+    }
+    assert.deepEqual(f.accounts, ["first"]);
+    await term.close();
+  });
+}
+for (const account of ["second", "first", "anonymous"]) {
+  test(`Recovery: expired refresh, one Enter as ${account}`, async (t) => {
+    const f = await recovery(t);
+    const term = await f.start();
+    await term.see(/Type your message/);
+    await term.enter("Harbor question");
+    await term.see(signChoice);
+    assert.equal(await present(f.opened), false);
+    assert.equal(f.refreshes(), 1);
+    term.send("\r");
+    (await f.callback())(account, account === "anonymous");
+    await term.see(restored);
+    assert.equal(f.requests.length, 0);
+    term.send("\r");
+    await term.see(answered);
+    assert.deepEqual(f.accounts, [account]);
+    await term.close();
+    const signal = AbortSignal.timeout(5000);
+    const [latest] = await sessions(f.ws, signal);
+    assert.ok(latest);
+    const chat = await restoreChat(f.ws, latest.id, signal);
+    assert.deepEqual(
+      chat.turns.map((turn) => turn.query),
+      ["Harbor question"],
+    );
+    assert.deepEqual(chat.unanswered, []);
+  });
+}
+
+for (const cancel of ["Not now", "Esc", "anonymous", "side"]) {
+  test(`Recovery: ${cancel} keeps the question and asks again without a request`, async (t) => {
+    const f = await recovery(t, cancel === "anonymous");
+    const term = await f.start();
+    await term.see(/Type your message/);
+    await term.enter(`${cancel === "side" ? "/btw " : ""}Harbor question`);
+    await term.see(signChoice);
+    if (cancel === "Esc") {
+      term.send("\r");
+      await f.callback();
+      await term.see(/Waiting for sign-in +Esc cancel/);
+      term.send("\x1b");
+      await term.see(typed("Harbor question"));
+      term.send("\r");
+      await term.see(signChoice);
+    }
+    for (let i = 0; i < 2; i++) {
+      await term.accept("Not now");
+      await term.see(typed("Harbor question"));
+      term.send("\r");
+      await term.see(signChoice);
+    }
+    assert.equal(f.refreshes(), 1);
+    assert.equal(f.requests.length, 0);
+    term.send("\r");
+    (await f.callback(cancel === "Esc" ? 2 : 1))();
+    await term.see(restored);
+    term.send("\r");
+    await term.see(/Harbor ready/);
+    assert.deepEqual(f.accounts, ["second"]);
+    await term.close();
+  });
+}
+
+for (const anonymous of [true, false])
+  test(`Recovery: second refusal keeps the draft without another panel (anonymous: ${anonymous})`, async (t) => {
+    const f = await recovery(t, anonymous);
+    const term = await f.start();
+    await term.see(/Type your message/);
+    await term.enter("Harbor question");
+    await term.see(signChoice);
+    term.send("\r");
+    (await f.callback())();
+    await term.see(restored);
+    f.behavior.mode = "expired";
+    term.send("\r");
+    await term.see(/Access still denied[\s\S]*│ › Harbor question/);
+    assert.deepEqual(f.accounts, ["second"]);
+    assert.equal(await readFile(f.opened, "utf8"), "1");
+    await term.close();
+  });
+
+test("Recovery: missing pin offers sign-in once, Esc leaves the draft", async (t) => {
+  const f = await recovery(t);
+  await f.store("missing");
+  const term = await f.start();
+  await term.see(/Type your message/);
+  await term.enter("Harbor question");
+  await term.see(/pinned account is missing[\s\S]*Not now/);
+  term.send("\x1b");
+  await term.see(typed("Harbor question"));
+  assert.equal(f.requests.length, 0);
+  assert.equal(await present(f.opened), false);
+  await term.close();
+});
+
+test("Recovery: two busy failures survive restart and retire every failed ID on success", async (t) => {
+  const f = await recovery(t);
+  await f.store();
+  let term = await f.start();
+  await term.see(/Type your message/);
+  await term.enter("Earlier turn");
+  await term.see(answered);
+  const busy = join(f.root, "busy");
+  await writeFile(busy, "");
+  await term.enter("Harbor question");
+  const kept = /Harbor ready[\s\S]*store is busy[\s\S]*│ › Harbor question/;
+  await term.see(kept);
+  const signal = AbortSignal.timeout(30000);
+  const [session] = await sessions(f.ws, signal);
+  assert.ok(session);
+  // Opening a session through restoreChat here would compete with the writer's lock.
+  const recorded = fileState(dirname(session.path), async () => {
+    const ids = new Set<string>();
+    for (const line of (await readFile(session.path, "utf8")).trim().split("\n")) {
+      const entry = JSON.parse(line);
+      if (entry.customType === "ata-attempt" && entry.data.failureCode === "auth_busy")
+        ids.add(entry.data.id);
+    }
+    return ids.size === 2 || undefined;
+  });
+  term.send("\r");
+  await recorded;
+  await term.see(kept);
+  assert.equal(f.requests.length, 1);
+  await term.close();
+  const failed = await restoreChat(f.ws, session.id, signal);
+  assert.equal(failed.unanswered?.filter((row) => row.failureCode === "auth_busy").length, 2);
+  await unlink(busy);
+  term = await f.start(["-c"]);
+  await term.see(typed("Harbor question"));
+  f.behavior.answer = "Recovered once";
+  term.send("\r");
+  await term.see(/Recovered once[\s\S]*Type your message/);
+  await term.close();
+  term = await f.start(["-c"]);
+  const display = await term.see(/Recovered once[\s\S]*Type your message/);
+  assert.equal(display.match(/Harbor question/g)?.length, 1);
+  await term.enter("/resume");
+  await term.see(/Resume session/);
+  assert.equal(f.requests.length, 2);
+  await term.close();
+  assert.deepEqual((await restoreChat(f.ws, session.id, signal)).unanswered, []);
+});
+
+for (const where of ["main", "side", "login"]) {
+  test(`Recovery: ${where} protects copied history from another account`, async (t) => {
+    const f = await recovery(t);
+    await f.store();
+    const term = await f.start();
+    await term.see(/Type your message/);
+    await term.enter("Private history");
+    await term.see(answered);
+    if (where === "side") {
+      f.behavior.answer = "Side ready";
+      await term.enter("/btw Same account");
+      await term.see(/Side ready/);
+      assert.match(JSON.stringify(f.requests.at(-1)), /Private history/);
+      term.send("\x1f");
+      await term.see(answered);
+    }
+    if (where === "login") {
+      await term.enter("/login fixture-oauth");
+      (await f.callback())();
+      await term.see(/Signed in/);
+    } else await f.store("second");
+    const count = f.requests.length;
+    await term.enter(`${where === "main" ? "" : "/btw "}Harbor question`);
+    await term.see(/Keep this chat[\s\S]*Send in a new chat/);
+    assert.equal(f.requests.length, count);
+    term.send("\r");
+    await term.see(typed("Harbor question"));
+    if (where !== "main") {
+      term.send("\x1f");
+      await term.see(answered);
+      term.send("\x1f");
+      await term.see(typed("Harbor question"));
+    } else await term.see(/Private history[\s\S]*Harbor ready/);
+    assert.equal(f.requests.length, count);
+    term.send("\r");
+    await term.see(/Keep this chat/);
+    f.behavior.answer = "Fresh chat";
+    await term.accept("Send in a new chat");
+    await term.see(/Fresh chat[\s\S]*Type your message/);
+    assert.equal(f.requests.length, count + 1);
+    assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /Private history|Harbor ready/);
+    await term.close();
+  });
+}
+
+test("Recovery: confirmation covers one message, keeping the draft and starting fresh share nothing", async (t) => {
+  const f = await recovery(t, true);
+  await f.store();
+  const term = await f.start();
+  await term.see(/Type your message/);
+  await term.enter("Private history");
+  await term.see(answered);
+  await f.store();
+  await term.enter("Harbor question");
+  const confirmation = done(
+    said("earlier messages in this chat to the current account"),
+    /→ Keep the draft[\s\S]*Send in a new chat[\s\S]*Continue this chat/,
+  );
+  await term.see(confirmation);
+  assert.equal(f.requests.length, 1);
+  f.behavior.answer = "Confirmed once";
+  term.send("\x1b[A");
+  await term.see(/→ Continue this chat/);
+  term.send("\r");
+  await term.see(/Confirmed once[\s\S]*Type your message/);
+  assert.match(JSON.stringify(f.requests.at(-1)), /Private history/);
+  await f.store();
+  await term.enter("Next message");
+  await term.see(confirmation);
+  term.send("next message");
+  term.send("\r");
+  await term.see(typed("Next message"));
+  assert.equal(f.requests.length, 2);
+  term.send("\r");
+  await term.see(confirmation);
+  f.behavior.answer = "New answer";
+  await term.accept("Send in a new chat");
+  await term.see(/New answer/);
+  assert.equal(f.requests.length, 3);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /Private history|Confirmed once/);
+  await term.close();
+});
 
 test("A browser that cannot open leaves the manual link and the unanswered question on screen", async (t) => {
   const f = await fixture(t);

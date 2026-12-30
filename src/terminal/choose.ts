@@ -13,7 +13,14 @@ import { type Colors, clipped, type Translate } from "./design.ts";
 import { loginEvents } from "./library.ts";
 
 type Choice = { value: string; label: string; description?: string };
-type Question = { title: string; choices?: Choice[]; filter?: string; hint?: string; save?: boolean };
+type Question = {
+  title: string;
+  choices?: Choice[];
+  filter?: string;
+  hint?: string;
+  save?: boolean;
+  fixed?: boolean;
+};
 export type Select = (q: Question, signal: AbortSignal) => Promise<{ value: string; save: boolean }>;
 export type Panel = {
   render(w: number, p: Colors, rows: number): string[];
@@ -21,7 +28,7 @@ export type Panel = {
 };
 
 export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Panel) => void): Select {
-  return async ({ title, choices, filter, hint, save }, signal) => {
+  return async ({ title, choices, filter, hint, save, fixed }, signal) => {
     signal.throwIfAborted();
     const { promise, resolve, reject } = Promise.withResolvers<{ value: string; save: boolean }>();
     const input = new Input({
@@ -64,7 +71,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
           : "";
         return [
           ...wrapTextWithAnsi(p.ink.bold(redact(title)), w),
-          ...input.render(w),
+          ...(fixed ? [] : input.render(w)),
           "",
           ...(choices && !list?.getSelectedItem()
             ? [p.quiet(t("일치하는 항목이 없습니다.", "No matches"))]
@@ -86,6 +93,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
           if ([Key.up, Key.down, Key.pageUp, Key.pageDown].some((key) => matchesKey(data, key)))
             return list.handleInput(data);
         }
+        if (fixed) return;
         input.handleInput(data);
         update();
       },

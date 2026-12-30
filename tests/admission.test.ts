@@ -410,6 +410,40 @@ test("Cancelled login writes no account choice", async (t) => {
   await assert.rejects(stat(join(home, "accounts.json")), { code: "ENOENT" });
 });
 
+test("Signing in twice to the same account renews the sign-in generation", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  await identify(f, "account-a");
+  const { saveAccount } = await import("../src/auth.ts");
+  const rt = await runtime(f);
+  const receipt = { provider: oauthId, slot: "account-a" };
+  await saveAccount(rt, f.ws.home, receipt);
+  const chat: Chat = { turns: [] };
+  f.behavior.mode = "expired";
+  await assert.rejects(send(f, chat), /401/);
+  const row = pendingTurn(chat);
+  const before = row.binding;
+  assert.ok(before?.stamp);
+  await saveAccount(rt, f.ws.home, receipt);
+  f.behavior.mode = "answer";
+  const answer = await send(f, chat, false, row.id);
+  assert.ok(answer.binding?.stamp);
+  assert.notEqual(answer.binding.stamp, before.stamp);
+  assert.equal(answer.binding.slot, before.slot);
+  assert.deepEqual(f.accounts, ["account-a", "account-a"]);
+});
+
+test("A new sign-in generation alone invalidates anonymous history with the same credential", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  const chat: Chat = { turns: [] };
+  await send(f, chat);
+  const { saveAccount } = await import("../src/auth.ts");
+  const rt = await runtime(f);
+  await saveAccount(rt, f.ws.home, { provider: oauthId, slot: "account-a" });
+  await unverified(f, chat);
+});
+
 test("Invalid account choices block sending until the next login repairs them", async (t) => {
   const f = await oauthProvider(t);
   await f.store("account-a");
