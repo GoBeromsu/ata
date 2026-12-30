@@ -6,7 +6,9 @@ import { privateBytes, privateFolder } from "../capture-state.ts";
 import type { Workspace } from "../config.ts";
 import { currentScope } from "../context.ts";
 import {
+  clean,
   directory,
+  exclusive,
   hash,
   redact,
   replaceOwned,
@@ -15,20 +17,20 @@ import {
   UserError,
 } from "../safety.ts";
 
-const safe = z.string().refine((text) => redact(text) === text);
+export const safe = z.string().refine((text) => redact(text) === clean(text) && !text.includes("\x1b"));
 const draft = z.strictObject({ text: safe, queued: safe.optional() });
 export type Draft = z.infer<typeof draft>;
-const limit = 8 * 1024 * 1024;
+export const limit = 8 * 1024 * 1024;
 
-function prefix(ws: Workspace, id?: string) {
-  return `${hash(id ?? (ws.vault ? currentScope(ws).project : process.cwd()))}-`;
+export function composerKey(ws: Workspace) {
+  return hash(ws.vault ? currentScope(ws).project : process.cwd());
 }
 
-async function folder(ws: Workspace) {
+export async function composerFolder(ws: Workspace, child: "composer" | "prompts") {
   const state = ws.vault
     ? await privateFolder(ws)
     : await subdirectory(await directory(ws.home), "workspaces/chat");
-  const path = await subdirectory(state, "composer");
+  const path = await subdirectory(state, child);
   if ((await lstat(path)).mode & 0o077) throw new UserError("Expected a private draft directory.");
   return path;
 }
@@ -53,38 +55,50 @@ async function writeDraft(ws: Workspace, id: string | undefined, input: Draft) {
   if (text || queued) {
     const value = JSON.stringify({ text, queued });
     if (Buffer.byteLength(value) > limit) return false;
-    const name = `${prefix(ws, id)}${Date.now()}-${randomUUID()}.json`;
-    await replaceOwned(join(await folder(ws), name), value);
+    const key = id ? `${composerKey(ws)}.${hash(id)}` : composerKey(ws);
+    const name = `${key}-${Date.now()}-${randomUUID()}.json`;
+    await replaceOwned(join(await composerFolder(ws, "composer"), name), value);
   }
   return text === input.text && queued === input.queued;
 }
 
-export async function takeDraft(ws: Workspace, id?: string) {
-  if (!(await statIfPresent(join(ws.state, "composer")))) return;
-  const path = await folder(ws);
-  const key = prefix(ws, id);
-  const names = (await readdir(path)).filter((name) => name.startsWith(key) && name.endsWith(".json"));
-  let broken = false;
-  for (const name of names.sort()) {
-    const file = join(path, name);
-    // Claim before reading: concurrent unlinks of one path can both report success.
-    const claim = join(path, `.reading-${randomUUID()}`);
-    try {
-      await rename(file, claim);
-    } catch (error) {
-      if (!(error instanceof Error)) throw error;
-      if ("code" in error && error.code === "ENOENT") continue;
-      throw error;
+type Restoration = { saved?: Draft; broken?: string; elsewhere?: boolean };
+
+export async function takeDraft(ws: Workspace, id?: string, project?: string): Promise<Restoration> {
+  if (!(await statIfPresent(join(ws.state, "composer")))) return {};
+  const path = await composerFolder(ws, "composer");
+  const scope = composerKey(ws);
+  const key = id ? `${scope}.${hash(id)}` : scope;
+  const result: Restoration = {};
+  // Serialize consumption, so a crash before unlink leaves the original, scoped name.
+  return exclusive(path, async () => {
+    const files = (await readdir(path)).sort();
+    result.elsewhere =
+      !id && files.some((name) => name.startsWith(`${scope}.`) && name.endsWith(".json"));
+    for (const name of files) {
+      const original = name.replace(/^\.reading-/, "");
+      // Old claims lost their name. Only the unprojected folder can recover them.
+      const orphan = !id && ws.vault && !project && /^\.reading-[\da-f-]{36}$/.test(name);
+      if (
+        !orphan &&
+        !(
+          original.endsWith(".json") &&
+          (original.startsWith(`${key}-`) || (id && original.startsWith(`${hash(id)}-`)))
+        )
+      )
+        continue;
+      const file = join(path, name);
+      try {
+        result.saved = draft.parse(JSON.parse((await privateBytes(file, limit)).toString("utf8")));
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        await rename(file, join(path, `.broken-${randomUUID()}`));
+        result.broken = name;
+        continue;
+      }
+      await unlink(file);
+      break;
     }
-    try {
-      const value = draft.parse(JSON.parse((await privateBytes(claim, limit)).toString("utf8")));
-      await unlink(claim);
-      return value;
-    } catch (error) {
-      await rename(claim, file);
-      if (!(error instanceof Error)) throw error;
-      broken = true;
-    }
-  }
-  if (broken) throw new UserError("Could not restore a draft.");
+    return result;
+  });
 }

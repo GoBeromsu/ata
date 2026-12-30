@@ -1,6 +1,6 @@
 ### Fixed
 
-- Recall cleared text with Up, keep drafts when switching chats, and restore unsent main text and queued messages after a normal exit. Press Esc twice to clear text. Ctrl+K deletes to the end of the line when editing.
+- Recall cleared text with Up and keep drafts when switching chats. After a normal exit, reopen the chat to recover saved drafts and queued messages. Sensitive text is excluded. Press Esc twice to clear text. Ctrl+K deletes to the end of the line when editing.
 
 ### Changed
 

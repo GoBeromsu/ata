@@ -83,6 +83,7 @@ export function commands(t: Translate): SlashCommand[] {
     ["copy", "", "마지막 답변 복사", "Copy the last answer"],
     ["details", "", "출처와 사용량 펼치기", "Toggle source details"],
     ["history", "", "이전 질문과 사용량", "Review earlier lookups"],
+    ["prompts", "", "이전 입력 검색", "Find earlier prompts"],
     ["resume", "", "중단한 답변이나 대화 이어가기", "Retry an interruption or resume a chat"],
     ["interview", "", "나에게 맞는 답변 설정", "Personalize answers"],
     ["remember", "preference", "검토할 기억 제안", "Propose a preference"],
@@ -114,6 +115,7 @@ const groups = [
       "btw",
       "new",
       "sessions",
+      "prompts",
       "resume",
       "copy",
       "details",
@@ -204,6 +206,14 @@ export function help(t: Translate): Page {
     title: t("명령어", "Commands"),
     caption: shortcuts,
     text: [
+      t(
+        "Ctrl+P 또는 /prompts로 이전 입력을 검색하세요. Enter는 보내지 않고 불러옵니다. ↑↓로 탐색하고 /prompts clear로 이 폴더와 프로젝트의 기록을 지웁니다.",
+        "Ctrl+P or /prompts finds earlier prompts. Enter recalls without sending. Use ↑↓ to browse or /prompts clear to clear this folder and project's history.",
+      ),
+      t(
+        "별도 대화의 입력도 기록합니다. 민감한 글은 저장하지 않습니다. 경고 뒤 Ctrl+D나 /quit을 반복하면 종료합니다.",
+        "Side prompts share this history. Sensitive text is not saved. Repeat Ctrl+D or /quit after a warning to leave.",
+      ),
       t(
         "Ctrl+T 별도 대화 전환 · Ctrl+- 또는 Ctrl+_ 실행 취소 · Esc 두 번 또는 Ctrl+C로 지우고 ↑로 복원",
         "Ctrl+T switches side chats. Ctrl+- or Ctrl+_ undoes an edit. Esc twice or Ctrl+C clears text; ↑ recalls it.",

@@ -85,6 +85,9 @@ command.hook("preAction", (_, action) => {
 const controller = new AbortController();
 const { signal } = controller;
 const cancel = () => controller.abort();
+// The lock library's exit hook re-raises an unobserved HUP, overriding nohup's
+// inherited ignore. A redirected one-shot answer must not cancel on hangup.
+const ignoreHangup = () => {};
 
 async function selected(): Promise<Workspace> {
   const ws = await workspace(flags(), process.cwd());
@@ -570,7 +573,12 @@ async function openTerminal(folder?: string) {
     }
   }
   const { terminal } = await import("./terminal/app.ts");
-  await terminal(options, signal);
+  process.on("SIGHUP", cancel);
+  try {
+    await terminal(options, signal);
+  } finally {
+    process.off("SIGHUP", cancel);
+  }
 }
 command
   .argument("[input...]", "Markdown folder, or text after -p")
@@ -589,6 +597,7 @@ Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
   .action(async (parts: string[]) => {
     const f = flags();
     if (f.print !== undefined) {
+      if (!process.stdout.isTTY) process.on("SIGHUP", ignoreHangup);
       let query = [typeof f.print === "string" ? f.print : "", ...parts].join(" ").trim();
       if (!query && f.print === true && !process.stdin.isTTY) {
         const bytes = await fromStdin(16000);
@@ -643,7 +652,6 @@ Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
 
 process.on("SIGINT", cancel);
 process.on("SIGTERM", cancel);
-process.on("SIGHUP", cancel);
 process.stdout.on("error", (error: NodeJS.ErrnoException) => {
   if (error.code === "EPIPE") cancel();
   else process.exitCode = 1;
@@ -665,5 +673,5 @@ try {
 } finally {
   process.off("SIGINT", cancel);
   process.off("SIGTERM", cancel);
-  process.off("SIGHUP", cancel);
+  process.off("SIGHUP", ignoreHangup);
 }

@@ -861,7 +861,7 @@ test("A live main turn can be sidelined, resumed and cancelled without leaking /
   await restart.close();
 });
 
-test("Switching conversations preserves unsent text and separates editor histories", async (t) => {
+test("Switching conversations preserves separate editors with shared prompt history", async (t) => {
   const f = await provider(t);
   const term = await launch(t, f, ["--model", "fixture/fixture"], 76, 24);
   await term.see(/Type your message/);
@@ -878,7 +878,9 @@ test("Switching conversations preserves unsent text and separates editor histori
   const side = await term.see(/Ask on the side/);
   assert.doesNotMatch(side, /Draft for the main|Main history/);
   term.send("\x1b[A");
-  await wait(150);
+  await term.see(/│ › Main history/);
+  term.send("\x1b[B");
+  await term.see(/Ask on the side/);
   term.send("Side draft");
   const typed = await term.see(/Side draft/);
   assert.doesNotMatch(typed, /Main history/);

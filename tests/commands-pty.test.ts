@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { watch } from "node:fs";
-import { chmod, mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { type TestContext, test } from "node:test";
@@ -179,6 +179,209 @@ const chatArgs = ["--model", "fixture/fixture"];
 const empty = /Type your message/;
 const up = "\x1b[A";
 const draftText = /│ › Harbor draft/;
+
+test("Prompts: NFD and invisible separators survive a crashed draft reader", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  const value = "Meeting\u200b notes 한글 초안".normalize("NFD");
+  term.send(`\x1b[200~${value}\x1b[201~`);
+  await term.see(/│ › Meeting/);
+  await term.close();
+  const folder = join(f.ws.state, "composer");
+  const [name] = await readdir(folder);
+  assert.ok(name);
+  assert.equal(JSON.parse(await readFile(join(folder, name), "utf8")).text, value);
+  await rename(join(folder, name), join(folder, `.reading-${name}`));
+  const next = await launch(t, f, chatArgs);
+  await next.see(/│ › Meeting/);
+  assert.deepEqual(await readdir(folder), []);
+  await next.close();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Prompts: filter after restart, recall without sending, keep live text and confirm deletion", async (t) => {
+  const f = await provider(t);
+  const first = await launch(t, f, chatArgs);
+  await first.see(empty);
+  first.send("Harbor draft\x03");
+  await first.see(empty);
+  first.send("Mountain\x03\x04");
+  assert.equal(await first.exitCode(), 0);
+  const next = await launch(t, f, chatArgs);
+  await next.see(empty);
+  next.send("Live text\x10");
+  await next.see(/Mountain[\s\S]*Harbor draft/);
+  next.send("harb");
+  await next.see(/^(?![\s\S]*Mountain)[\s\S]*Harbor draft/);
+  next.send("\r");
+  await next.see(draftText);
+  next.send(`\x01${up}`);
+  await next.see(/│ › Live text/);
+  next.send("\x1b[B");
+  await next.see(draftText);
+  next.send("\x03");
+  await next.see(empty);
+  await next.enter("/prompts clear");
+  await next.see(/→ Cancel/);
+  next.send("\r");
+  await next.see(empty);
+  await next.enter("/prompts");
+  await next.see(/Mountain/);
+  next.send("\x1b");
+  await next.see(empty);
+  await next.enter("/prompts clear");
+  await next.see(/→ Cancel/);
+  await next.accept("Clear");
+  await next.see(/cleared/);
+  await next.close();
+  const last = await launch(t, f, chatArgs);
+  await last.see(empty);
+  last.send(`${up}Check`);
+  await last.see(/│ › Check +│/);
+  await last.close();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Prompts: no model keeps /btw and both the asked and typed questions", async (t) => {
+  const f = await fixture(t);
+  const term = await launch(t, f, []);
+  await term.see(empty);
+  await term.enter("/btw Lost");
+  await term.see(/Choose a model[\s\S]*│ › \/btw Lost/);
+  term.send("\x03");
+  await term.see(empty);
+  await term.enter("First question");
+  await term.see(/Sign in with/);
+  term.send("Harbor draft");
+  await term.see(draftText);
+  await term.close();
+  const next = await launch(t, f, []);
+  await next.see(draftText);
+  next.send(`\x01${up}`);
+  await next.see(/│ › First question/);
+  await next.close();
+});
+
+test("Prompts: side paths stay editable and simultaneous exits preserve both histories", async (t) => {
+  const f = await provider(t);
+  const start = () => launch(t, f, chatArgs);
+  const [a, b] = await Promise.all([start(), start()]);
+  await Promise.all([a.see(empty), b.see(empty)]);
+  a.send("\x14");
+  await a.see(/Ask on the side/);
+  await a.enter("/tmp/example");
+  await a.see(/Press Esc[\s\S]*│ › \/tmp\/example/);
+  b.send("Harbor draft");
+  await b.see(draftText);
+  b.send("\x03");
+  await b.see(empty);
+  await Promise.all([a.close(), b.close()]);
+  const next = await start();
+  await next.see(empty);
+  next.send("\x10");
+  const list = await next.see(/Filter/);
+  assert.match(list, /Harbor draft/);
+  assert.match(list, /\/tmp\/example/);
+  await next.close();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Prompts: returning to a project restores its own cleared entries only", async (t) => {
+  const f = await provider(t);
+  await mkdir(join(f.ws.vault, "Work"));
+  await createProject(f.ws, "alpha", ["Work"]);
+  const first = await launch(t, f, chatArgs);
+  await first.see(empty);
+  first.send("Root only\x03\x04");
+  assert.equal(await first.exitCode(), 0);
+  const next = await launch(t, f, chatArgs);
+  await next.see(empty);
+  await next.enter("/project alpha");
+  await next.see(/alpha · vault/);
+  next.send(`${up}Alpha only`);
+  await next.see(/│ › Alpha only +│/);
+  next.send("\x03\x04");
+  assert.equal(await next.exitCode(), 0);
+  const last = await launch(t, f, chatArgs);
+  await last.see(empty);
+  last.send(up);
+  await last.see(/│ › Root only/);
+  await last.close();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Prompts: a cleared slash command cannot displace a draft at /quit", async (t) => {
+  const f = await fixture(t);
+  const term = await launch(t, f, []);
+  await term.see(empty);
+  term.send("Harbor draft\x03/ne");
+  await term.see(/│ › \/ne/);
+  term.send("\x03");
+  await term.see(empty);
+  await term.enter("/quit");
+  assert.equal(await term.exitCode(), 0);
+  const next = await launch(t, f, []);
+  await next.see(draftText);
+  await next.close();
+});
+
+test("Prompts: keep readable lines and the newest thousand after concurrent writes", async (t) => {
+  const f = await fixture(t);
+  const first = await launch(t, f, []);
+  await first.see(empty);
+  first.send("Seed\x03\x04");
+  assert.equal(await first.exitCode(), 0);
+  const folder = join(f.ws.state, "prompts");
+  const [name] = await readdir(folder);
+  assert.ok(name);
+  const file = join(folder, name);
+  assert.equal((await stat(folder)).mode & 0o777, 0o700);
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  const rows = Array.from({ length: 1000 }, (_, i) => `Question ${i}`);
+  const lines = rows.map((text) => JSON.stringify(text));
+  lines.splice(997, 0, "{broken", JSON.stringify({ version: 2 }));
+  await writeFile(file, lines.join("\n"));
+  const a = await launch(t, f, []);
+  const b = await launch(t, f, []);
+  await Promise.all([a.see(empty), b.see(empty)]);
+  a.send("First writer\x03First writer\x03");
+  await a.close();
+  b.send("Second writer\x03");
+  await b.close();
+  assert.deepEqual(
+    (await readFile(file, "utf8"))
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line)),
+    [...rows.slice(2), "First writer", "Second writer"],
+  );
+});
+
+test("Prompts: nohup print mode survives hangup during a request", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "Background answer";
+  const term = new TerminalSession({
+    command: "/usr/bin/nohup",
+    args: [process.execPath, resolve("src/cli.ts"), ...chatArgs, "-p", "Only once"],
+    cwd: f.root,
+    cols: 80,
+    rows: 24,
+    timeoutMs: 20000,
+    env: { ...f.env, NODE_TEST_CONTEXT: undefined },
+  });
+  t.after(async () => {
+    if (!term.exited) await term.terminate();
+  });
+  f.behavior.onStart = () => {
+    assert.ok(term.pid);
+    process.kill(term.pid, "SIGHUP");
+  };
+  term.start();
+  assert.equal((await term.waitExit()).exitCode, 0);
+  assert.match(await readFile(join(f.root, "nohup.out"), "utf8"), /Background answer/);
+  assert.equal(f.requests.length, 1);
+});
 
 test("Composer: NFC after removing invisible separators", () => {
   assert.equal(normalizeQuestion("ᄀ\u200bᅡ"), "가");
@@ -400,6 +603,8 @@ test("Composer: failed saves warn without leaking a credential or blocking exit"
   await term.see(empty);
   term.send("password=synthetic");
   await term.see(/password=synthetic/);
+  term.send("\x04");
+  await term.see(/sensitive[\s\S]*Ctrl\+D[\s\S]*password=synthetic/);
   await term.close();
   assert.match(term.bytes().split("\x1b[?1049l").at(-1) ?? "", /not saved/);
   assert.deepEqual(await readdir(folder), []);
@@ -427,9 +632,15 @@ test("Composer: broken draft does not block startup or overwrite another file", 
   assert.ok(name);
   await writeFile(join(folder, name), "{broken");
   const next = await launch(t, f, chatArgs);
-  await next.see(/restore[\s\S]*Type your message/);
+  const warning = await next.see(/restore[\s\S]*Type your message/);
+  assert.ok(warning.replace(/\s/g, "").includes(name));
   await next.close();
-  assert.equal(await readFile(join(folder, name), "utf8"), "{broken");
+  const [moved] = await readdir(folder);
+  assert.ok(moved && moved !== name);
+  assert.equal(await readFile(join(folder, moved), "utf8"), "{broken");
+  const again = await launch(t, f, chatArgs);
+  assert.doesNotMatch(await again.see(empty), /restore/);
+  await again.close();
   assert.equal(f.requests.length, 0);
 });
 
@@ -462,7 +673,16 @@ test("Composer: reopen restores editor ahead of queue and carried text, never in
   await next.see(/│ › Carried only/);
   next.send(up);
   await next.see(/│ › Queued only/);
+  next.send("\x1b[B\x1b[B");
+  await next.see(draftText);
   await next.close();
+  const again = await launch(t, f, [...chatArgs, "-c"]);
+  await again.see(draftText);
+  again.send(`\x01${up}`);
+  await again.see(/│ › Carried only/);
+  again.send(up);
+  await again.see(/│ › Queued only/);
+  await again.close();
   assert.equal(f.requests.length, 1);
 });
 
@@ -475,11 +695,18 @@ test("Composer: Esc stops a reply without clearing the editor", async (t) => {
   await term.see(empty);
   await term.enter("In flight");
   await bounded(started.promise, () => "request did not start");
+  await term.enter("Queued before Esc");
+  await term.see(/↳ +Queued before Esc/);
   term.send("Harbor draft");
   await term.see(draftText);
   term.send("\x1b");
   await term.see(/Cancelled[\s\S]*│ › Harbor draft/);
   await term.close();
+  const again = await launch(t, f, [...chatArgs, "-c"]);
+  await again.see(draftText);
+  again.send(`\x01${up}`);
+  await again.see(/│ › Queued before Esc/);
+  await again.close();
   assert.equal(f.requests.length, 1);
 });
 
@@ -527,7 +754,14 @@ test("Composer: refused question wins over saved draft and carried input", async
   await next.see(/│ › Carried only/);
   next.send(up);
   await next.see(draftText);
+  next.send("\x1b[B\x1b[B");
+  await next.see(/│ › Refused question/);
   await next.close();
+  const again = await launch(t, f, [...chatArgs, "-c"]);
+  await again.see(/│ › Refused question/);
+  again.send(`\x01${up}${up}`);
+  await again.see(draftText);
+  await again.close();
   assert.equal(f.requests.length, 1);
 });
 
@@ -600,6 +834,8 @@ test("/copy puts the exact Markdown of the last completed answer on the clipboar
   assert.equal(await board.read(), first);
   term.send("\x1b");
   await term.see(/Cancelled[\s\S]*Type your message/);
+  term.send(up);
+  await term.see(/│ › Side question/);
   term.send(up);
   await term.see(/│ › Stalled/);
   term.send("\x03");
@@ -1521,6 +1757,43 @@ async function recovery(t: TestContext, anonymous = false) {
 const signChoice = /→ Sign in to Fixture OAuth[\s\S]*Not now/;
 const restored = /Press Enter to send[\s\S]*│ › Harbor question/;
 const answered = /Harbor ready[\s\S]*Type your message/;
+
+test("Prompts: recall after restart retains a refusal and a successful /resume retires the draft", async (t) => {
+  const f = await recovery(t);
+  const first = await f.start();
+  await first.see(empty);
+  await first.enter("Harbor question");
+  await first.see(signChoice);
+  await first.accept("Not now");
+  await first.see(typed("Harbor question"));
+  await first.close();
+  const plain = await f.start();
+  await plain.see(/ata -c[\s\S]*Type your message/);
+  await plain.close();
+  const next = await f.start(["-c"]);
+  await next.see(typed("Harbor question"));
+  next.send("\x15");
+  await next.see(empty);
+  next.send("\x10");
+  await next.see(/→ Harbor question/);
+  next.send("\r");
+  await next.see(typed("Harbor question"));
+  assert.equal(f.requests.length, 0);
+  next.send("\r");
+  await next.see(signChoice);
+  assert.equal(f.refreshes(), 1);
+  next.send("\r");
+  (await f.callback())("first");
+  await next.see(restored);
+  next.send("\x03");
+  await next.see(empty);
+  await next.enter("/resume");
+  await next.see(answered);
+  await next.enter("/new");
+  await next.see(/Ataraxia[\s\S]*Type your message/);
+  await next.close();
+  assert.equal(f.requests.length, 1);
+});
 
 for (const [form, pasted, question] of [
   ["NFD", "하버 질문 테스트".normalize("NFD"), "하버 질문 테스트"],

@@ -30,6 +30,7 @@ If access expires, choose **Sign in** or **Not now**. For browser sign-in, ata o
 | Switch model or reasoning effort               | **Ctrl+L** or `/model` · **Shift+Tab** or `/thinking`                                 |
 | Start a side conversation, even mid-reply      | `/btw …` · **Ctrl+T** switches either way · **Esc** returns from an empty side editor |
 | Clear and recall text                          | **Esc** twice within 800 ms or **Ctrl+C** · **↑** brings it back                      |
+| Find an earlier prompt                         | **Ctrl+P** or `/prompts` · type to filter · **Enter** recalls without sending         |
 | Undo an edit                                   | **Ctrl+-** or **Ctrl+_**                                                              |
 | Open commands or delete to the end of the line | **Ctrl+K** opens commands only in an empty editor                                     |
 | Copy the last answer                           | `/copy` copies its Markdown, even mid-reply or in a side chat                         |
@@ -42,7 +43,11 @@ If access expires, choose **Sign in** or **Not now**. For browser sign-in, ata o
 
 **Esc** closes a command list or stops a reply without clearing your text. To type `/new`, `/project`, `/init` or `/quit` over a draft, clear it first with **Ctrl+C**. The next chat keeps your draft. If it has a pending sign-in question or a saved draft, that takes priority; find the other text in **↑** history. Changing models moves a closing side chat's draft to main history.
 
-**Ctrl+D**, `/quit`, SIGTERM and SIGHUP save unsent main text and a queued message in private folder state, not in notes or transcripts. Reopen the conversation (or launch in the same folder and project if there was no conversation) to restore them once. Nothing sends automatically. If both exist, use **↑** from the start of the first line for the queue. Separate terminals save separate drafts; each launch takes the oldest matching draft. Side drafts and masked prompts are not saved. ata warns if text would be redacted or storage fails. A crash or forced kill cannot save a draft.
+**↑** at the start of the first line and **↓** browse earlier prompts, newest first. Main and side chats share the current folder and project's history across restarts. It includes questions, cleared text and drafts moved out of the editor, including side drafts on exit. Recalling a prompt keeps any displaced draft in history. Press **Enter** again to send. `/prompts clear` asks before deleting this scope's history, not conversations or saved drafts.
+
+History is local plain text under the private state directory (`prompts/`, directory 0700, files 0600), never in your notes. It keeps up to 1,000 entries or 8 MiB, whichever fills first. Masked input and text caught by the secret detector are excluded. Detection is not foolproof: use only the masked sign-in prompt for credentials.
+
+**Ctrl+D**, `/quit`, SIGTERM and SIGHUP save the main draft and queue separately from transcripts. Reopen that chat with `/sessions` (`ata -c` for the latest), or launch in the same folder and project if there was no chat. Each launch restores the oldest matching draft once, without sending. Use **Ctrl+P** for displaced text. If sensitive text cannot be saved, repeat **Ctrl+D** or `/quit` to leave anyway. Signals skip confirmation. Storage failures are reported; a crash or forced kill can lose unsaved text.
 
 ## From a conversation to a note
 
