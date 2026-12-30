@@ -937,6 +937,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       },
       t,
       s,
+      scope.home,
     );
     s.throwIfAborted();
     await chooseModel(s, "", provider);

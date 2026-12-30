@@ -1,19 +1,37 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ModelRuntime } from "@code-yeongyu/senpi";
-import { AdmissionFailure, admit, signedIn } from "../src/auth.ts";
+import { AdmissionFailure, admit } from "../src/auth.ts";
 import { type Chat, converse, pendingTurn, restoreChat } from "../src/chat.ts";
 import { login, replyText } from "../src/senpi.ts";
-import { oauthId, oauthProvider } from "./oauth-fixture.ts";
+import { type Account, oauthId, oauthProvider } from "./oauth-fixture.ts";
+import { provider } from "./provider.ts";
 
 const limit = () => AbortSignal.timeout(12000);
 const query = "합성 질문 A";
+type Fixture = Awaited<ReturnType<typeof provider>>;
+const request = (f: Fixture, signal = limit()) => ({
+  home: f.ws.home,
+  provider: oauthId,
+  signal,
+  sessionId: "session-a",
+});
+const choice = (f: Fixture) => join(f.ws.home, "accounts.json");
+const authFile = (f: Fixture) => join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
 
-async function signIn(f: Awaited<ReturnType<typeof oauthProvider>>) {
+async function identify(f: Awaited<ReturnType<typeof oauthProvider>>, pin: string) {
+  const entry = await f.stored();
+  entry.loginId = "shared-login";
+  entry.pinned = pin;
+  for (const slot of entry.accounts) slot.subject = slot.name;
+  await writeFile(authFile(f), JSON.stringify({ [oauthId]: entry }));
+}
+
+async function signIn(f: Awaited<ReturnType<typeof oauthProvider>>, account: Account) {
   const link = Promise.withResolvers<string>();
-  const done = login(oauthId, false, limit(), {
+  const done = login(oauthId, false, limit(), f.ws.home, {
     async prompt() {
       throw new Error("OAuth sign-in must not request an API key");
     },
@@ -22,7 +40,7 @@ async function signIn(f: Awaited<ReturnType<typeof oauthProvider>>) {
     },
   });
   const url = await Promise.race([link.promise, done.then(() => assert.fail("No OAuth link"))]);
-  assert.equal(await f.approve(url, "account-a"), 200);
+  assert.equal(await f.approve(url, account), 200);
   await done;
 }
 
@@ -36,7 +54,7 @@ async function runtime(f: Awaited<ReturnType<typeof oauthProvider>>) {
 
 test("OAuth first send after login makes exactly one request with the logged-in account", async (t) => {
   const f = await oauthProvider(t);
-  await signIn(f);
+  await signIn(f, "account-a");
   f.behavior.answer = "합성 답변 A";
 
   const turn = await converse(f.ws, { turns: [] }, query, { signal: limit() });
@@ -44,6 +62,21 @@ test("OAuth first send after login makes exactly one request with the logged-in 
   assert.equal(replyText(turn.reply), "합성 답변 A");
   assert.deepEqual(f.accounts, ["account-a"]);
   assert.equal(f.requests.length, 1);
+});
+
+test("Fresh sign-in wins over a stale pin without moving it", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a", ["account-a"]);
+  f.refused.add("account-a");
+  await signIn(f, "account-b");
+  f.behavior.answer = "Fresh answer";
+  const turn = await converse(f.ws, { turns: [] }, query, { signal: limit() });
+  assert.equal(replyText(turn.reply), "Fresh answer");
+  assert.deepEqual(f.accounts, ["account-b"]);
+  assert.deepEqual(f.refreshes, []);
+  assert.equal((await f.stored()).pinned, "account-a");
+  assert.equal((await stat(choice(f))).mode & 0o777, 0o600);
+  assert.doesNotMatch(await readFile(choice(f), "utf8"), /access-|refresh-|account-[ab]|login-|default/);
 });
 
 test("Admission failures expose safe reason codes and persist them with the pending turn", async (t) => {
@@ -78,7 +111,7 @@ test("Only a verified busy auth store is rechecked, and the check is cancellable
   t.mock.method(store, "reload", () => reads.shift() ?? "loaded");
   t.mock.method(store, "isCredentialStoreBusy", () => true);
 
-  await admit(rt, { provider: oauthId, signal: limit(), sessionId: "session-a" }, {});
+  await admit(rt, request(f), {});
   assert.deepEqual(reads, []);
 });
 
@@ -96,7 +129,7 @@ test("An unverified busy auth store is not retried", async (t) => {
   t.mock.method(store, "isCredentialStoreBusy", () => false);
 
   await assert.rejects(
-    admit(rt, { provider: oauthId, signal: limit(), sessionId: "session-a" }, {}),
+    admit(rt, request(f), {}),
     (error) => error instanceof AdmissionFailure && error.code === "auth_busy",
   );
   assert.equal(reloads, 1);
@@ -115,11 +148,7 @@ test("A verified busy auth-store recheck can be cancelled", async (t) => {
   });
   t.mock.method(store, "isCredentialStoreBusy", () => true);
   const controller = new AbortController();
-  const pending = admit(
-    rt,
-    { provider: oauthId, signal: controller.signal, sessionId: "session-a" },
-    {},
-  );
+  const pending = admit(rt, request(f, controller.signal), {});
   controller.abort();
 
   await assert.rejects(pending, { name: "AbortError" });
@@ -140,32 +169,29 @@ test("A failed or unverified auth store is not retried and has its own code", as
   t.mock.method(store, "isCredentialStoreBusy", () => true);
 
   await assert.rejects(
-    admit(rt, { provider: oauthId, signal: limit(), sessionId: "session-a" }, {}),
+    admit(rt, request(f), {}),
     (error) => error instanceof AdmissionFailure && error.code === "auth_failed",
   );
   assert.equal(reloads, 1);
 });
 
-test("A pin changed since sign-in and an account changed before refresh have distinct codes", async (t) => {
+test("A missing pinned slot and an account changed before refresh have distinct codes", async (t) => {
   const f = await oauthProvider(t);
   await f.store("account-a");
   const rt = await runtime(f);
-  signedIn(rt, oauthId, "not-the-pinned-slot");
+  await identify(f, "missing");
 
   await assert.rejects(
-    admit(rt, { provider: oauthId, signal: limit(), sessionId: "session-a" }, {}),
+    admit(rt, request(f), {}),
     (error) => error instanceof AdmissionFailure && error.code === "pin_changed",
   );
 
-  signedIn(rt, oauthId, "account-a");
+  await identify(f, "account-a");
   await assert.rejects(
-    admit(
-      rt,
-      { provider: oauthId, signal: limit(), sessionId: "session-a" },
-      { expected: { account: "previous-account" } },
-    ),
+    admit(rt, request(f), { continues: true, expected: { account: "previous-account" } }),
     (error) => error instanceof AdmissionFailure && error.code === "account_changed_before_refresh",
   );
+  assert.equal(f.requests.length, 0);
 });
 
 test("An account change during refresh is rejected before any model request", async (t) => {
@@ -185,8 +211,382 @@ test("An account change during refresh is rejected before any model request", as
   t.mock.method(rt, "getAuth", async () => undefined);
 
   await assert.rejects(
-    admit(rt, { provider: oauthId, signal: limit(), sessionId: "session-a" }, {}),
+    admit(rt, request(f), {}),
     (error) => error instanceof AdmissionFailure && error.code === "account_changed_after_refresh",
   );
   assert.equal(f.requests.length, 0);
 });
+
+async function send(f: Fixture, chat: Chat, confirmed = false, resumeId?: string) {
+  f.behavior.answer = "OK";
+  return converse(f.ws, chat, query, { signal: limit(), confirmed, resumeId });
+}
+
+async function refused(f: Fixture, chat: Chat, resumeId?: string) {
+  const before = f.requests.length;
+  for (const confirmed of [false, true]) {
+    await assert.rejects(
+      send(f, chat, confirmed, resumeId),
+      (e) => e instanceof AdmissionFailure && e.code === "account_changed_before_refresh",
+    );
+    assert.equal(f.requests.length - before, 0);
+  }
+}
+
+test("Stored key reference tracks the resolved bearer across history, side and resume", async (t) => {
+  const f = await provider(t, { syntheticKey: "literal$ATA_TEST_SUFFIX" });
+  const key = "$ATA_TEST_SLOT_KEY";
+  process.env.ATA_TEST_SLOT_KEY = f.secret;
+  t.after(() => {
+    delete process.env.ATA_TEST_SLOT_KEY;
+  });
+  const accounts = [
+    { name: "first", key },
+    { name: "second", key: "spare" },
+  ];
+  await writeFile(
+    authFile(f),
+    JSON.stringify({
+      fixture: { type: "api_key", key, loginId: "shared", pinned: "first", accounts },
+    }),
+  );
+  const chat: Chat = { turns: [] };
+  await send(f, chat);
+  await converse(f.ws, chat, "same account", {
+    signal: limit(),
+    onProgress(label) {
+      if (label.startsWith("Model")) process.env.ATA_TEST_SLOT_KEY = "changed";
+    },
+  });
+  assert.deepEqual(f.authorized, [true, true]);
+  process.env.ATA_TEST_SLOT_KEY = f.secret;
+  f.behavior.mode = "unavailable";
+  await assert.rejects(send(f, chat), /503/);
+  f.behavior.mode = "answer";
+  assert.ok(chat.id);
+  const restored = await restoreChat(f.ws, chat.id, limit());
+  process.env.ATA_TEST_SLOT_KEY = "changed";
+  await refused(f, restored);
+  await refused(f, restored, pendingTurn(chat).id);
+  const before = f.requests.length;
+  await assert.rejects(
+    converse(f.ws, { turns: [] }, "side", {
+      signal: limit(),
+      background: restored.turns,
+      confirmed: true,
+    }),
+    (e) => e instanceof AdmissionFailure && e.code === "account_changed_before_refresh",
+  );
+  assert.equal(f.requests.length, before);
+});
+
+test("Stored to ambient key transition rejects a different bearer until restart", async (t) => {
+  const f = await provider(t);
+  const chat: Chat = { turns: [] };
+  await send(f, chat);
+  await writeFile(authFile(f), "{}");
+  const path = join(f.env.SENPI_CODING_AGENT_DIR, "models.json");
+  const models = JSON.parse(await readFile(path, "utf8"));
+  models.providers.fixture.apiKey = "changed";
+  await writeFile(path, JSON.stringify(models));
+  await refused(f, chat);
+  chat.binding = { ...chat.binding, process: "previous" };
+  await unverified(f, chat);
+});
+
+test("Anonymous access-only substitution needs confirmation", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  const chat: Chat = { turns: [] };
+  await send(f, chat);
+  const entry = await f.stored();
+  entry.access = entry.accounts[1].access;
+  entry.accounts[0].access = entry.access;
+  await writeFile(authFile(f), JSON.stringify({ [oauthId]: entry }));
+  await unverified(f, chat);
+  assert.deepEqual(f.accounts, ["account-a", "account-b"]);
+});
+
+for (const outcome of ["cancel", "timeout", "503", "copied history"]) {
+  test(`Anonymous confirmation does not authorize another message after ${outcome}`, async (t) => {
+    const f = await oauthProvider(t);
+    await f.store("account-a");
+    const chat: Chat = { turns: [] };
+    await send(f, chat);
+    assert.ok(chat.id);
+    const background = (await restoreChat(f.ws, chat.id, limit())).turns;
+    const entry = await f.stored();
+    const sibling = entry.accounts[1];
+    for (const target of [entry, entry.accounts[0]]) {
+      target.access = sibling.access;
+      target.refresh = sibling.refresh;
+    }
+    await writeFile(authFile(f), JSON.stringify({ [oauthId]: entry }));
+    if (outcome === "copied history") {
+      await send(f, chat, true);
+      await send(f, chat);
+      assert.deepEqual(f.accounts, ["account-a", "account-b", "account-b"]);
+    } else {
+      const stop = new AbortController();
+      const name = outcome === "timeout" ? "TimeoutError" : "AbortError";
+      if (outcome === "503") f.behavior.mode = "unavailable";
+      if (outcome === "timeout") {
+        f.behavior.mode = "stall";
+        f.behavior.onStart = () => {
+          const deadline = AbortSignal.timeout(1);
+          deadline.addEventListener("abort", () => stop.abort(deadline.reason), { once: true });
+        };
+      }
+      await assert.rejects(
+        converse(f.ws, chat, "only this", {
+          confirmed: true,
+          signal: AbortSignal.any([limit(), stop.signal]),
+          onProgress(label) {
+            if (outcome === "cancel" && label.startsWith("Model")) stop.abort();
+          },
+        }),
+        outcome === "503" ? /503/ : { name },
+      );
+      assert.equal(f.requests.length, outcome === "cancel" ? 1 : 2);
+      f.behavior.mode = "answer";
+    }
+    const side = outcome === "copied history";
+    const target = side ? { turns: [] } : await restoreChat(f.ws, chat.id, limit());
+    const before = f.requests.length;
+    await assert.rejects(
+      converse(f.ws, target, "different", {
+        signal: limit(),
+        background: side ? background : undefined,
+      }),
+      (e) => e instanceof AdmissionFailure && e.code === "account_unverified",
+    );
+    assert.equal(f.requests.length, before);
+  });
+}
+
+async function unverified(f: Fixture, chat: Chat) {
+  const before = f.requests.length;
+  await assert.rejects(
+    send(f, chat),
+    (e) => e instanceof AdmissionFailure && e.code === "account_unverified",
+  );
+  assert.equal(f.requests.length - before, 0);
+  await send(f, chat, true);
+  assert.equal(f.requests.length - before, 1);
+}
+
+test("A moved pin beats a saved choice; a signed-out choice falls back to the pin", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  await signIn(f, "account-b");
+  const entry = await f.stored();
+  for (const slot of entry.accounts) if (slot.name !== "account-a") slot.signedOut = true;
+  await writeFile(authFile(f), JSON.stringify({ [oauthId]: entry }));
+  await send(f, { turns: [] });
+  await f.store("account-a");
+  await signIn(f, "account-a");
+  const moved = await f.stored();
+  moved.pinned = "account-b";
+  await writeFile(authFile(f), JSON.stringify({ [oauthId]: moved }));
+  await send(f, { turns: [] });
+  assert.deepEqual(f.accounts, ["account-a", "account-b"]);
+});
+
+test("Cancelled login writes no account choice", async (t) => {
+  const f = await oauthProvider(t);
+  const stop = new AbortController();
+  const home = join(f.root, "empty");
+  await assert.rejects(
+    login(oauthId, false, AbortSignal.any([limit(), stop.signal]), home, {
+      async prompt() {
+        return assert.fail("Unexpected prompt");
+      },
+      notify(event) {
+        if (event.type === "auth_url") stop.abort();
+      },
+    }),
+    { name: "AbortError" },
+  );
+  await assert.rejects(stat(join(home, "accounts.json")), { code: "ENOENT" });
+});
+
+test("Invalid account choices block sending until the next login repairs them", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  for (const text of ["{", '{"version":1,"accounts":{"x":{"slot":"plaintext"}}}']) {
+    await writeFile(choice(f), text);
+    await assert.rejects(send(f, { turns: [] }), {
+      message: "accounts.json is invalid. Sign in again with /login.",
+    });
+    assert.equal(f.requests.length, 0);
+  }
+  await signIn(f, "account-b");
+  await send(f, { turns: [] });
+  assert.deepEqual(f.accounts, ["account-b"]);
+});
+
+test("OAuth identity survives restart but a sibling with the same login cannot receive history", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  await identify(f, "account-a");
+  const chat: Chat = { turns: [] };
+  await send(f, chat);
+  assert.ok(chat.id);
+  const restored = await restoreChat(f.ws, chat.id, limit());
+  restored.binding = { ...restored.binding, process: "previous" };
+  await send(f, restored);
+  assert.deepEqual(f.accounts, ["account-a", "account-a"]);
+  await identify(f, "account-b");
+  await refused(f, restored);
+});
+
+test("Resuming a pending turn checks the restored completed conversation separately", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  await identify(f, "account-a");
+  const chat: Chat = { turns: [] };
+  f.behavior.mode = "unavailable";
+  await assert.rejects(send(f, chat), /503/);
+  const { id } = pendingTurn(chat);
+  await identify(f, "account-b");
+  f.behavior.mode = "answer";
+  await send(f, chat);
+  assert.ok(chat.id);
+  await identify(f, "account-a");
+  const restored = await restoreChat(f.ws, chat.id, limit());
+  assert.equal(restored.turns.length, 1);
+  await refused(f, restored, id);
+});
+
+test("Anonymous OAuth renewal survives a failed model request", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  const chat: Chat = { turns: [] };
+  await send(f, chat);
+  const entry = await f.stored();
+  entry.expires = 1;
+  entry.accounts[0].expires = 1;
+  await writeFile(authFile(f), JSON.stringify({ [oauthId]: entry }));
+  f.behavior.mode = "unavailable";
+  await assert.rejects(send(f, chat), /503/);
+  assert.deepEqual(f.refreshes, ["account-a"]);
+  f.behavior.mode = "answer";
+  await converse(f.ws, chat, "next question", { signal: limit() });
+  assert.deepEqual(f.accounts, ["account-a", "account-a", "account-a"]);
+});
+
+for (const identified of [false, true]) {
+  test(`OAuth history continues through renewal and restore (identity: ${identified})`, async (t) => {
+    const f = await oauthProvider(t);
+    await f.store("account-a");
+    if (identified) await identify(f, "account-a");
+    const chat: Chat = { turns: [] };
+    await send(f, chat);
+    const entry = await f.stored();
+    entry.expires = 1;
+    entry.accounts[0].expires = 1;
+    await writeFile(authFile(f), JSON.stringify({ [oauthId]: entry }));
+    await send(f, chat);
+    assert.ok(chat.id);
+    await send(f, await restoreChat(f.ws, chat.id, limit()));
+    assert.deepEqual(f.accounts, ["account-a", "account-a", "account-a"]);
+    assert.deepEqual(f.refreshes, ["account-a"]);
+  });
+}
+
+for (const change of ["restart", "external replacement", "missing binding"]) {
+  test(`Anonymous OAuth continues after ata refresh but needs confirmation after ${change}`, async (t) => {
+    const f = await oauthProvider(t);
+    await f.store("account-a", ["account-a"]);
+    const chat: Chat = { turns: [] };
+    await send(f, chat);
+    await send(f, chat);
+    assert.deepEqual(f.accounts, ["account-a", "account-a"]);
+    assert.deepEqual(f.refreshes, ["account-a"]);
+    if (change === "restart") chat.binding = { ...chat.binding, process: "previous" };
+    if (change === "external replacement") await f.store("account-a");
+    if (change === "missing binding") delete chat.binding;
+    await unverified(f, chat);
+  });
+}
+
+test("Confirming a side chat after anonymous replacement does not authorize the main chat", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  const main: Chat = { turns: [] };
+  await send(f, main);
+  await f.store("account-a");
+  const side: Chat = { turns: [] };
+  const ask = (confirmed: boolean) =>
+    converse(f.ws, side, query, {
+      background: main.turns,
+      signal: limit(),
+      confirmed,
+    });
+  await assert.rejects(
+    ask(false),
+    (e) => e instanceof AdmissionFailure && e.code === "account_unverified",
+  );
+  assert.equal(f.requests.length, 1);
+  await ask(true);
+  await ask(false);
+  assert.equal(f.requests.length, 3);
+  await unverified(f, main);
+});
+
+test("A restored API key needs both slot and login, even with a shared login ID", async (t) => {
+  const f = await provider(t);
+  const entry = {
+    type: "api_key",
+    key: f.secret,
+    loginId: "shared",
+    pinned: "first",
+    accounts: [
+      { name: "first", key: f.secret },
+      { name: "second", key: "different" },
+    ],
+  };
+  const store = () => writeFile(authFile(f), JSON.stringify({ fixture: entry }));
+  await store();
+  const chat: Chat = { turns: [] };
+  await send(f, chat);
+  assert.ok(chat.id);
+  const restored = await restoreChat(f.ws, chat.id, limit());
+  restored.binding = { ...restored.binding, account: "previous", process: "previous" };
+  await send(f, restored);
+  assert.deepEqual(f.authorized, [true, true]);
+  entry.pinned = "second";
+  await store();
+  await refused(f, restored);
+  restored.binding = { ...restored.binding, process: "previous" };
+  await refused(f, restored);
+});
+
+for (const source of ["environment", "models.json"]) {
+  test(`${source} key continues only in process with the same key`, async (t) => {
+    const f = await provider(t);
+    await writeFile(authFile(f), "{}");
+    const path = join(f.env.SENPI_CODING_AGENT_DIR, "models.json");
+    const models = JSON.parse(await readFile(path, "utf8"));
+    if (source === "environment") {
+      process.env.ATA_SYNTHETIC_KEY = f.secret;
+      t.after(() => {
+        delete process.env.ATA_SYNTHETIC_KEY;
+      });
+    }
+    models.providers.fixture.apiKey = source === "environment" ? "$ATA_SYNTHETIC_KEY" : f.secret;
+    await writeFile(path, JSON.stringify(models));
+    const chat: Chat = { turns: [] };
+    await send(f, chat);
+    await send(f, chat);
+    assert.deepEqual(f.authorized, [true, true]);
+    if (source === "environment") {
+      chat.binding = { ...chat.binding, process: "previous" };
+      await unverified(f, chat);
+    } else {
+      models.providers.fixture.apiKey = "replacement";
+      await writeFile(path, JSON.stringify(models));
+      await refused(f, chat);
+    }
+  });
+}

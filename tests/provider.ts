@@ -142,7 +142,7 @@ export async function provider(
   const { getAgentDir } = await import("@code-yeongyu/senpi");
   assert.equal(getAgentDir(), f.env.SENPI_CODING_AGENT_DIR);
   let prompts = 0;
-  await login("fixture", true, AbortSignal.timeout(5000), {
+  await login("fixture", true, AbortSignal.timeout(5000), f.ws.home, {
     async prompt() {
       prompts++;
       return secret;

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { SessionManager } from "@code-yeongyu/senpi";
@@ -32,7 +33,7 @@ type Details = {
   reasoning?: boolean;
   thinking?: Effort;
 };
-export type Turn = Exchange & Details;
+export type Turn = Exchange & Details & { readonly sessionId?: string };
 export type PendingTurn = {
   id: string;
   query: string;
@@ -60,14 +61,19 @@ export type Chat = {
   binding?: Binding;
 };
 type Hooks = {
+  confirmed?: boolean;
   resumeId?: string;
   signal: AbortSignal;
   thinking?: Effort;
   onText?: (delta: string) => void;
   onProgress?: (stage: string) => void;
   onSources?: (items: Evidence[]) => void;
-  background?: Exchange[];
+  background?: (Exchange & Pick<Turn, "binding" | "sessionId">)[];
 };
+
+export function hasProtectedContent(chat: Chat, background?: readonly Exchange[]) {
+  return !!(chat.turns.length || chat.restricted || background?.length);
+}
 
 const dir = (ws: Workspace) => join(ws.state, "conversations");
 
@@ -137,7 +143,14 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
     if (m.role === "assistant" && m.stopReason === "stop") {
       const row = details.turnId ? unanswered.find((p) => p.id === details.turnId) : unanswered.at(-1);
       if (!row) continue;
-      const turn = { ...details, query: row.query, at: row.at, turnId: row.id, reply: m };
+      const turn = {
+        ...details,
+        query: row.query,
+        at: row.at,
+        turnId: row.id,
+        reply: m,
+        sessionId: chat.id,
+      };
       chat.binding = turn.binding;
       if (
         authorized(ws, turn) ||
@@ -241,6 +254,9 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       excerpts: (chat.excerpts?.length ?? 0) - items.length,
     };
     const meta: Details = { sources: [], turnId: row?.id, omissions };
+    const background = hasProtectedContent(chat) ? undefined : hooks.background?.at(-1);
+    const conversation = chat.binding ?? background?.binding;
+    const sessionId = chat.id ?? previous?.sessionId ?? randomUUID();
     try {
       const reply = await respond(ws, {
         mode: side ? "side" : "chat",
@@ -248,7 +264,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         model,
         items,
         signal,
-        sessionId: chat.id,
+        sessionId,
         history: [...(hooks.background ?? []), ...chat.turns],
         scope: { project, revision },
         omissions,
@@ -265,7 +281,11 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         admission: {
           resume: !!retry,
           denied: retry?.denied,
-          expected: retry?.binding ?? chat.binding ?? previous?.binding,
+          continues: hasProtectedContent(chat, hooks.background),
+          backgroundSessionId: background?.sessionId,
+          confirmed: hooks.confirmed,
+          expected: retry ? retry.binding : conversation,
+          conversation,
           accept(binding) {
             meta.binding = binding;
             if (!row) return;
@@ -311,7 +331,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         chat.leaf = sm.getLeafId();
         chat.unanswered = chat.unanswered?.filter((p) => p.id !== row?.id);
       }
-      const turn = { query, at, reply, ...meta };
+      const turn = { query, at, reply, ...meta, sessionId };
       chat.binding = meta.binding;
       chat.turns.push(turn);
       syncPending(chat);

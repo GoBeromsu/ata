@@ -106,6 +106,7 @@ export async function signIn(
   notify: (text: string, link?: URL) => void,
   t: Translate,
   signal: AbortSignal,
+  home: string,
 ) {
   if (raw && !/^[a-z0-9_-]+(?: --api-key)?$/i.test(raw))
     throw new UserError("Use /login or /login provider. Enter secrets only in the masked prompt.");
@@ -165,7 +166,7 @@ export async function signIn(
     ),
   };
   try {
-    await login(choice.provider, choice.apiKey, signal, interaction);
+    await login(choice.provider, choice.apiKey, signal, home, interaction);
   } finally {
     finished.abort();
     notify("");

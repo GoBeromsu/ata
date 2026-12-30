@@ -1,6 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { AuthStorage, type ModelRuntime } from "@code-yeongyu/senpi";
-import { hash, UserError } from "./safety.ts";
+import { z } from "zod";
+import {
+  directory,
+  exclusive,
+  hash,
+  readBounded,
+  replaceOwned,
+  statIfPresent,
+  UserError,
+} from "./safety.ts";
 
 export class DraftRequired extends UserError {
   constructor(
@@ -17,6 +27,7 @@ export type AdmissionFailureCode =
   | "multiple_slots"
   | "pin_changed"
   | "account_unavailable"
+  | "account_unverified"
   | "account_changed_before_refresh"
   | "account_changed_after_refresh";
 
@@ -24,8 +35,10 @@ const admissionMessages: Record<AdmissionFailureCode, string> = {
   auth_busy: "The credential store is busy. Retry after the other sign-in finishes.",
   auth_failed: "The credential store could not be verified. Check Senpi sign-in and retry.",
   multiple_slots: "Multiple accounts are saved. Pin the intended account in Senpi before sending.",
-  pin_changed: "The pinned account changed since sign-in. Verify the pin in Senpi before sending.",
+  pin_changed: "The pinned account is missing. Verify the pin in Senpi before sending.",
   account_unavailable: "The selected account is unavailable. Sign in again before sending.",
+  account_unverified:
+    "Cannot verify the same account for this conversation. Start /new to send without its history.",
   account_changed_before_refresh:
     "The selected account changed before refresh. Verify the account in Senpi before sending.",
   account_changed_after_refresh:
@@ -92,17 +105,128 @@ export function providerFailure(
 // Exact API key continuity is only provable in this process. Never persist a key or
 // a reusable key fingerprint. A new process can still verify an unchanged login ID.
 const processSalt = randomUUID();
-const signIns = new Map<string, { slot?: string; stamp: string }>();
-export function signedIn(rt: ModelRuntime, provider: string, slot?: string) {
-  signIns.set(`${rt.authStorage?.getStoragePath()}:${provider}`, { slot, stamp: randomUUID() });
+const signIns = new Map<string, string>();
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
+const accountSchema = z.strictObject({
+  version: z.literal(1),
+  accounts: z.record(
+    z.string().regex(/^[a-f0-9]{64}:[a-z0-9_-]{1,64}$/),
+    z.strictObject({ slot: digest, pin: digest.optional() }),
+  ),
+});
+
+async function readAccount(
+  path: string,
+  repair = false,
+): Promise<z.infer<typeof accountSchema>["accounts"]> {
+  const info = await statIfPresent(path);
+  if (!info) return {};
+  if (info.isFile() && info.size <= 1048576) {
+    const text = (await readBounded(path, 1048576)).toString();
+    try {
+      const result = accountSchema.safeParse(JSON.parse(text));
+      if (result.success) return result.data.accounts;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+  if (repair) return {};
+  throw new UserError("accounts.json is invalid. Sign in again with /login.");
 }
-export type Binding = { account?: string; login?: string; stamp?: string };
+
+function accountScope(store: AuthStorage, provider: string) {
+  const path = store.getStoragePath();
+  if (!path) throw new AdmissionFailure("auth_failed");
+  const flat = store.get(provider);
+  const pin = flat && "pinned" in flat && typeof flat.pinned === "string" ? flat.pinned : undefined;
+  return { key: `${hash(path)}:${provider}`, pin, pinHash: pin ? hash(pin) : undefined };
+}
+
+export async function saveAccount(
+  rt: ModelRuntime,
+  home: string,
+  login: { readonly provider: string; readonly slot?: string },
+) {
+  if (!rt.authStorage) throw new AdmissionFailure("auth_failed");
+  const { key, pinHash } = accountScope(rt.authStorage, login.provider);
+  signIns.set(key, randomUUID());
+  if (!login.slot) return;
+  const slot = hash(login.slot);
+  const path = join(await directory(home), "accounts.json");
+  await exclusive(path, async () => {
+    const accounts = await readAccount(path, true);
+    accounts[key] = { slot, pin: pinHash };
+    await replaceOwned(path, JSON.stringify({ version: 1, accounts }));
+  });
+}
+const processId = randomUUID();
+// Only the random generation travels with a turn. Its credential proof stays in memory.
+const anonymous = new Map<string, { readonly generation: string; readonly digest: string }>();
+const tokenPair = (c: { readonly access: string; readonly refresh: string }) =>
+  hash(processSalt + JSON.stringify([c.access, c.refresh]));
+export type Binding = {
+  readonly account?: string;
+  readonly login?: string;
+  readonly stamp?: string;
+  readonly slot?: string;
+  readonly ambient?: boolean;
+  readonly process?: string;
+  readonly generation?: string;
+};
 export type Admission = {
+  backgroundSessionId?: string;
   expected?: Binding;
+  conversation?: Binding;
+  continues?: boolean;
+  confirmed?: boolean;
   resume?: boolean;
   denied?: boolean;
   accept?: (binding: Binding) => void;
 };
+
+// A mismatch takes precedence over missing proof, even on a confirmed resend.
+function checkContinuity(admission: Admission, current: Binding, oauth: boolean) {
+  const bindings = [];
+  if (admission.resume) bindings.push(admission.expected);
+  if (admission.continues) bindings.push(admission.resume ? admission.conversation : admission.expected);
+  let unverified = false;
+  for (const prior of bindings) {
+    const sameProcess = prior?.process === processId;
+    if (oauth && !current.account) {
+      if (
+        !prior ||
+        prior.account ||
+        !sameProcess ||
+        !current.slot ||
+        prior.slot !== current.slot ||
+        prior.stamp !== current.stamp ||
+        !current.generation ||
+        prior.generation !== current.generation
+      )
+        unverified = true;
+      continue;
+    }
+    if (!prior || (current.ambient && !sameProcess)) {
+      unverified = true;
+      continue;
+    }
+    if (!oauth && !current.ambient && !sameProcess) {
+      if (!prior.process) unverified = true;
+      else if (
+        (current.login && prior.login && current.login !== prior.login) ||
+        (current.slot && prior.slot && current.slot !== prior.slot)
+      )
+        throw new AdmissionFailure("account_changed_before_refresh");
+      else if (!current.login || !prior.login || !current.slot || !prior.slot) unverified = true;
+      continue;
+    }
+    if (!prior.account || !current.account) unverified = true;
+    else if (prior.account !== current.account)
+      throw new AdmissionFailure("account_changed_before_refresh");
+    else if (current.ambient && !prior.ambient) unverified = true;
+  }
+  if (unverified && !admission.confirmed) throw new AdmissionFailure("account_unverified");
+}
 
 function waitForAuthRetry(signal: AbortSignal) {
   signal.throwIfAborted();
@@ -123,7 +247,7 @@ function waitForAuthRetry(signal: AbortSignal) {
 
 export async function admit(
   rt: ModelRuntime,
-  request: { provider: string; signal: AbortSignal; sessionId?: string },
+  request: { home: string; provider: string; signal: AbortSignal; sessionId?: string },
   admission: Admission,
 ) {
   const { provider, signal, sessionId } = request;
@@ -154,15 +278,18 @@ export async function admit(
   }
   if (state === "busy") throw new AdmissionFailure("auth_busy");
   if (state !== "loaded") throw new AdmissionFailure("auth_failed");
-  const flat = store.get(provider);
+  const { key, pin, pinHash } = accountScope(store, provider);
+  const saved = (await readAccount(join(request.home, "accounts.json")))[key];
   const slots = store.listSlots(provider);
-  const pin = flat && "pinned" in flat ? flat.pinned : undefined;
+  const preferred =
+    saved && saved.pin === pinHash
+      ? slots.find((s) => !s.signedOut && hash(s.name) === saved.slot)
+      : undefined;
   const first = slots[0];
   const sameKey = first?.key && slots.every((s) => s.key === first.key && !s.env);
-  const slot = pin ? slots.find((s) => s.name === pin) : first;
-  const recent = signIns.get(`${store.getStoragePath()}:${provider}`);
-  if (pin && recent?.slot && recent.slot !== pin && !sameKey) throw new AdmissionFailure("pin_changed");
-  if (slots.length > 1 && !pin && !sameKey) throw new AdmissionFailure("multiple_slots");
+  const slot = preferred ?? (pin ? slots.find((s) => s.name === pin) : first);
+  const recent = signIns.get(key);
+  if (!preferred && slots.length > 1 && !pin && !sameKey) throw new AdmissionFailure("multiple_slots");
   if (pin && !slot) throw new AdmissionFailure("pin_changed");
   if (slot?.signedOut) throw new AdmissionFailure("account_unavailable");
   const selected = async (afterRefresh = false) => {
@@ -177,8 +304,8 @@ export async function admit(
       throw new AdmissionFailure(afterRefresh ? "account_changed_after_refresh" : "account_unavailable");
     return credential;
   };
-  const identify = (c: Awaited<ReturnType<typeof selected>>): Binding => {
-    const scope = `${sessionId}:${provider}:`;
+  const scope = `${sessionId}:${provider}:`;
+  const identify = (c: Awaited<ReturnType<typeof selected>>, scope: string): Binding => {
     if (c?.type === "api_key" && c.key)
       return {
         account: hash(processSalt + scope + JSON.stringify([c.key, c.env])),
@@ -193,30 +320,73 @@ export async function admit(
     }
     return {};
   };
-  let credential = await selected();
-  const binding = { ...identify(credential), stamp: recent?.stamp };
-  const prior = admission.expected;
-  if (admission.resume || prior?.account || prior?.login) {
-    const sameLogin = binding.login && binding.login === prior?.login;
-    const sameAccount = binding.account && binding.account === prior?.account;
-    if (!sameAccount && !(sameLogin && (credential?.type === "api_key" || !admission.resume)))
-      throw new AdmissionFailure("account_changed_before_refresh");
-    if (
-      admission.denied &&
-      !(recent && recent.stamp !== prior?.stamp) &&
-      !(binding.login && prior?.login && !sameLogin)
-    )
-      throw new UserError("Sign in to the same account with /login before using /resume.");
+  const credential = await selected();
+  // A pooled slot can still contain a config expression. Resolve it through
+  // the same flat store the request uses, never through the provider's pin.
+  let resolved = credential;
+  if (!credential) {
+    const key = (await rt.getAuth(provider, { signal }))?.auth.apiKey;
+    if (key) resolved = { type: "api_key", key };
+  } else if (credential.type === "api_key" && credential.key && slot?.key === credential.key) {
+    resolved = await AuthStorage.inMemory({ [provider]: credential }).read(provider, { signal });
+    if (resolved?.type !== "api_key" || !resolved.key) throw new AdmissionFailure("account_unavailable");
   }
-  admission.accept?.(binding);
-  if (!credential) return;
-  if (credential.type === "oauth") {
+  const source = admission.backgroundSessionId ? `${admission.backgroundSessionId}:${provider}:` : scope;
+  const identity = identify(resolved, scope);
+  const priorProof = anonymous.get(source);
+  const generation =
+    credential?.type === "oauth" && !identity.account
+      ? priorProof && credential.refresh && priorProof.digest === tokenPair(credential)
+        ? priorProof.generation
+        : randomUUID()
+      : undefined;
+  const binding: Binding = {
+    ...identity,
+    generation,
+    stamp: recent,
+    process: processId,
+    slot: slot ? hash(slot.name) : undefined,
+    ambient: !credential,
+  };
+  // Compare copied history in its original scope, but never authorize the
+  // parent session by confirming a side question.
+  const comparison = source === scope ? binding : { ...binding, ...identify(resolved, source) };
+  checkContinuity(admission, comparison, credential?.type === "oauth");
+  const prior = admission.expected;
+  if (
+    admission.resume &&
+    admission.denied &&
+    !(recent && recent !== prior?.stamp) &&
+    !(binding.login && prior?.login && binding.login !== prior.login)
+  )
+    throw new UserError("Sign in to the same account with /login before using /resume.");
+  if (!generation) admission.accept?.(binding);
+  if (!resolved) return;
+  if (credential?.type === "oauth") {
     // Refresh under Senpi's normal slot lock before isolating this turn. The
     // request runtime must not be able to rotate to a sibling on model 401.
     await rt.getAuth(provider, { slotName: slot?.name, signal });
-    credential = await selected(true);
-    if (!credential || identify(credential).account !== binding.account)
+    const after = await selected(true);
+    if (after?.type !== "oauth" || identify(after, scope).account !== binding.account)
       throw new AdmissionFailure("account_changed_after_refresh");
+    if (generation) {
+      // Senpi binds a completed rotation to both pairs of tokens.
+      if (
+        (credential.refresh !== after.refresh || credential.access !== after.access) &&
+        after.refreshContinuity !==
+          hash(JSON.stringify([credential.access, credential.refresh, after.access, after.refresh]))
+      )
+        throw new AdmissionFailure("account_unverified");
+      // Renewal survives a failed request. Only a completed turn can adopt a new generation.
+      anonymous.set(scope, { generation, digest: tokenPair(after) });
+      admission.accept?.(binding);
+    }
+    return AuthStorage.inMemory({ [provider]: after });
   }
-  return AuthStorage.inMemory({ [provider]: credential });
+  // Keep the compared key literal through the request store's config expansion.
+  const literal =
+    resolved.type === "api_key" && resolved.key
+      ? { ...resolved, key: resolved.key.replace(/^!|\$/g, (match) => `$${match}`) }
+      : resolved;
+  return AuthStorage.inMemory({ [provider]: literal });
 }

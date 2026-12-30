@@ -197,6 +197,7 @@ test("The native ChatGPT OAuth prompt receives a persistent Senpi installation I
         "chatgpt-subscription",
         false,
         AbortSignal.any([controller.signal, AbortSignal.timeout(6500)]),
+        f.ws.home,
         {
           async prompt(question) {
             if (question.type === "select") return "siwc";

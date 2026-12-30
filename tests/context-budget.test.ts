@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@code-yeongyu/senpi";
+import { AdmissionFailure } from "../src/auth.ts";
 import { type Chat, converse, pendingTurn, restoreChat, withChatScope } from "../src/chat.ts";
 import { withScope } from "../src/scope.ts";
 import { palette } from "../src/terminal/design.ts";
@@ -29,8 +30,15 @@ test("Legacy sessions remain readable but untracked history cannot enter a proje
   const ws = withChatScope(f.ws, () => ({ project: "new", revision: "2" }));
   const restricted = await restoreChat(ws, sm.getSessionId(), options().signal);
   assert.equal(restricted.turns.length, 0);
+  assert.equal(restricted.restricted, 1);
   f.behavior.answer = "fresh";
-  await converse(ws, restricted, "new query", options());
+  await assert.rejects(
+    converse(ws, restricted, "new query", options()),
+    (error) => error instanceof AdmissionFailure && error.code === "account_unverified",
+  );
+  assert.equal(f.requests.length, 1);
+  await converse(ws, restricted, "new query", { ...options(), confirmed: true });
+  assert.equal(f.requests.length, 2);
   assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /OLD_/);
 });
 

@@ -10,7 +10,7 @@ import {
   SettingsManager,
   type ToolDefinition,
 } from "@code-yeongyu/senpi";
-import { type Admission, admit, modelRejected, providerFailure, signedIn } from "./auth.ts";
+import { type Admission, admit, modelRejected, providerFailure, saveAccount } from "./auth.ts";
 import type { Workspace } from "./config.ts";
 import {
   authorized,
@@ -78,7 +78,13 @@ export async function loginOptions(signal: AbortSignal) {
     .sort((a, b) => Number(a.apiKey) - Number(b.apiKey) || a.label.localeCompare(b.label));
 }
 
-export async function login(provider: string, apiKey: boolean, signal: AbortSignal, ui?: Interaction) {
+export async function login(
+  provider: string,
+  apiKey: boolean,
+  signal: AbortSignal,
+  home: string,
+  ui?: Interaction,
+) {
   if (!/^[a-z0-9_-]{1,64}$/.test(provider)) throw new UserError("Choose a Senpi provider ID.");
   if (!ui && (!process.stdin.isTTY || !process.stderr.isTTY))
     throw new UserError(
@@ -129,7 +135,8 @@ export async function login(provider: string, apiKey: boolean, signal: AbortSign
         },
       },
     );
-    signedIn(rt, provider, slot);
+    signal.throwIfAborted();
+    await saveAccount(rt, home, { provider, slot });
     return { provider, authenticated: true };
   } catch (error) {
     signal.throwIfAborted();
@@ -293,7 +300,11 @@ export async function respondCore(
     if (job.admission) {
       if (!rt.getPhysicalModel(provider, modelId))
         throw new UserError("Choose a physical model with /model before sending.");
-      const credentials = await admit(rt, { provider, signal, sessionId: job.sessionId }, job.admission);
+      const credentials = await admit(
+        rt,
+        { home: ws.home, provider, signal, sessionId: job.sessionId },
+        job.admission,
+      );
       if (credentials?.get(provider)?.type === "oauth") settingsManager.setRetryEnabled(false);
       if (credentials) rt = await runtime(signal, settingsManager, credentials);
     }

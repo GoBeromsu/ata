@@ -37,6 +37,7 @@ for (const mode of ["local", "ssh", "failure"]) {
       },
       english,
       limit(),
+      f.ws.home,
     );
     await Promise.race([ready.promise, done]);
     assert.ok(active);
@@ -87,6 +88,7 @@ test("Rejected pinned refresh, cancelled callback and anonymous re-login preserv
       },
       english,
       AbortSignal.any([limit(), stop.signal]),
+      f.ws.home,
     ),
     { name: "AbortError" },
   );
@@ -100,6 +102,7 @@ test("Rejected pinned refresh, cancelled callback and anonymous re-login preserv
     },
     english,
     limit(),
+    f.ws.home,
   );
   const url = await Promise.race([ready.promise, done.then(() => assert.fail("Missing callback"))]);
   await f.approve(url.href, "account-b");
@@ -125,7 +128,7 @@ test("A busy callback port is actionable without printing the provider error or 
     throw new Error("EADDRINUSE private diagnostic");
   });
   await assert.rejects(
-    signIn(oauthId, noPrompt, (text) => assert.equal(text, ""), english, limit()),
+    signIn(oauthId, noPrompt, (text) => assert.equal(text, ""), english, limit(), f.ws.home),
     (error) =>
       error instanceof Error && /port is busy/.test(error.message) && !error.message.includes("private"),
   );
@@ -151,7 +154,7 @@ test("Reauthentication sends nothing; explicit retry reuses one user ID and actu
   const { id } = pendingTurn(chat);
   await assert.rejects(converse(f.ws, chat, question, { signal: limit(), resumeId: id }), /Sign in/);
   assert.equal(pendingTurn(chat).attempt, 1);
-  await login("fixture", true, limit(), { prompt: async () => f.secret, notify() {} });
+  await login("fixture", true, limit(), f.ws.home, { prompt: async () => f.secret, notify() {} });
   const restored = await restoreChat(f.ws, chat.id, limit());
   assert.equal(f.requests.length, 1);
   f.behavior.mode = "answer";
@@ -192,7 +195,7 @@ test("Explicit turn ID completes only the selected failure across restart", asyn
   const restored = await restoreChat(f.ws, chat.id, limit());
   const second = restored.unanswered?.[1];
   assert.ok(second);
-  await login("fixture", true, limit(), { prompt: async () => f.secret, notify() {} });
+  await login("fixture", true, limit(), f.ws.home, { prompt: async () => f.secret, notify() {} });
   f.behavior.mode = "answer";
   f.behavior.answer = "합성 답변 B";
   await converse(f.ws, restored, second.query, { signal: limit(), resumeId: second.id });
@@ -209,7 +212,7 @@ test("A second 401 stops with account guidance and no further retries", async (t
   f.behavior.mode = "expired";
   const chat: Chat = { turns: [] };
   await assert.rejects(converse(f.ws, chat, question, { signal: limit() }), /401/);
-  await login("fixture", true, limit(), { prompt: async () => f.secret, notify() {} });
+  await login("fixture", true, limit(), f.ws.home, { prompt: async () => f.secret, notify() {} });
   const retry = { signal: limit(), resumeId: pendingTurn(chat).id };
   await assert.rejects(
     converse(f.ws, chat, question, retry),
@@ -328,7 +331,7 @@ for (const outcome of ["answer", "expired"]) {
     await assert.rejects(converse(f.ws, chat, question, { signal: limit() }), /401.*login/);
     assert.ok(chat.id);
     const restored = await restoreChat(f.ws, chat.id, limit());
-    await login("fixture", true, limit(), { prompt: async () => f.secret, notify() {} });
+    await login("fixture", true, limit(), f.ws.home, { prompt: async () => f.secret, notify() {} });
     f.behavior.mode = outcome;
     f.behavior.answer = "ok";
     const retry = () => converse(f.ws, restored, question, { signal: limit(), resumeId: id });

@@ -28,7 +28,7 @@ async function ask(ws: Workspace, thinking?: Effort) {
 async function signIn(f: Awaited<ReturnType<typeof oauthProvider>>, account: Account) {
   const events: string[] = [];
   const link = Promise.withResolvers<string>();
-  const done = login(oauthId, false, limit(), {
+  const done = login(oauthId, false, limit(), f.ws.home, {
     async prompt() {
       throw new Error("The OAuth flow must not ask for a key");
     },

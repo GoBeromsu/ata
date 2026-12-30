@@ -415,6 +415,7 @@ command
       provider ?? (opts.apiKey ? "openai" : "chatgpt-subscription"),
       !!opts.apiKey,
       AbortSignal.any([signal, AbortSignal.timeout(600000)]),
+      homePath(flags()),
     );
     print(result, `Signed in to ${result.provider}. Choose a model with ata models and ata model.`);
   });
