@@ -54,17 +54,20 @@ export async function checkKey(
       redirect: "error",
       signal: AbortSignal.any([signal, AbortSignal.timeout(3500)]),
     });
-    await response.body?.cancel();
-    if (
-      response.status === 401 ||
-      response.status === 403 ||
-      (response.status === 400 && model.api === "google-generative-ai")
-    )
-      return "rejected";
-    return response.ok ? "accepted" : "unchecked";
+    if (!response.ok || !response.headers.get("content-type")?.includes("application/json")) {
+      await response.body?.cancel();
+      return response.status === 401 ? "rejected" : "unchecked";
+    }
+    const body: unknown = await response.json();
+    return body &&
+      typeof body === "object" &&
+      (("data" in body && Array.isArray(body.data)) || ("models" in body && Array.isArray(body.models)))
+      ? "accepted"
+      : "unchecked";
   } catch (error) {
     signal.throwIfAborted();
-    if (error instanceof TypeError || error instanceof DOMException) return "unchecked";
+    if (error instanceof TypeError || error instanceof DOMException || error instanceof SyntaxError)
+      return "unchecked";
     throw error;
   }
 }

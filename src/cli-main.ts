@@ -420,10 +420,40 @@ command
   .action(async (provider: string | undefined, opts: { apiKey?: boolean }) => {
     interactive();
     const { model } = (await conversationOnly({ home: flags().home })).config;
-    const { login } = await import("./senpi.ts");
+    const { login, runtime } = await import("./senpi.ts");
     const ko = koreanUI();
+    const { inventory, activeRow } = await import("./accounts.ts");
+    const id = provider ?? (opts.apiKey ? "openai" : "chatgpt-subscription");
+    const home = homePath(flags());
+    const existing = await inventory(await runtime(signal), {
+      home,
+      provider: id,
+      signal,
+      interactive: true,
+    });
+    if (existing.rows.length || existing.external) {
+      const { select } = await import("@inquirer/prompts");
+      const current =
+        activeRow(existing)?.label ?? existing.external ?? (ko ? "저장 계정" : "Saved accounts");
+      const action = await select(
+        {
+          message: `${existing.title} · ${current}`,
+          choices: [
+            { value: "keep", name: ko ? "이 계정 계속 사용" : "Keep using this account" },
+            { value: "add", name: ko ? "다른 계정 추가" : "Add another account" },
+            { value: "logout", name: ko ? "로그아웃" : "Sign out" },
+          ],
+        },
+        { signal },
+      );
+      if (action === "keep") return print({}, ko ? "유지했습니다." : "Kept.");
+      if (action === "logout") {
+        const { signOut } = await import("./cli-accounts.ts");
+        return print({}, await signOut({ home, provider: id, signal }, ko));
+      }
+    }
     const result = await login(
-      provider ?? (opts.apiKey ? "openai" : "chatgpt-subscription"),
+      id,
       !!opts.apiKey,
       AbortSignal.any([signal, AbortSignal.timeout(600000)]),
       homePath(flags()),
@@ -435,17 +465,20 @@ command
       : ko
         ? "ata models 와 ata model 로 모델을 선택하세요."
         : "Choose a model with ata models and ata model.";
-    const { runtime } = await import("./senpi.ts");
-    const { inventory, activeRow } = await import("./accounts.ts");
     const list = await inventory(await runtime(signal), {
       home: homePath(flags()),
       provider: result.provider,
       signal,
+      interactive: true,
     });
     const label = activeRow(list)?.label;
-    const signed = ko
-      ? `${list.title}${label ? ` · ${label.replace(/^Account /, "계정 ")}` : ""} 로그인 완료`
-      : `Signed in to ${list.title}${label ? ` as ${label}` : ""}.`;
+    const signed = opts.apiKey
+      ? ko
+        ? `${list.title} · ${label ?? ""} 키 저장됨 (모델 목록 조회 성공)`
+        : `Key saved for ${list.title} · ${label ?? ""} (model list retrieved).`
+      : ko
+        ? `${list.title}${label ? ` · ${label.replace(/^Account /, "계정 ")}` : ""} 로그인 완료`
+        : `Signed in to ${list.title}${label ? ` as ${label}` : ""}.`;
     print(
       result,
       `${result.authenticated ? signed : ko ? "키 저장됨 (확인하지 못함)" : "Key saved (not checked)."} ${next}`,
@@ -661,28 +694,33 @@ Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
       const scope = (await resolveWorkspace(f, process.cwd())) ?? (await conversationOnly(f));
       if (!f.local && scope.config.model) {
         const { converse } = await import("./chat.ts");
+        const { accountView } = await import("./account-display.ts");
         const { replyText } = await import("./senpi.ts");
         const { reason } = await import("./reply-flow.ts");
         const korean = (f.lang ?? process.env.ATA_LANG ?? "en").startsWith("ko");
         const chat: Chat = { turns: [] };
         const { ws, project } = await limited(scope, true);
         let announced = 0;
-        const { reply, sources, usage, partial } = await converse(skilled(ws), chat, query, {
-          signal,
-          onRetry(wait) {
-            if (!wait || wait.attempt === announced) return;
-            announced = wait.attempt;
-            const cause =
-              reason(wait.cause, (k, e) => (korean ? k : e)) +
-              (wait.cause === "timeout" ? ` (${wait.elapsed}s)` : "");
-            process.stderr.write(
-              korean
-                ? `${cause} · ${wait.seconds}초 후 재시도 (${wait.attempt}/3)\n`
-                : `${cause}. Trying again in ${wait.seconds}s (${wait.attempt} of 3)\n`,
-            );
-          },
-          thinking: ws.config.effort,
-        });
+        const { reply, sources, usage, partial } = await accountView.run(
+          { print: (text) => process.stderr.write(text) },
+          () =>
+            converse(skilled(ws), chat, query, {
+              signal,
+              onRetry(wait) {
+                if (!wait || wait.attempt === announced) return;
+                announced = wait.attempt;
+                const cause =
+                  reason(wait.cause, (k, e) => (korean ? k : e)) +
+                  (wait.cause === "timeout" ? ` (${wait.elapsed}s)` : "");
+                process.stderr.write(
+                  korean
+                    ? `${cause} · ${wait.seconds}초 후 재시도 (${wait.attempt}/3)\n`
+                    : `${cause}. Trying again in ${wait.seconds}s (${wait.attempt} of 3)\n`,
+                );
+              },
+              thinking: ws.config.effort,
+            }),
+        );
         const summary = replyText(reply);
         const refs = sources.flatMap((ref, i) =>
           summary.includes(`[${i + 1}]`) ? [`[${i + 1}] ${redact(ref.title)}`] : [],

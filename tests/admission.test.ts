@@ -8,7 +8,7 @@ import { AdmissionFailure, admit } from "../src/auth.ts";
 import { type Chat, converse, pendingTurn, restoreChat } from "../src/chat.ts";
 import { login, replyText } from "../src/senpi.ts";
 import { type Account, oauthId, oauthProvider } from "./oauth-fixture.ts";
-import { provider } from "./provider.ts";
+import { provider, selectFirstKey } from "./provider.ts";
 
 const limit = () => AbortSignal.timeout(12000);
 const query = "합성 질문 A";
@@ -21,6 +21,26 @@ const request = (f: Fixture, signal = limit()) => ({
 });
 const choice = (f: Fixture) => join(f.ws.home, "accounts.json");
 const authFile = (f: Fixture) => join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+
+for (const code of [403, 302, 200, 400]) {
+  test(`Account review: inconclusive model list ${code} neither rejects nor follows`, async (t) => {
+    const f = await provider(t);
+    const { runtime } = await import("../src/model-runtime.ts");
+    const { checkKey } = await import("../src/key-check.ts");
+    const rt = await runtime(limit());
+    f.behavior.checkStatus = code;
+    f.behavior.html = code === 200;
+    if (code === 400) {
+      const model = rt.getModels("fixture")[0];
+      assert.ok(model);
+      t.mock.method(rt, "getModels", () => [{ ...model, api: "google-generative-ai" }]);
+    }
+    const outcome = await checkKey(rt, "fixture", { key: f.secret, signal: limit() });
+    assert.equal(f.behavior.redirectHits, 0);
+    assert.equal(f.checks.length, 2);
+    assert.equal(outcome, "unchecked");
+  });
+}
 
 async function identify(f: Awaited<ReturnType<typeof oauthProvider>>, pin: string) {
   const entry = await f.stored();
@@ -140,7 +160,7 @@ test("Account removal: deleting a third account cannot revive a choice overridde
   assert.deepEqual(f.accounts, ["account-b"]);
 });
 
-test("Account selection: identical labels stay distinct, expired is visible and signed-out is hidden", async (t) => {
+test("Account selection: identical labels stay distinct, renewable and signed-out rows differ", async (t) => {
   const f = await oauthProvider(t);
   await f.store("account-a", ["account-a"]);
   const entry = await f.stored();
@@ -149,10 +169,11 @@ test("Account selection: identical labels stay distinct, expired is visible and 
   await writeFile(authFile(f), JSON.stringify({ [oauthId]: entry }));
   const before = await readFile(authFile(f));
   const { inventory } = await import("../src/accounts.ts");
-  const list = await inventory(await runtime(f), request(f));
+  const list = await inventory(await runtime(f), { ...request(f), interactive: true });
   assert.equal(list.rows.length, 2);
   const [a, b] = list.rows;
-  assert.ok(a?.expired && a.active && b && !b.active && !b.expired);
+  assert.ok(a?.active && !a.signInAgain && b && !b.active && !b.signInAgain);
+  assert.ok(a.label.includes("Duplicate") && b.label.includes("Duplicate"));
   assert.notEqual(a.label, b.label);
   assert.ok(await b.select());
   assert.ok(before.equals(await readFile(authFile(f))));
@@ -425,6 +446,7 @@ test("Stored key reference tracks the resolved bearer across history, side and r
       fixture: { type: "api_key", key, loginId: "shared", pinned: "first", accounts },
     }),
   );
+  await selectFirstKey(f.ws.home);
   const chat: Chat = { turns: [] };
   await send(f, chat);
   await converse(f.ws, chat, "same account", {
@@ -757,6 +779,7 @@ test("A restored API key needs both slot and login, even with a shared login ID"
   };
   const store = () => writeFile(authFile(f), JSON.stringify({ fixture: entry }));
   await store();
+  await selectFirstKey(f.ws.home);
   const chat: Chat = { turns: [] };
   await send(f, chat);
   assert.ok(chat.id);

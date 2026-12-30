@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { AuthStorage, type ModelRuntime } from "@code-yeongyu/senpi";
 import { z } from "zod";
+import { accountId, accountLabel, accountView, destination } from "./account-display.ts";
 import { PassingError } from "./reply-flow.ts";
 import {
   directory,
@@ -36,6 +37,7 @@ export type AdmissionFailureCode =
   | "auth_busy"
   | "auth_failed"
   | "multiple_slots"
+  | "screen_changed"
   | "pin_changed"
   | "account_unavailable"
   | "account_unverified"
@@ -46,7 +48,8 @@ const admissionMessages: Record<AdmissionFailureCode, string> = {
   sign_in_required: "Sign in again before sending this question.",
   auth_busy: "The credential store is busy. Retry after the other sign-in finishes.",
   auth_failed: "The credential store could not be verified. Check Senpi sign-in and retry.",
-  multiple_slots: "Choose a saved account with /accounts.",
+  multiple_slots: "Open ata and use /accounts to choose a saved account.",
+  screen_changed: "Account changed. Check the account and press Enter again.",
   pin_changed: "The pinned account is missing. Sign in again to choose an account.",
   account_unavailable: "The selected account is unavailable. Sign in again before sending.",
   account_unverified: "Cannot confirm the account for this conversation.",
@@ -153,6 +156,10 @@ const processSalt = randomUUID();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const accountSchema = z.strictObject({
   version: z.literal(1),
+  labels: z
+    .record(digest, z.strictObject({ seen: z.string().date(), name: z.string().max(48).optional() }))
+    .default({}),
+  printed: z.record(digest, digest).default({}),
   accounts: z.record(
     z.string().regex(/^[a-f0-9]{64}:[a-z0-9_-]{1,64}$/),
     z
@@ -161,23 +168,36 @@ const accountSchema = z.strictObject({
   ),
 });
 
-async function readAccount(
-  path: string,
-  repair = false,
-): Promise<z.infer<typeof accountSchema>["accounts"]> {
+async function readAccount(path: string, repair = false): Promise<z.infer<typeof accountSchema>> {
   const info = await statIfPresent(path);
-  if (!info) return {};
+  if (!info) return { version: 1, accounts: {}, labels: {}, printed: {} };
   if (info.isFile() && info.size <= 1048576) {
     const text = (await readBounded(path, 1048576)).toString();
     try {
       const result = accountSchema.safeParse(JSON.parse(text));
-      if (result.success) return result.data.accounts;
+      if (result.success) return result.data;
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
     }
   }
-  if (repair) return {};
+  if (repair) return { version: 1, accounts: {}, labels: {}, printed: {} };
   throw new UserError("accounts.json is invalid. Sign in again with /login.");
+}
+
+export async function rememberLabels(home: string, ids: readonly string[], rename?: string) {
+  const path = join(await directory(home), "accounts.json");
+  return exclusive(path, async () => {
+    const data = await readAccount(path);
+    const today = new Date().toISOString().slice(0, 10);
+    let changed = false;
+    for (const id of ids) {
+      if (data.labels[id] && rename === undefined) continue;
+      data.labels[id] = { seen: data.labels[id]?.seen ?? today, name: rename };
+      changed = true;
+    }
+    if (changed) await replaceOwned(path, JSON.stringify(data));
+    return data.labels;
+  });
 }
 
 function accountScope(store: AuthStorage, provider: string) {
@@ -196,16 +216,20 @@ export async function saveAccount(
   if (!rt.authStorage) throw new AdmissionFailure("auth_failed");
   const { key, pinHash } = accountScope(rt.authStorage, login.provider);
   if (!login.slot) return;
+  const storePath = rt.authStorage.getStoragePath();
+  if (storePath && !login.selecting)
+    refusedRefresh.delete(accountId(storePath, login.provider, login.slot));
   const slot = hash(login.slot);
   const path = join(await directory(home), "accounts.json");
   await exclusive(path, async () => {
-    const accounts = await readAccount(path, !login.selecting);
+    const data = await readAccount(path, !login.selecting);
+    const { accounts } = data;
     accounts[key] = {
       slot,
       pin: pinHash,
       signIn: login.selecting ? accounts[key]?.signIn : randomUUID(),
     };
-    await replaceOwned(path, JSON.stringify({ version: 1, accounts }));
+    await replaceOwned(path, JSON.stringify(data));
   });
 }
 
@@ -221,7 +245,10 @@ export async function forgetAccount(
   const { key, pinHash } = accountScope(store, removal.provider);
   const path = join(await directory(home), "accounts.json");
   await exclusive(path, async () => {
-    const accounts = await readAccount(path);
+    const data = await readAccount(path);
+    const { accounts } = data;
+    const storePath = store.getStoragePath();
+    if (storePath) delete data.labels[accountId(storePath, removal.provider, removal.name)];
     const saved = accounts[key];
     if (!removal.active || removal.active === removal.name) {
       // A null choice requires a deliberate selection even with a sole survivor.
@@ -231,7 +258,7 @@ export async function forgetAccount(
       // Only carry the effective choice across the removal of a different pinned slot.
       saved.pin = pinHash;
     } else if (saved?.slot === hash(removal.name)) delete accounts[key];
-    await replaceOwned(path, JSON.stringify({ version: 1, accounts }));
+    await replaceOwned(path, JSON.stringify(data));
   });
 }
 const processId = randomUUID();
@@ -365,8 +392,11 @@ export async function checkedStore(rt: ModelRuntime, signal: AbortSignal) {
 
 export async function selection(store: AuthStorage, home: string, provider: string) {
   const { key, pin, pinHash } = accountScope(store, provider);
-  const saved = (await readAccount(join(home, "accounts.json")))[key];
-  const slots = store.listSlots(provider).filter((s) => !s.signedOut);
+  const { accounts, labels } = await readAccount(join(home, "accounts.json"));
+  const saved = accounts[key];
+  const all = store.listSlots(provider);
+  const missing = saved && !all.some((s) => hash(s.name) === saved.slot);
+  const slots = all.filter((s) => !s.signedOut);
   const preferred =
     saved && saved.pin === pinHash ? slots.find((s) => hash(s.name) === saved.slot) : undefined;
   const first = slots[0];
@@ -374,12 +404,12 @@ export async function selection(store: AuthStorage, home: string, provider: stri
   const slot = preferred ?? (pin ? slots.find((s) => s.name === pin) : first);
   const recent = saved?.signIn;
   const failure =
-    (saved === null && slots.length) || (!preferred && slots.length > 1 && !pin && !sameKey)
+    ((saved === null || missing) && slots.length) || (!preferred && slots.length > 1 && !pin && !sameKey)
       ? "multiple_slots"
       : pin && !slot
         ? "pin_changed"
         : undefined;
-  return { slots, pin, slot: failure ? undefined : slot, recent, failure } as const;
+  return { slots, pin, slot: failure ? undefined : slot, recent, failure, labels } as const;
 }
 
 export async function admit(
@@ -389,7 +419,7 @@ export async function admit(
 ) {
   const { provider, signal, sessionId } = request;
   const store = await checkedStore(rt, signal);
-  const { slot, recent, failure } = await selection(store, request.home, provider);
+  const { slot, recent, failure, slots, labels } = await selection(store, request.home, provider);
   if (failure) throw new AdmissionFailure(failure);
   const selected = async (afterRefresh = false) => {
     let credential: Awaited<ReturnType<typeof store.readSlot>> | undefined;
@@ -420,6 +450,27 @@ export async function admit(
     return {};
   };
   const credential = await selected();
+  const view = accountView.getStore();
+  const number = slot ? slots.indexOf(slot) + 1 : 0;
+  const path = store.getStoragePath();
+  if (!path) throw new AdmissionFailure("auth_failed");
+  const id = accountId(path, provider, slot?.name ?? "");
+  // The projection can carry a provider-level name. Only the selected pool
+  // slot names the destination, including after a token refresh.
+  const actual =
+    slot && credential?.type === "oauth"
+      ? { ...slot, ...credential, name: slot.name }
+      : slot && credential?.type === "api_key"
+        ? store.listSlots(provider).find((s) => s.name === slot.name)
+        : slot;
+  if (slot && !actual) throw new AdmissionFailure("account_unavailable");
+  const target = {
+    proof: destination(rt, provider, actual),
+    label: () =>
+      actual
+        ? accountLabel(actual, number, labels[id])
+        : (rt.getProviderAuthStatus(provider).source ?? ""),
+  };
   // A pooled slot can still contain a config expression. Resolve it through
   // the same flat store the request uses, never through the provider's pin.
   let resolved = credential;
@@ -450,6 +501,8 @@ export async function admit(
   // Compare copied history in its original scope, but never authorize the
   // parent session by confirming a side question.
   const comparison = source === scope ? binding : { ...binding, ...identify(resolved, source) };
+  const changed = resolved && view?.show?.(target);
+  if (changed && !admission.continues) throw new AdmissionFailure("screen_changed");
   if (admission.anchor && !resolved) throw new AdmissionFailure("sign_in_required");
   if (admission.anchor)
     checkContinuity(
@@ -458,6 +511,7 @@ export async function admit(
       credential?.type === "oauth",
     );
   checkContinuity(admission, comparison, credential?.type === "oauth");
+  if (changed) throw new AdmissionFailure("screen_changed");
   const refused = admission.refused;
   const prior =
     refused?.binding ?? (admission.resume && admission.denied ? admission.expected : undefined);
@@ -481,7 +535,15 @@ export async function admit(
   if (credential?.type === "oauth") {
     // Refresh under Senpi's normal slot lock before isolating this turn. The
     // request runtime must not be able to rotate to a sibling on model 401.
-    await rt.getAuth(provider, { slotName: slot?.name, signal });
+    try {
+      await rt.getAuth(provider, { slotName: slot?.name, signal });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (providerFailure(provider, error) instanceof AuthenticationFailed)
+        refusedRefresh.set(id, target.proof);
+      throw error;
+    }
+    refusedRefresh.delete(id);
     const after = await selected(true);
     if (after?.type !== "oauth" || identify(after, scope).account !== binding.account)
       throw new AdmissionFailure("account_changed_after_refresh");
@@ -497,6 +559,15 @@ export async function admit(
       anonymous.set(scope, { generation, digest: tokenPair(after) });
       admission.accept?.(binding);
     }
+    if (view?.print) await printChoice(request.home, { id, path, provider, number }, view.print);
+    if (slot && (credential.refresh !== after.refresh || credential.access !== after.access)) {
+      const renewed = { ...slot, ...after, name: slot.name };
+      view?.show?.({
+        ...target,
+        proof: destination(rt, provider, renewed),
+        label: () => accountLabel(renewed, number, labels[id]),
+      });
+    }
     return AuthStorage.inMemory({ [provider]: after });
   }
   // Keep the compared key literal through the request store's config expansion.
@@ -504,5 +575,25 @@ export async function admit(
     resolved.type === "api_key" && resolved.key
       ? { ...resolved, key: resolved.key.replace(/^!|\$/g, (match) => `$${match}`) }
       : resolved;
+  if (view?.print) await printChoice(request.home, { id, path, provider, number }, view.print);
   return AuthStorage.inMemory({ [provider]: literal });
+}
+
+export const refusedRefresh = new Map<string, string>();
+async function printChoice(
+  home: string,
+  choice: { id: string; path: string; provider: string; number: number },
+  print: (text: string) => void,
+) {
+  const file = join(await directory(home), "accounts.json");
+  await exclusive(file, async () => {
+    const data = await readAccount(file);
+    const key = hash(choice.path);
+    const previous = data.printed[key];
+    if (previous === choice.id) return;
+    data.printed[key] = choice.id;
+    await replaceOwned(file, JSON.stringify(data));
+    if (previous)
+      print(`${choice.provider} · ${choice.number ? `Account ${choice.number}` : "configured key"}\n`);
+  });
 }

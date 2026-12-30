@@ -16,7 +16,8 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import wordWrap from "wrap-ansi";
-import { activeRow, inventory } from "../accounts.ts";
+import { accountView, type Destination } from "../account-display.ts";
+import { activeRow, type Inventory, inventory } from "../accounts.ts";
 import { type AuditItem, watchAudit } from "../audit.ts";
 import {
   AdmissionFailure,
@@ -138,6 +139,7 @@ function recoveryAction(
       return protectedChat ? "confirm" : "fresh";
     case "auth_busy":
     case "auth_failed":
+    case "screen_changed":
       return "notice";
     default:
       return error.code satisfies never;
@@ -225,6 +227,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
   const privateHistory = new Map<string, string[]>();
   let history = prompts(scope, privateHistory);
   let exitWarning = "";
+  const blockedLogin = new WeakSet<object>();
+  const privateInput = t(
+    "입력을 폐기했습니다. 키는 가려진 입력란에만 입력하세요. Esc 취소",
+    "Input discarded. Use the masked prompt for keys. Esc to cancel.",
+  );
+  let providerNames: readonly string[] = [];
   function makeEditor(side = false) {
     const available = catalog.filter(({ name }) => {
       if (side)
@@ -264,6 +272,20 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const browse = navigator(editor, (text) => history.remember(text));
     editor.onChange = (text) => {
       browse.finish();
+      const login = /^\s*\/(?:login|logi|log|lo|l)[ \t]+(\S*)([\s\S]*)$/i.exec(editor.getExpandedText());
+      if (login) {
+        const provider = (login[1] ?? "").toLowerCase();
+        const rest = (login[2] ?? "").trim();
+        if (
+          (provider && !providerNames.some((id) => id.startsWith(provider))) ||
+          !"--api-key".startsWith(rest)
+        ) {
+          blockedLogin.add(editor);
+          editor.setText("");
+          message = privateInput;
+          return;
+        }
+      }
       if (room.editor === editor) deliberate.clear();
       if (
         exitWarning &&
@@ -317,6 +339,17 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let linkPage = 0;
   let signedOut = false;
   let activeLabel = "";
+  let shownAccount: string | undefined;
+  const screen = {
+    show(next: Destination) {
+      const changed = shownAccount !== next.proof;
+      shownAccount = next.proof;
+      signedOut = false;
+      const label = next.label();
+      activeLabel = t(label.replace(/^Account /, "계정 "), label);
+      return changed;
+    },
+  };
   let managingAccounts = false;
   let unsent = "";
   let retry: string | undefined;
@@ -577,16 +610,31 @@ export async function terminal(options: Options, signal: AbortSignal) {
     );
   }
 
-  const accounts = accountMenu(scope.home, choose, t);
+  const accounts = accountMenu(scope.home, choose, t, displayList);
+  function displayList(list: Inventory) {
+    const row = activeRow(list);
+    const name = row ? accounts.label(row) : (list.external ?? "");
+    if (list.provider === scope.config.model?.split("/")[0]) {
+      shownAccount = list.proof;
+      activeLabel = name;
+      if (name) signedOut = false;
+    }
+    return { title: list.title, name };
+  }
   async function accountLabel(provider: string, s: AbortSignal) {
     const { runtime } = await import("../senpi.ts");
-    const list = await inventory(await runtime(s), { provider, home: scope.home, signal: s });
-    const row = activeRow(list);
-    return { title: list.title, name: row ? accounts.label(row) : (list.external ?? "") };
+    const list = await inventory(await runtime(s), {
+      provider,
+      home: scope.home,
+      signal: s,
+      interactive: true,
+    });
+    return displayList(list);
   }
   async function displayAccount(s: AbortSignal) {
     const provider = scope.config.model?.split("/")[0];
     activeLabel = "";
+    shownAccount = undefined;
     if (!provider || s.aborted) return;
     try {
       activeLabel = (await accountLabel(provider, s)).name;
@@ -917,6 +965,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
         return refresh();
       }
       if (matchesKey(data, Key.ctrl("d"))) return leave();
+      if (!panel && blockedLogin.has(room.editor)) {
+        if (isEscape || interrupt || enter) blockedLogin.delete(room.editor);
+        message = privateInput;
+        return refresh();
+      }
       if (exitWarning && (panel || isEscape)) {
         exitWarning = "";
         return refresh();
@@ -1479,6 +1532,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
                 account_unverified: "이 대화의 계정을 확인할 수 없습니다.",
                 auth_busy: "인증 저장소가 사용 중입니다. 잠시 후 다시 보내세요.",
                 auth_failed: "인증 저장소를 확인할 수 없습니다.",
+                screen_changed: "계정이 변경되었습니다. 계정을 확인하고 Enter를 다시 누르세요.",
               }[error.code],
               error.message,
             )
@@ -1525,7 +1579,14 @@ export async function terminal(options: Options, signal: AbortSignal) {
             action === "confirm"
               ? `${reason} ${t("계속하면 이 대화의 이전 메시지도 현재 계정으로 전송합니다.", "Continuing sends earlier messages in this chat to the current account.")}`
               : reason;
-          const { value } = await choose({ title, choices, fixed: true }, s);
+          const { value } = await choose(
+            {
+              title: action !== "login" && activeLabel ? `${title}\n${activeLabel}` : title,
+              choices,
+              fixed: true,
+            },
+            s,
+          );
           s.throwIfAborted();
           if (value === "keep") return;
           if (value === "login") {
@@ -1632,46 +1693,48 @@ export async function terminal(options: Options, signal: AbortSignal) {
     target.done = import("../chat.ts")
       .then(async ({ converse }) => {
         const prior = recovery?.pending;
-        await converse(scope, target.chat, question, {
-          queued: send.queued,
-          onRetry(wait) {
-            target.countdown = wait;
-            if (!wait) target.started = performance.now();
-            refresh();
-          },
-          onPending(id) {
-            target.activeId = id;
-            refresh();
-          },
-          onFailedTurn(id) {
-            failedId = id;
-          },
-          resumeId,
-          recovery: recovery ? true : undefined,
-          refused: recovery?.refused,
-          confirmed: send.confirmed,
-          supersedes:
-            !resumeId && prior && target.chat.unanswered?.includes(prior)
-              ? [prior.id, ...(prior.supersedes ?? [])]
-              : undefined,
-          parent: target.parent,
-          signal: s,
-          thinking: level,
-          background: target.background,
-          onText: (delta) => {
-            target.stream += delta;
-            if (room === target && !scroll.isFollowingEnd) newOutput = true;
-            refresh();
-          },
-          onProgress: (label) => {
-            target.progress = label;
-            refresh();
-          },
-          onSources: (items) => {
-            if (room === target)
-              navigate({ title: question, items, caption: t("원문 발췌", "Source excerpts") });
-          },
-        });
+        await accountView.run(screen, () =>
+          converse(scope, target.chat, question, {
+            queued: send.queued,
+            onRetry(wait) {
+              target.countdown = wait;
+              if (!wait) target.started = performance.now();
+              refresh();
+            },
+            onPending(id) {
+              target.activeId = id;
+              refresh();
+            },
+            onFailedTurn(id) {
+              failedId = id;
+            },
+            resumeId,
+            recovery: recovery ? true : undefined,
+            refused: recovery?.refused,
+            confirmed: send.confirmed,
+            supersedes:
+              !resumeId && prior && target.chat.unanswered?.includes(prior)
+                ? [prior.id, ...(prior.supersedes ?? [])]
+                : undefined,
+            parent: target.parent,
+            signal: s,
+            thinking: level,
+            background: target.background,
+            onText: (delta) => {
+              target.stream += delta;
+              if (room === target && !scroll.isFollowingEnd) newOutput = true;
+              refresh();
+            },
+            onProgress: (label) => {
+              target.progress = label;
+              refresh();
+            },
+            onSources: (items) => {
+              if (room === target)
+                navigate({ title: question, items, caption: t("원문 발췌", "Source excerpts") });
+            },
+          }),
+        );
         target.sideRefusals?.delete(question);
         if (target.cleared && normalizeQuestion(target.cleared) === question) target.cleared = undefined;
         continueQueue = true;
@@ -1860,7 +1923,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       : await choose(
           {
             title: provider
-              ? `${success}   /   ${t("모델 선택", "Choose a model")}`
+              ? `${success}\n${t("모델 선택", "Choose a model")}`
               : [t("모델 선택", "Choose a model"), activeLabel].filter(Boolean).join(" · "),
             choices: available.map((value) => {
               const slash = value.indexOf("/");
@@ -1944,7 +2007,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const { title, name } = await accountLabel(provider, s);
     const success =
       typeof result !== "string"
-        ? t("키 저장됨 (확인하지 못함)", "Key saved (not checked)")
+        ? result.listed
+          ? t(
+              `${title} · ${name} 키 저장됨 (모델 목록 조회 성공)`,
+              `Key saved for ${title} · ${name} (model list retrieved)`,
+            )
+          : t("키 저장됨 (확인하지 못함)", "Key saved (not checked)")
         : t(`${name} 로그인 완료 · ${title}`, `Signed in as ${name} · ${title}`);
     if (scope.config.model?.startsWith(`${provider}/`)) {
       signedOut = false;
@@ -2536,9 +2604,29 @@ export async function terminal(options: Options, signal: AbortSignal) {
         ? command.task(request)
         : restore !== undefined
           ? openSession(request, restore)
-          : submit(text, request, raw)
+          : accountView.run(screen, () => submit(text, request, raw))
     )
       .catch((error) => {
+        if (
+          error instanceof AdmissionFailure &&
+          (error.code === "screen_changed" ||
+            error.code === "account_changed_before_refresh" ||
+            error.code === "multiple_slots")
+        ) {
+          if (raw) restoreText(room, raw);
+          if (error.code === "multiple_slots") {
+            const provider = scope.config.model?.split("/")[0];
+            if (provider) room.deferred = () => run(`/accounts ${provider}`);
+          }
+          message =
+            error.code === "account_changed_before_refresh"
+              ? t(
+                  "계정이 변경되어 이전 대화를 보내지 않았습니다.",
+                  "Account changed. Earlier messages were not sent.",
+                )
+              : t("계정이 변경되었습니다. 계정을 확인하고 Enter를 다시 누르세요.", error.message);
+          return;
+        }
         if (error instanceof RejectedQuestion && raw !== undefined) {
           history.remember(raw, false);
           restoreText(room, raw);
@@ -2635,6 +2723,14 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const limit = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
     reasoning = await effortsOf(scope.config.model, limit);
     await displayAccount(limit);
+    if (!options.local && !limit.aborted) {
+      const { loginOptions } = await import("../senpi.ts");
+      try {
+        providerNames = (await loginOptions(limit)).map((o) => o.provider);
+      } catch (error) {
+        if (!limit.aborted && !(error instanceof UserError)) throw error;
+      }
+    }
     ui.start();
     process.stdin.prependListener("data", paste.observe);
     watchNotes();

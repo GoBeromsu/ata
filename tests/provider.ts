@@ -7,6 +7,19 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { fixture } from "./fixture.ts";
 
+// Replacing the synthetic pool also removes the initial sign-in's chosen slot.
+export async function selectFirstKey(home: string) {
+  const { inventory } = await import("../src/accounts.ts");
+  const { runtime } = await import("../src/model-runtime.ts");
+  const signal = AbortSignal.timeout(5000);
+  const list = await inventory(await runtime(signal), { home, provider: "fixture", signal });
+  assert.equal(
+    list.rows.some((row) => row.active),
+    false,
+  );
+  assert.ok(await list.rows[0]?.select());
+}
+
 type Packet = {
   model: string;
   messages: { role: string; content: unknown }[];
@@ -45,6 +58,8 @@ export async function provider(
     servedModel: "fixture",
     retryAfter: "",
     checkStatus: 200,
+    redirectHits: 0,
+    html: false,
     cut: () => {},
     pieces: [] as string[],
     onStart: () => {},
@@ -53,8 +68,17 @@ export async function provider(
     let raw = "";
     req.setEncoding("utf8");
     for await (const chunk of req) raw += chunk;
+    if (req.url === "/redirected") {
+      behavior.redirectHits++;
+      return res.end();
+    }
     if (req.method === "GET" && req.url === "/v1/models") {
       checks.push(!raw && req.headers.authorization === `Bearer ${secret}`);
+      if (behavior.checkStatus === 302) res.setHeader("Location", "/redirected");
+      if (behavior.html) {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        return res.end("<html>Login</html>");
+      }
       res.writeHead(behavior.checkStatus, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ data: [] }));
     }

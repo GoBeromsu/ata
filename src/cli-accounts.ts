@@ -22,13 +22,13 @@ export async function listAccounts(request: Request, interactive: boolean, ko: b
   const rows = [];
   const lines: string[] = [];
   for (const provider of providers) {
-    const list = await inventory(rt, { ...request, provider });
+    const list = await inventory(rt, { ...request, provider, interactive });
     for (const row of list.rows) {
-      const { number, active, expired, pinned } = row;
-      rows.push({ provider, number, active, expired, pinned, source: list.kind });
+      const { number, active, signInAgain, pinned } = row;
+      rows.push({ provider, number, active, signInAgain, pinned, source: list.kind });
       const label = interactive ? row.label : `Account ${number}`;
       lines.push(
-        `${list.title}  ${active ? "✓" : " "} ${ko ? label.replace(/^Account /, "계정 ") : label}${expired ? (ko ? " (만료)" : " (expired)") : ""}`,
+        `${list.title}  ${active ? "✓" : " "} ${ko ? label.replace(/^Account /, "계정 ") : label}${signInAgain ? (ko ? " (다시 로그인)" : " (Sign in again)") : ""}`,
       );
     }
     if (list.external) {
@@ -70,7 +70,7 @@ export async function signOut(request: Request, ko: boolean) {
             { signal },
           );
   }
-  const load = () => inventory(rt, { ...request, provider, signal });
+  const load = () => inventory(rt, { ...request, provider, signal, interactive: true });
   const list = await load();
   if (list.external)
     return t(

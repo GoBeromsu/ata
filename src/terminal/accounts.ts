@@ -1,16 +1,17 @@
-import { type Account, activeRow, inventory } from "../accounts.ts";
+import { type Account, activeRow, type Inventory, inventory } from "../accounts.ts";
 import { checkedStore } from "../auth.ts";
 import { runtime } from "../model-runtime.ts";
-import { clean, redact, UserError } from "../safety.ts";
+import { UserError } from "../safety.ts";
 import type { Select } from "./choose.ts";
 import type { Translate } from "./design.ts";
 
-export function accountMenu(home: string, choose: Select, t: Translate) {
-  const aliases = new Map<string, string>();
-  const label = (row: Account) => {
-    const alias = aliases.get(row.id);
-    return alias ? `${row.number}. ${alias}` : t(row.label.replace(/^Account /, "계정 "), row.label);
-  };
+export function accountMenu(
+  home: string,
+  choose: Select,
+  t: Translate,
+  display: (list: Inventory) => void,
+) {
+  const label = (row: Account) => t(row.label.replace(/^Account /, "계정 "), row.label);
   const changed = t(
     "계정이 변경되었습니다. 목록을 다시 확인하세요.",
     "Accounts changed. Review the current list.",
@@ -38,7 +39,11 @@ export function accountMenu(home: string, choose: Select, t: Translate) {
               )
             ).value;
     }
-    const load = () => inventory(rt, { home, provider, signal });
+    async function load() {
+      const current = await inventory(rt, { home, provider, signal, interactive: true });
+      display(current);
+      return current;
+    }
     let list = await load();
     const { title } = list;
     const add = { add: provider };
@@ -51,6 +56,7 @@ export function accountMenu(home: string, choose: Select, t: Translate) {
           {
             title: t(`${title} · ${current} 사용 중`, `${title}: signed in as ${current}`),
             fixed: true,
+            loginAction: true,
             choices: [
               { value: "keep", label: t("이 계정 계속 사용", "Keep using this account") },
               { value: "add", label: t("다른 계정 추가", "Add another account") },
@@ -90,7 +96,7 @@ export function accountMenu(home: string, choose: Select, t: Translate) {
               ...list.rows.map((row) => ({
                 value: String(row.number),
                 label: `${row.active ? "✓ " : ""}${label(row)}`,
-                description: row.expired ? t("만료", "Expired") : undefined,
+                description: row.signInAgain ? t("다시 로그인", "Sign in again") : undefined,
               })),
               ...(mode === "logout" && list.rows.length
                 ? []
@@ -99,7 +105,10 @@ export function accountMenu(home: string, choose: Select, t: Translate) {
             hint:
               mode === "logout"
                 ? t("Enter 로그아웃 확인   Esc 취소", "Enter review sign-out   Esc cancel")
-                : t("Enter 선택  Del 로그아웃  ^R 이름 변경", "Enter use  Del sign out  ^R rename"),
+                : t(
+                    "Enter 선택  Del 로그아웃  ^R 이름  Esc 취소",
+                    "Enter use  Del sign out  ^R rename  Esc cancel",
+                  ),
           },
           signal,
         );
@@ -108,10 +117,11 @@ export function accountMenu(home: string, choose: Select, t: Translate) {
         if (!row) throw new UserError(changed);
         if (value.startsWith("rename:")) {
           const name = await choose(
-            { title: t("이번 실행에서 사용할 이름", "Name for this session"), visibleInput: true },
+            { title: t("계정 이름", "Account name"), visibleInput: true },
             signal,
           );
-          aliases.set(row.id, redact(clean(name.value)).trim().slice(0, 48));
+          notice = (await row.rename(name.value)) ? "" : changed;
+          list = await load();
           continue;
         }
         if (mode === "logout" || value.startsWith("delete:")) target = row;
@@ -146,7 +156,6 @@ export function accountMenu(home: string, choose: Select, t: Translate) {
         if (confirm.value !== "remove") return {};
         const result = await target.remove();
         if (result !== "changed") {
-          aliases.delete(target.id);
           const after = await load();
           const warning =
             result === "unconfirmed"

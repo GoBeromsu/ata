@@ -1,28 +1,35 @@
 import { isDeepStrictEqual } from "node:util";
 import type { ModelRuntime } from "@code-yeongyu/senpi";
 import { listSlots, projectSlot, removeSlot } from "@earendil-works/pi-ai/auth/pool/slots";
-import { z } from "zod";
-import { AdmissionFailure, checkedStore, forgetAccount, saveAccount, selection } from "./auth.ts";
-import { clean, hash, redact, UserError } from "./safety.ts";
+import { accountId, accountLabel, destination } from "./account-display.ts";
+import {
+  AdmissionFailure,
+  checkedStore,
+  forgetAccount,
+  refusedRefresh,
+  rememberLabels,
+  saveAccount,
+  selection,
+} from "./auth.ts";
+import { clean, redact, UserError } from "./safety.ts";
 
-type Request = { readonly home: string; readonly provider: string; readonly signal: AbortSignal };
+type Request = {
+  readonly home: string;
+  readonly provider: string;
+  readonly signal: AbortSignal;
+  readonly interactive?: boolean;
+};
 type Removal = "changed" | "removed" | "unconfirmed";
 export type Inventory = Awaited<ReturnType<typeof inventory>>;
 export type Account = Inventory["rows"][number];
 export const activeRow = (list: Inventory) => list.rows.find((row) => row.active);
-const profile = z.object({
-  signedInAt: z.number().int().positive().max(8640000000000000).optional(),
-  profile: z
-    .object({ email: z.string().optional(), subscriptionType: z.string().optional() })
-    .optional(),
-});
 
 // Never serialize the private presentation or the credential captured by these actions.
 export async function inventory(rt: ModelRuntime, request: Request) {
   const { provider, home, signal } = request;
   if (!/^[a-z0-9_-]{1,64}$/.test(provider)) throw new UserError("Choose a provider.");
   const store = await checkedStore(rt, signal);
-  const { slots, pin, slot: active } = await selection(store, home, provider);
+  const { slots, pin, slot: active, labels: known } = await selection(store, home, provider);
   const shown = store.get(provider);
   const source = rt.getProviderAuthStatus(provider).source;
   const external = slots.length
@@ -33,22 +40,36 @@ export async function inventory(rt: ModelRuntime, request: Request) {
         ? "models.json"
         : undefined;
   const definition = rt.getProvider(provider);
+  if (!definition && !shown && !external)
+    throw new UserError("Unknown provider. Use ata account to list saved providers.");
   const title = clean(definition?.auth?.oauth?.name || definition?.name || provider);
   const all = listSlots(shown);
   if (new Set(all.map((s) => s.name)).size !== all.length) throw new AdmissionFailure("auth_failed");
+  const path = store.getStoragePath();
+  if (!path) throw new AdmissionFailure("auth_failed");
+  const ids = slots.map((s) => accountId(path, provider, s.name));
+  let labels = known;
+  if (request.interactive && ids.some((id) => !known[id])) {
+    try {
+      labels = await rememberLabels(home, ids);
+    } catch (error) {
+      // A read-only profile still supports session-only model selection.
+      // Do not mask errors for deliberate writes such as a rename.
+      if (
+        !(
+          error instanceof Error &&
+          "code" in error &&
+          ["EACCES", "EPERM", "EROFS"].includes(String(error.code))
+        )
+      )
+        throw error;
+    }
+  }
   const rows = slots.map((slot, index) => {
     const { name } = slot;
     const number = index + 1;
-    const metadata = profile.safeParse(slot).data;
-    const info = metadata?.profile;
-    const label = redact(
-      clean(slot.displayName || slot.email || info?.email || info?.subscriptionType || ""),
-    )
-      .replace(/\s+/g, " ")
-      .trim();
-    const date = metadata?.signedInAt
-      ? new Date(metadata.signedInAt).toISOString().slice(0, 10)
-      : undefined;
+    const id = accountId(path, provider, name);
+    const proof = destination(rt, provider, slot);
     const pinned = name === pin;
     const selected = name === active?.name;
     const current = () => {
@@ -60,11 +81,17 @@ export async function inventory(rt: ModelRuntime, request: Request) {
     };
     return {
       number,
-      label: label ? `${number}. ${label}` : `Account ${number}${date ? ` · ${date}` : ""}`,
-      id: hash(`${store.getStoragePath()}:${provider}:${name}`),
+      label: request.interactive ? accountLabel(slot, number, labels[id]) : `Account ${number}`,
+      id,
+      proof,
       active: selected,
       pinned,
-      expired: slot.expires !== undefined && slot.expires <= Date.now(),
+      signInAgain: refusedRefresh.get(id) === proof,
+      async rename(value: string) {
+        if (!current()) return false;
+        await rememberLabels(home, [id], redact(clean(value)).replace(/\s+/g, " ").trim().slice(0, 48));
+        return true;
+      },
       async select() {
         if (!current()) return false;
         await saveAccount(rt, home, { provider, slot: name, selecting: true });
@@ -96,6 +123,7 @@ export async function inventory(rt: ModelRuntime, request: Request) {
         if (store.reload() !== "loaded" || store.listSlots(provider).some((s) => s.name === name))
           throw new AdmissionFailure("auth_failed");
         await forgetAccount(store, home, { provider, name, active: active?.name });
+        refusedRefresh.delete(id);
         const oauth = definition?.auth?.oauth;
         if (credential?.type === "oauth" && oauth?.revoke) {
           try {
@@ -112,5 +140,12 @@ export async function inventory(rt: ModelRuntime, request: Request) {
       },
     };
   });
-  return { provider, title, rows, external, kind: shown?.type };
+  return {
+    provider,
+    title,
+    rows,
+    external,
+    kind: shown?.type,
+    proof: destination(rt, provider, active),
+  };
 }

@@ -5,9 +5,47 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { fixture } from "./fixture.ts";
-import { provider } from "./provider.ts";
+import { provider, selectFirstKey } from "./provider.ts";
 
 const cli = resolve("src/cli.ts");
+test("Account review: print reports only transitions on stderr and explains missing choices", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "Ready";
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const data = JSON.parse(await readFile(file, "utf8"));
+  const entry = data.fixture;
+  entry.accounts = [
+    { name: "default", key: f.secret },
+    { name: "second", key: crypto.randomUUID() },
+  ];
+  entry.pinned = "default";
+  const ask = () =>
+    promisify(execFile)(process.execPath, [cli, "--model", "fixture/fixture", "-p", "Hello"], {
+      env: f.env,
+      timeout: 18000,
+    });
+  await writeFile(file, JSON.stringify(data));
+  assert.equal((await ask()).stderr, "");
+  entry.pinned = "second";
+  await writeFile(file, JSON.stringify(data));
+  const second = await ask();
+  assert.match(second.stderr, /fixture.*Account 2/);
+  assert.equal(second.stdout.trim(), "Ready");
+  assert.equal((await ask()).stderr, "");
+  entry.accounts.shift();
+  await writeFile(file, JSON.stringify(data));
+  await assert.rejects(ask(), (error: Error & { stderr: string }) =>
+    /open ata.*\/accounts/i.test(error.stderr),
+  );
+  assert.equal(f.requests.length, 3);
+});
+test("Account review: shell rejects an unknown provider", async (t) => {
+  const f = await provider(t);
+  await assert.rejects(
+    invoke(f.env, "account", "nosuch"),
+    (e: Error & { code: number; stderr: string }) => e.code === 1 && /Unknown provider/.test(e.stderr),
+  );
+});
 test("Print retry keeps progress off stdout and returns only one answer", async (t) => {
   const f = await provider(t);
   f.behavior.mode = "retry";
@@ -61,6 +99,7 @@ test("Account JSON lists the active stored key without credentials or labels", a
   const data = JSON.parse(await readFile(path, "utf8"));
   data.fixture.accounts = [{ name: "internal", key: f.secret, displayName: "Private label" }];
   await writeFile(path, JSON.stringify(data));
+  await selectFirstKey(f.ws.home);
   const rows = await invoke(f.env, "account", "fixture");
   assert.equal(rows.length, 1);
   assert.equal(rows[0].active, true);

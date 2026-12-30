@@ -173,10 +173,14 @@ export function hud(
     combined ? `${metric}    ${hint}` : hint || (visibleWidth(metric) <= width ? metric : ""),
   );
   const space = w - visibleWidth(info) - visibleWidth(end);
+  // Keep the account number and folder together on narrow screens. Dates
+  // remain available in the full account list.
+  const short =
+    folder && space < 42
+      ? opts.account?.replace(/^((?:Account|계정) \d+) · \d{4}-\d\d-\d\d$/, "$1")
+      : opts.account;
   const account =
-    opts.account && space >= 13
-      ? p.mist("  ·  ") + p.quiet(clipped(opts.account, Math.min(26, space - 7)))
-      : "";
+    short && space >= 13 ? p.mist("  ·  ") + p.quiet(clipped(short, Math.min(26, space - 7))) : "";
   const left = space - visibleWidth(account);
   const place =
     (folder && left >= 13 ? p.mist("  /  ") + p.quiet(clipped(folder, Math.min(26, left - 8))) : "") +

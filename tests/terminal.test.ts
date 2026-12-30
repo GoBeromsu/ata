@@ -982,7 +982,7 @@ test("One masked login in a PTY authenticates two later turns in a fresh termina
   const result = await login.pty.waitExit();
   assert.ok(!login.bytes().includes(f.secret));
   assert.equal(result.exitCode, 0);
-  assert.match(login.bytes(), /Signed in to fixture[^\n]*fixture\/fixture/);
+  assert.match(login.bytes(), /Key saved for fixture[^\n]*model list retrieved[^\n]*fixture\/fixture/);
   const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "en"]);
   await term.see(/Type your message/);
   await term.enter("/ask retrieval");

@@ -22,6 +22,8 @@ type Question = {
   fixed?: boolean;
   accounts?: boolean;
   visibleInput?: boolean;
+  providers?: readonly string[];
+  loginAction?: boolean;
 };
 export type Select = (q: Question, signal: AbortSignal) => Promise<{ value: string; save: boolean }>;
 export type Panel = {
@@ -30,7 +32,10 @@ export type Panel = {
 };
 
 export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Panel) => void): Select {
-  return async ({ title, choices, filter, hint, save, fixed, accounts, visibleInput }, signal) => {
+  return async (
+    { title, choices, filter, hint, save, fixed, accounts, visibleInput, providers, loginAction },
+    signal,
+  ) => {
     signal.throwIfAborted();
     const { promise, resolve, reject } = Promise.withResolvers<{ value: string; save: boolean }>();
     // Unmount at once: the keys after Enter can arrive in the same chunk and are not for this list.
@@ -48,6 +53,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
     const cancel = () => reject(new DOMException("Cancelled", "AbortError"));
     let list: SelectList | undefined;
     let shown: string | undefined;
+    let discarded = false;
     let current = 8;
     function update() {
       if (!choices) return;
@@ -75,7 +81,12 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
           current = height;
           update();
         }
-        const info = hint ?? t("↑↓ 이동   Enter 선택   Esc 취소", "↑↓ move   Enter select   Esc cancel");
+        const info = discarded
+          ? t(
+              "입력 폐기 · 키는 가려진 입력란에만 입력하세요. Esc 취소",
+              "Discarded. Use the masked prompt. Esc cancel",
+            )
+          : (hint ?? t("↑↓ 이동   Enter 선택   Esc 취소", "↑↓ move   Enter select   Esc cancel"));
         const tips = save
           ? t("Ctrl+S 기본 폴더와 모델로 저장", "Ctrl+S set default folder and model")
           : "";
@@ -94,6 +105,10 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
       },
       handleInput(data) {
         if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) return cancel();
+        if ((providers || loginAction) && data.startsWith("\x1b[200~")) {
+          discarded = true;
+          return;
+        }
         if (data === "\n") return;
         if (list && choices) {
           if (accounts && (matchesKey(data, Key.delete) || matchesKey(data, Key.ctrl("r")))) {
@@ -116,6 +131,13 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
         }
         if (fixed) return;
         input.handleInput(data);
+        if (providers) {
+          const value = input.getValue().toLowerCase();
+          if (!providers.some((name) => name.toLowerCase().includes(value))) {
+            input.setValue("");
+            discarded = true;
+          }
+        }
         update();
       },
     });
@@ -156,6 +178,7 @@ export async function signIn(
               await choose(
                 {
                   title: t("로그인", "Sign in"),
+                  providers: options.flatMap((o) => [o.provider, o.label]),
                   choices: options.map((row, i) => ({
                     value: String(i),
                     label: row.label,
@@ -206,7 +229,7 @@ export async function signIn(
       interaction,
       t("ko", "en") === "ko",
     );
-    return result.authenticated ? choice.provider : { provider: choice.provider };
+    return choice.apiKey ? { provider: choice.provider, listed: result.authenticated } : choice.provider;
   } finally {
     finished.abort();
     notify("");

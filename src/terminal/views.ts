@@ -207,8 +207,12 @@ function sections(t: Translate) {
     "",
     `## ${t("저장 계정", "Saved accounts")}`,
     t(
-      "/accounts 에서 ✓는 사용 중인 계정입니다. Enter로 선택, Ctrl+R로 이번 실행의 이름 변경, Del로 로그아웃합니다. /logout 은 다른 Senpi 프로그램의 로그인도 해제하므로 기본값은 유지입니다.",
-      "/accounts marks the current account with ✓. Enter selects, Ctrl+R renames for this session, Del signs out. /logout defaults to Keep because it affects other Senpi programs too.",
+      "/accounts 에서 ✓는 사용 중인 계정입니다. Enter 선택, Ctrl+R 이름 저장, Del 로그아웃, Esc 취소. 이름은 로그아웃할 때 지워집니다. /logout 은 다른 Senpi 프로그램에도 적용되므로 기본값은 유지입니다.",
+      "/accounts marks the current account with ✓. Enter selects, Ctrl+R saves a name until sign-out, Del signs out, Esc cancels. /logout defaults to Keep because it affects other Senpi programs too.",
+    ),
+    t(
+      "다른 곳에서 계정이 바뀌면 전송을 보류합니다. 계정을 확인하고 Enter를 다시 누르세요. 모델 목록 조회 성공은 대화 권한을 보장하지 않습니다.",
+      "If the account changed elsewhere, check it before pressing Enter again. Retrieving the model list does not verify chat access.",
     ),
     t(
       "/login 에서 계정을 추가합니다. Ctrl+U 전체 링크, Ctrl+B 브라우저 열기, Ctrl+Y 링크 복사. API 키는 가려진 입력란에만 넣으세요. 확인하지 못한 키는 저장해도 인증이 보장되지 않습니다.",
