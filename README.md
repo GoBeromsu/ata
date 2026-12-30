@@ -15,6 +15,8 @@ ata
 
 Use `/login` to connect a provider through Senpi, then choose a model. **Enter** selects it and remembers it for every folder and restart. **Ctrl+S** also saves the current folder as your default. `--model` and `/model off` apply to one session; `ata model off` clears the remembered model. `ata .` explicitly opens the current folder.
 
+The reasoning effort you choose with **Shift+Tab** or `/thinking` is remembered the same way, also for `ata -p`. The status line shows the level that will be sent. If a model does not support your level, ata uses that model's default and keeps your choice for the others. A reopened chat keeps the effort of its last turn. An effort chosen while `--model` is in use lasts for that session.
+
 A question asked in any folder, in the terminal or with `ata -p`, can send relevant excerpts to the remembered model's provider. Opening ata sends it nothing. To keep a folder local, start with `ata --local`. `/search` needs no account.
 
 Alternatively, install with `bun add --global --ignore-scripts https://github.com/GoBeromsu/ata/releases/latest/download/ata.tgz`. Node is still required to run the CLI. Updates require both commands on PATH pointing to the same global npm installation or standard `~/.bun` installation. Remove competing installations before updating.
@@ -30,10 +32,13 @@ If access expires, choose **Sign in** or **Not now**. For browser sign-in, ata o
 | Clear and recall text                          | **Esc** twice within 800 ms or **Ctrl+C** · **↑** brings it back                      |
 | Undo an edit                                   | **Ctrl+-** or **Ctrl+_**                                                              |
 | Open commands or delete to the end of the line | **Ctrl+K** opens commands only in an empty editor                                     |
+| Copy the last answer                           | `/copy` copies its Markdown, even mid-reply or in a side chat                         |
 | Inspect citations and usage                    | **Ctrl+O** · `/read 1` previews · `/open 1` opens in the system editor                |
 | Start fresh or return to a chat                | `/new` · **Ctrl+R** or `/sessions`                                                    |
 | Stop a reply or retry it                       | **Esc** · `/resume`                                                                   |
 | See commands or exit                           | `/` · **Ctrl+D**                                                                      |
+
+`/copy` leaves out the question and the source list. Over SSH or without a desktop clipboard, ata can only ask your terminal to copy, so paste to check.
 
 **Esc** closes a command list or stops a reply without clearing your text. To type `/new`, `/project`, `/init` or `/quit` over a draft, clear it first with **Ctrl+C**. The next chat keeps your draft. If it has a pending sign-in question or a saved draft, that takes priority; find the other text in **↑** history. Changing models moves a closing side chat's draft to main history.
 

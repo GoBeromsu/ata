@@ -46,6 +46,8 @@ export async function openInEditor(ws: Workspace, path: string, signal: AbortSig
   );
 }
 
+export const overSsh = () =>
+  !!(process.env.SSH_TTY || process.env.SSH_CLIENT || process.env.SSH_CONNECTION);
 export async function openLogin(url: URL, signal: AbortSignal) {
   if (url.protocol !== "https:" || url.username || url.password)
     throw new UserError("Invalid login URL.");
@@ -71,8 +73,7 @@ export function loginEvents(
       throw new UserError("Unexpected sign-in address.");
     link = url;
     if (event.type === "device_code") return show("device", url, event.userCode);
-    if (process.env.SSH_TTY || process.env.SSH_CLIENT || process.env.SSH_CONNECTION)
-      return show("manual", url);
+    if (overSsh()) return show("manual", url);
     show("opening", url);
     void openLogin(url, signal).catch(() => {
       if (!signal.aborted) show("manual", url);

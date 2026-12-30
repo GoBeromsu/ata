@@ -45,12 +45,13 @@ import {
   updateSetting,
   type Workspace,
 } from "../config.ts";
+import { replyText } from "../context.ts";
 import type { Access } from "../permissions.ts";
 import { capturePolicy } from "../policy.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "../profile.ts";
 import { explain, redact, statIfPresent, UserError } from "../safety.ts";
 import { allowed } from "../scope.ts";
-import type { Effort } from "../senpi.ts";
+import type { Effort, efforts } from "../senpi.ts";
 import type { Answer, Job } from "../tasks.ts";
 import { passage, readNote } from "../vault.ts";
 import { type Panel, prompt, signIn } from "./choose.ts";
@@ -65,7 +66,7 @@ import {
   saveOptions,
   type Target,
 } from "./knowledge.ts";
-import { openInEditor, openLogin, shelf } from "./library.ts";
+import { openInEditor, openLogin, overSsh, shelf } from "./library.ts";
 import {
   browserPage,
   commands,
@@ -204,7 +205,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   const paste = pasteGuard();
   function makeEditor(side = false) {
     const available = catalog.filter(({ name }) => {
-      if (side) return ["btw", "details", "help", "quit"].includes(name);
+      if (side) return ["btw", "copy", "details", "help", "quit"].includes(name);
       if (options.local && ["login", "model", "btw", "thinking", "new"].includes(name)) return false;
       return (
         ws ||
@@ -216,6 +217,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
           "login",
           "model",
           "btw",
+          "copy",
           "new",
           "sessions",
           "resume",
@@ -247,7 +249,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let thread: Room = { chat: { turns: [] }, editor: makeEditor() };
   let side: Room | undefined;
   let room = thread;
+  // Set only while a reopened chat keeps the effort of its last turn. Otherwise the config decides.
   let thinking: Effort | undefined;
+  let reasoning: Awaited<ReturnType<typeof efforts>> | undefined;
   let panel: Panel | undefined;
   let reviewing = false;
   // The last /compose result. Only this original object can be saved.
@@ -513,7 +517,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
             model,
             folder,
             local: options.local,
-            thinking: thinking ?? last?.thinking,
+            thinking: nextEffort() ?? last?.thinking,
             percent: last?.percent,
             usage: last?.usage,
             activity: activityHints,
@@ -659,6 +663,72 @@ export async function terminal(options: Options, signal: AbortSignal) {
     },
   };
 
+  // The chosen level, unless the current model is known not to support it.
+  function chosenEffort() {
+    const level = thinking ?? scope.config.effort;
+    const known = reasoning?.model === scope.config.model ? reasoning : undefined;
+    return !known || (level && known.levels.includes(level)) ? level : undefined;
+  }
+  // The level the next message is sent with, following converse() and Senpi's default.
+  function nextEffort() {
+    if (!reasoning || reasoning.model !== scope.config.model) return;
+    const { chat } = room;
+    const level =
+      chosenEffort() ?? (chat.model === reasoning.model ? chat.turns.at(-1)?.thinking : undefined);
+    return level && reasoning.levels.includes(level) ? level : reasoning.fallback;
+  }
+  // Await this before showing a new model or chat: typing is ignored until the command ends.
+  async function effortsOf(model: string | undefined, s: AbortSignal) {
+    if (!model) return;
+    const { efforts } = await import("../senpi.ts");
+    // Only the display needs this. A model that cannot be read is reported when a message is sent.
+    return efforts(model, s).catch(() => undefined);
+  }
+  async function saveChoice(change: Parameters<typeof updateSetting>[1], name: string) {
+    try {
+      await updateSetting(scope.home, change);
+    } catch (error) {
+      const reason = localized(explain(error), t);
+      return t(
+        `이번 세션에만 적용합니다. 저장하지 못했습니다. ${reason}`,
+        `${name} applies to this session only. ${reason}`,
+      );
+    }
+  }
+
+  function copyAnswer() {
+    const turn = room.chat.turns.at(-1);
+    if (!turn) {
+      message = t("아직 복사할 답변이 없습니다.", "Nothing to copy yet.");
+      return refresh();
+    }
+    const { env, platform } = process;
+    // Here Senpi can only ask the terminal to copy, and no terminal confirms that it did.
+    const unconfirmed =
+      overSsh() ||
+      env.MOSH_CONNECTION ||
+      (platform === "linux" && !env.DISPLAY && !env.WAYLAND_DISPLAY && !env.TERMUX_VERSION);
+    void import("@code-yeongyu/senpi")
+      .then(({ copyToClipboard }) => copyToClipboard(replyText(turn.reply)))
+      .then(
+        () => {
+          message = unconfirmed
+            ? t(
+                "터미널에 복사를 요청했습니다. 붙여넣어 확인하세요.",
+                "Asked your terminal to copy. Paste to check.",
+              )
+            : t("마지막 답변을 복사했습니다.", "Copied the last answer.");
+        },
+        (error: unknown) => {
+          const reason = error instanceof Error ? error.message : "";
+          message = `${t("복사하지 못했습니다.", "Copy failed.")} ${reason}`;
+        },
+      )
+      .finally(() => {
+        if (!exiting) refresh();
+      });
+  }
+
   function closeSide() {
     if (side) thread.editor.addToHistory(side.editor.getExpandedText());
     side = undefined;
@@ -678,6 +748,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (unsent) restoreText(thread, unsent);
     unsent = "";
     retry = undefined;
+    thinking = undefined;
     home();
   }
 
@@ -1043,7 +1114,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
               : undefined,
           parent: target.parent,
           signal: s,
-          thinking,
+          thinking: chosenEffort(),
           background: target.background,
           onText: (delta) => {
             target.stream += delta;
@@ -1160,6 +1231,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const current = scope.config.model;
     // Signing in again keeps the model in use. It may be a --model override, so nothing is saved.
     if (provider && current && available.includes(current)) {
+      reasoning = await effortsOf(current, s);
       home();
       message = t("로그인했습니다.", `Signed in · ${provider}`);
       return;
@@ -1205,10 +1277,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     // Input stays closed until this command ends, so save before the screen shows the new model.
     const folder = pick.save && ws ? { vault: ws.vault } : {};
-    const unsaved = await updateSetting(scope.home, { ...folder, model: pick.value }).then(
-      () => undefined,
-      (error: unknown) => localized(explain(error), t),
-    );
+    const unsaved = await saveChoice({ ...folder, model: pick.value }, "Model");
+    reasoning = await effortsOf(pick.value, s);
     if (pick.value !== scope.config.model) closeSide();
     scope.config.model = pick.value;
     if (pick.value !== current) thinking = undefined;
@@ -1217,11 +1287,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       restoreText(room, unsent);
       unsent = "";
     }
-    if (unsaved)
-      message = t(
-        `이번 세션에만 적용합니다. 저장하지 못했습니다. ${unsaved}`,
-        `Model applies to this session only. ${unsaved}`,
-      );
+    if (unsaved) message = unsaved;
     else if (pick.save)
       message = t("기본 폴더와 모델을 저장했습니다.", "Default folder and model saved.");
   }
@@ -1292,9 +1358,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const explicit = options.model;
       scope.config.model =
         explicit && explicit.split("/")[0] === chat.model.split("/")[0] ? explicit : chat.model;
-      thinking = scope.config.model === chat.model ? chat.turns.at(-1)?.thinking : undefined;
     }
+    reasoning = await effortsOf(scope.config.model, s);
     await restoreDraft(chat);
+    if (scope.config.model === chat.model) thinking = chat.turns.at(-1)?.thinking;
     if (!scope.config.model)
       message = t(
         "대화를 계속하려면 /model 에서 모델을 고르세요.",
@@ -1310,6 +1377,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       room.cleared = undefined;
     if (answers) return run(text);
     if (/^\/(btw|side)(?:\s|$)/i.test(value)) return asideChat(value.replace(/^\/\S+\s*/, ""));
+    if (/^\/copy(?:\s|$)/i.test(value)) return copyAnswer();
     if (room === side && /^\/(back|main|close)$/.test(value)) return changeRoom(thread);
     if (!value) return;
     // Only this exact message from the keyboard asks for a save preview. It is never sent as chat.
@@ -1477,7 +1545,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (!scope.config.model)
         throw new UserError(t("먼저 /model 로 모델을 고르세요.", "Choose a model with /model first."));
       const { efforts } = await import("../senpi.ts");
-      const levels = await efforts(scope.config.model, s);
+      reasoning = await efforts(scope.config.model, s);
+      const { levels } = reasoning;
       if (levels.length < 2)
         throw new UserError(
           t("이 모델은 추론 강도를 지원하지 않습니다.", "This model has no adjustable reasoning level."),
@@ -1491,7 +1560,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
               choices: levels.map((value) => ({
                 value,
                 label: value,
-                description: value === thinking ? "✓" : "",
+                description: value === nextEffort() ? "✓" : "",
               })),
             },
             s,
@@ -1499,7 +1568,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
         ).value;
       const valid = levels.find((l) => l === pick);
       if (!valid) throw new UserError("Choose an available level with /thinking.");
-      thinking = valid;
+      // A --model override lasts for this session, and so does the effort chosen for it.
+      const unsaved =
+        scope.config.model === options.model ? undefined : await saveChoice({ effort: valid }, "Effort");
+      scope.config.effort = valid;
+      thinking = undefined;
+      if (unsaved) message = unsaved;
       return;
     }
     if (cmd === "new" || cmd === "clear") return reset();
@@ -1529,12 +1603,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (cmd === "init") {
       const folder = arg.startsWith("~/") ? join(homedir(), arg.slice(2)) : arg;
       ws = await initialize({ home: options.home, vault: folder });
-      // The new folder keeps this session's model, including --local, --model and /model off.
+      // The new folder keeps this session's model and effort, including --local, --model and /model off.
       ws.config.model = scope.config.model;
+      ws.config.effort = scope.config.effort;
       observed.clear();
       adopt({ ws, check() {} });
       composed = undefined;
-      thinking = undefined;
       await restoreDraft({ turns: [] }, makeEditor());
       watchNotes();
       return;
@@ -1768,6 +1842,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
       await restoreDraft(thread.chat);
       message = launchMessage;
     }
+    // The first screen already shows the level. A busy sign-in store delays it by a second at most.
+    const limit = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
+    reasoning = await effortsOf(scope.config.model, limit);
     ui.start();
     process.stdin.prependListener("data", paste.observe);
     watchNotes();

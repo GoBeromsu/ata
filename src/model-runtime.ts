@@ -18,7 +18,7 @@ import {
   providerFailure,
   saveAccount,
 } from "./auth.ts";
-import type { Workspace } from "./config.ts";
+import { effortName, type Workspace } from "./config.ts";
 import {
   authorized,
   budget,
@@ -158,13 +158,19 @@ export async function login(
   }
 }
 
+// The levels a model supports, and the one Senpi sends when none of them is chosen.
 export async function efforts(choice: string, signal: AbortSignal) {
   const rt = await runtime(signal);
   const slash = choice.indexOf("/");
   const model = rt.getModel(choice.slice(0, slash), choice.slice(slash + 1));
   if (!model) throw new UserError("Choose a model with /model.");
   const { getSupportedThinkingLevels } = await import("@earendil-works/pi-ai/models");
-  return getSupportedThinkingLevels(model);
+  const levels = getSupportedThinkingLevels(model);
+  // Senpi keeps this rule private: its default, else the nearest weaker level, else the weakest.
+  const order = effortName.options;
+  const preferred = order.indexOf(model.defaultThinkingLevel ?? "medium");
+  const fallback = levels.findLast((level) => order.indexOf(level) <= preferred) ?? levels[0] ?? "off";
+  return { model: choice, levels, fallback };
 }
 
 export async function models(provider: string | undefined, signal: AbortSignal) {

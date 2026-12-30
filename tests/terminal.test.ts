@@ -935,3 +935,146 @@ test("Model picker changes the next request and lets Senpi choose the available 
   assert.doesNotMatch(await readFile(join(f.ws.home, "config.yaml"), "utf8"), /reasoner/);
   await term.close();
 });
+
+// Two reasoning models on one provider. "limited" accepts neither high nor Senpi's usual medium.
+async function reasoning(t: TestContext, model = "reasoner") {
+  const f = await provider(t);
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "models.json");
+  const { providers } = JSON.parse(await readFile(file, "utf8"));
+  const base = {
+    reasoning: true,
+    contextWindow: 64000,
+    maxTokens: 2048,
+    compat: { supportsReasoningEffort: true },
+  };
+  providers.fixture.models.push(
+    { ...base, id: "reasoner" },
+    { ...base, id: "limited", thinkingLevelMap: { medium: null, high: null } },
+    { ...base, id: "eager", defaultThinkingLevel: "high" },
+  );
+  await writeFile(file, JSON.stringify({ providers }));
+  const config = join(f.ws.home, "config.yaml");
+  await writeFile(config, `# my note\n${await readFile(config, "utf8")}\nmodel: fixture/${model}\n`);
+  f.behavior.answer = "Plain reply";
+  const sent = () => f.requests.map((request) => [request.model, request.reasoning_effort]);
+  return { ...f, config, sent };
+}
+type Terminal = Awaited<ReturnType<typeof launch>>;
+async function chooseEffort(term: Terminal, level: string) {
+  term.send("\x1b[Z");
+  await term.see(/Reasoning effort/);
+  term.send(level);
+  await term.see(new RegExp(`→ ${level}`));
+  term.send("\r");
+}
+
+test("The chosen effort is saved, shown before the first message and sent from another folder after a restart", async (t) => {
+  const f = await reasoning(t);
+  const second = join(f.root, "Second");
+  await mkdir(second);
+  const chooser = await launch(t, f, []);
+  await chooser.see(/◢ reasoner +· +medium/);
+  await chooseEffort(chooser, "high");
+  await chooser.see(/◢ reasoner +· +high/);
+  await chooser.close();
+  const saved = await readFile(f.config, "utf8");
+  assert.match(saved, /^# my note$[\s\S]*^model: fixture\/reasoner$[\s\S]*^effort: high$/m);
+  const term = await launch(t, { ...f, root: second }, ["."]);
+  await term.see(/◢ reasoner +· +high +\/ +Second[\s\S]*Type your message/);
+  assert.equal(f.requests.length, 0);
+  f.behavior.answer = "First reply";
+  await term.enter("One");
+  await term.see(/First reply[\s\S]*Type your message/);
+  await term.enter("/model fixture/limited");
+  await term.see(/◢ limited +· +low/);
+  f.behavior.answer = "Second reply";
+  await term.enter("Two");
+  await term.see(/Second reply[\s\S]*◢ limited +· +low[\s\S]*Type your message/);
+  await term.enter("/model fixture/reasoner");
+  await term.see(/◢ reasoner +· +high/);
+  f.behavior.answer = "Third reply";
+  await term.enter("Three");
+  await term.see(/Third reply[\s\S]*Type your message/);
+  await term.close();
+  assert.deepEqual(f.sent(), [
+    ["reasoner", "high"],
+    ["limited", "low"],
+    ["reasoner", "high"],
+  ]);
+  assert.equal(await readFile(f.config, "utf8"), saved);
+});
+
+test("A model's own default effort is shown and sent, and never saved as a choice", async (t) => {
+  const f = await reasoning(t, "eager");
+  const before = await readFile(f.config, "utf8");
+  const term = await launch(t, f, []);
+  await term.see(/◢ eager +· +high/);
+  await term.enter("One");
+  await term.see(/◢ eager +· +high +· +\d[\s\S]*Type your message/);
+  await term.close();
+  assert.deepEqual(f.sent(), [["eager", "high"]]);
+  assert.equal(await readFile(f.config, "utf8"), before);
+});
+
+test("An effort chosen under --model lasts for the session, also in a new chat, and is not saved", async (t) => {
+  const f = await reasoning(t, "limited");
+  const before = await readFile(f.config, "utf8");
+  const term = await launch(t, f, ["--model", "fixture/reasoner"]);
+  await term.see(/◢ reasoner +· +medium/);
+  await chooseEffort(term, "low");
+  await term.see(/◢ reasoner +· +low/);
+  await term.enter("/new");
+  await term.see(/◢ reasoner +· +low[\s\S]*Type your message/);
+  assert.equal(await readFile(f.config, "utf8"), before);
+  await term.enter("/init Third");
+  await term.see(/◢ reasoner +· +low +\/ +Third/);
+  await term.enter("One");
+  await term.see(/One[\s\S]*◢ reasoner +· +low +· +\d[\s\S]*Type your message/);
+  await term.close();
+  assert.deepEqual(f.sent(), [["reasoner", "low"]]);
+  assert.doesNotMatch(await readFile(f.config, "utf8"), /^effort:/m);
+});
+
+test("A reopened chat keeps the effort of its last turn, and a new chat returns to the saved one", async (t) => {
+  const f = await reasoning(t);
+  const term = await launch(t, f, []);
+  await term.see(/◢ reasoner +· +medium/);
+  await term.enter("/thinking low");
+  await term.see(/◢ reasoner +· +low/);
+  f.behavior.answer = "Earlier reply";
+  await term.enter("One");
+  await term.see(/Earlier reply[\s\S]*Type your message/);
+  await term.enter("/new");
+  await term.see(/Ataraxia[\s\S]*Type your message/);
+  await term.enter("/thinking high");
+  await term.see(/◢ reasoner +· +high/);
+  await term.close();
+  const next = await launch(t, f, ["-c"]);
+  await next.see(/Earlier reply[\s\S]*◢ reasoner +· +low/);
+  await next.enter("Two");
+  await next.see(/Two[\s\S]*Earlier reply[\s\S]*Type your message/);
+  await next.enter("/new");
+  await next.see(/◢ reasoner +· +high/);
+  await next.enter("Three");
+  await next.see(/Three[\s\S]*Earlier reply[\s\S]*Type your message/);
+  await next.close();
+  assert.deepEqual(
+    f.sent().map(([, effort]) => effort),
+    ["low", "low", "high"],
+  );
+});
+
+test("An effort that cannot be saved still applies to this session and says why", async (t) => {
+  const f = await reasoning(t);
+  const before = await readFile(f.config, "utf8");
+  await chmod(f.ws.home, 0o500);
+  f.cleanup.defer(() => chmod(f.ws.home, 0o700));
+  const term = await launch(t, f, []);
+  await term.see(/◢ reasoner/);
+  await term.enter("/thinking high");
+  await term.see(
+    /Effort applies to this session only[\s\S]*Permission denied[\s\S]*◢ reasoner +· +high/,
+  );
+  await term.close();
+  assert.equal(await readFile(f.config, "utf8"), before);
+});

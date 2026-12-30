@@ -245,6 +245,30 @@ test("A model can be saved and reported without any folder, also from the home d
   assert.doesNotMatch(config, /^vault:/m);
 });
 
+test("Print mode sends the saved effort, and an unsupported or invalid one is handled plainly", async (t) => {
+  const { env, ws, requests, behavior } = await provider(t, { reasoning: true });
+  behavior.answer = "Hello!";
+  const config = join(ws.home, "config.yaml");
+  await invoke(env, "model", "fixture/fixture");
+  const plain = await readFile(config, "utf8");
+  await writeFile(config, `${plain}effort: high # deep\n`);
+  await invoke(env, "-p", "Hi");
+  await invoke(env, "--model", "fixture/fixture", "-p", "Hi");
+  await invoke(env, "model", "off");
+  await invoke(env, "init", join(ws.home, "..", "Other"));
+  await invoke(env, "model", "fixture/fixture");
+  assert.match(await readFile(config, "utf8"), /^effort: high # deep$/m);
+  await writeFile(config, `${plain}effort: max\n`);
+  await invoke(env, "-p", "Hi");
+  assert.deepEqual(
+    requests.map((request) => request.reasoning_effort),
+    ["high", "high", "medium"],
+  );
+  await writeFile(config, `${plain}effort: extreme\n`);
+  await assert.rejects(invoke(env, "-p", "Hi"), /Invalid config\.yaml • effort/);
+  assert.equal(requests.length, 3);
+});
+
 test("ata sessions lists usable IDs and titles without excerpts, paths or replies", async (t) => {
   const f = await provider(t);
   const { converse } = await import("../src/chat.ts");

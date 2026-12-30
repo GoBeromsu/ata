@@ -605,7 +605,10 @@ Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
         const { replyText } = await import("./senpi.ts");
         const chat: Chat = { turns: [] };
         const { ws, project } = await limited(scope, true);
-        const { reply, sources, usage, partial } = await converse(skilled(ws), chat, query, { signal });
+        const { reply, sources, usage, partial } = await converse(skilled(ws), chat, query, {
+          signal,
+          thinking: ws.config.effort,
+        });
         const summary = replyText(reply);
         const refs = sources.flatMap((ref, i) =>
           summary.includes(`[${i + 1}]`) ? [`[${i + 1}] ${redact(ref.title)}`] : [],

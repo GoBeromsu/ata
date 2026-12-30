@@ -541,6 +541,119 @@ test("/init keeps --model in this session without saving it", async (t) => {
   assert.doesNotMatch(await readFile(join(f.ws.home, "config.yaml"), "utf8"), /^model:/m);
 });
 
+// Senpi tries its native module, then a system command. The module is blocked and the commands are
+// replaced, so no test reaches the real clipboard.
+async function clipboard(f: Awaited<ReturnType<typeof provider>>, works = true) {
+  const bin = join(f.root, "clipboard-bin");
+  const file = join(f.root, "clipboard.txt");
+  await mkdir(bin);
+  for (const name of ["pbcopy", "xclip", "xsel"])
+    await writeFile(join(bin, name), works ? `#!/bin/sh\ncat > '${file}'\n` : "#!/bin/sh\nexit 1\n", {
+      mode: 0o700,
+    });
+  const block = join(f.root, "no-native-clipboard.mjs");
+  await writeFile(
+    block,
+    `const load = process.dlopen;
+    process.dlopen = (module, path, ...rest) => {
+      if (/-platform(-x11)?\\.node$/.test(path)) throw new Error("Blocked in tests");
+      return load.call(process, module, path, ...rest);
+    };`,
+  );
+  const env: Environment["env"] = { ...f.env, PATH: `${bin}:${f.env.PATH}`, DISPLAY: ":stub" };
+  return { env, node: ["--import", block], read: () => readFile(file, "utf8") };
+}
+
+test("/copy puts the exact Markdown of the last completed answer on the clipboard, in the main and side chat", async (t) => {
+  const f = await provider(t);
+  const board = await clipboard(f);
+  const { env, node } = board;
+  const term = await launch(t, { root: f.root, env }, chatArgs, { node, cols: 50 });
+  await term.see(empty);
+  await term.enter("/copy");
+  await term.see(/Nothing to copy yet/);
+  assert.equal(await present(join(f.root, "clipboard.txt")), false);
+  const first = `## 결과\n\n- **굵게** and \x60code\x60 ${"long line ".repeat(12)}end\n\n\x60\x60\x60ts\nconst a = 1;\n\x60\x60\x60`;
+  f.behavior.answer = first;
+  await term.enter("Main question");
+  await term.see(/const a = 1;[\s\S]*Type your message/);
+  await term.enter("/copy");
+  await term.see(/Copied the last answer/);
+  assert.equal(await board.read(), first);
+
+  const started = Promise.withResolvers<void>();
+  f.behavior.onStart = started.resolve;
+  f.behavior.mode = "stall";
+  await term.enter("Stalled question");
+  await started.promise;
+  f.behavior.mode = "answer";
+  f.behavior.answer = "*Side* answer";
+  await term.enter("/btw Side question");
+  await term.see(/Side answer[\s\S]*Ask on the side/);
+  await term.enter("/copy");
+  await term.see(/Copied the last answer/);
+  assert.equal(await board.read(), "*Side* answer");
+  term.send("\x1b");
+  await term.see(/Queue a message/);
+  await term.enter("/copy");
+  await term.see(/Copied the last answer[\s\S]*Queue a message/);
+  assert.equal(await board.read(), first);
+  term.send("\x1b");
+  await term.see(/Cancelled[\s\S]*Type your message/);
+  term.send(up);
+  await term.see(/│ › Stalled/);
+  term.send("\x03");
+  await term.see(empty);
+  assert.equal(f.requests.length, 3);
+  await term.close();
+  const [saved] = await sessions(f.ws, AbortSignal.timeout(5000));
+  assert.ok(saved);
+  assert.doesNotMatch(await readFile(saved.path, "utf8"), /\/copy/);
+});
+
+test("/copy leaves out citation footers, also in a reopened chat", async (t) => {
+  const f = await provider(t);
+  const board = await clipboard(f);
+  const { env, node } = board;
+  f.behavior.mode = "search-read";
+  f.behavior.answer = "**Retrieval** uses intervals [1].";
+  const term = await launch(t, { root: f.root, env }, chatArgs, { node });
+  await term.see(empty);
+  await term.enter("Find retrieval");
+  await term.see(/uses intervals[\s\S]*Learning[\s\S]*Type your message/);
+  await term.close();
+  const next = await launch(t, { root: f.root, env }, ["-c", "--lang", "ko"], { node });
+  await next.see(/uses intervals[\s\S]*Learning/);
+  await next.enter("/copy");
+  await next.see(/마지막 답변을 복사했습니다/);
+  await next.close();
+  assert.equal(await board.read(), f.behavior.answer);
+  assert.equal(f.requests.length, 3);
+});
+
+for (const [name, works, extra, expected] of [
+  ["reports a clipboard failure", false, {}, /Copy failed[\s\S]*Clipboard unavailable/],
+  [
+    "does not claim success over SSH, where the terminal may ignore it",
+    true,
+    { SSH_TTY: "/dev/stub" },
+    /Asked your terminal to copy[\s\S]*Paste to check/,
+  ],
+] as const)
+  test(`/copy ${name}`, async (t) => {
+    const f = await provider(t);
+    const { env, node } = await clipboard(f, works);
+    f.behavior.answer = "Harbor ready";
+    const term = await launch(t, { root: f.root, env: { ...env, ...extra } }, chatArgs, { node });
+    await term.see(empty);
+    await term.enter("Question");
+    await term.see(/Harbor ready[\s\S]*Type your message/);
+    await term.enter("/copy");
+    assert.doesNotMatch(await term.see(expected), /Copied/);
+    await term.close();
+    assert.equal(f.requests.length, 1);
+  });
+
 const harbor = {
   "Work/Plan.md": "# Harbor plan\n\nSee [[Work/Detail]].",
   "Work/Detail.md": "# Quiet detail\n\nLINKED_MARK",

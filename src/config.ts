@@ -16,6 +16,7 @@ import {
   subdirectory,
   UserError,
 } from "./safety.ts";
+import type { Effort } from "./senpi.ts";
 
 const field = z.union([
   z.string().max(512),
@@ -84,6 +85,17 @@ export const modelName = z
   .string()
   .max(180)
   .regex(/^[\w.-]+\/[\w:/.-]+$/);
+// Weakest first. The type keeps the names equal to Senpi's.
+export const effortName = z.enum({
+  off: "off",
+  minimal: "minimal",
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: "xhigh",
+  max: "max",
+  persistent: "persistent",
+} satisfies { [Level in Effort]: Level });
 export const configSchema = z
   .strictObject({
     version: z.literal(1),
@@ -98,6 +110,7 @@ export const configSchema = z
       })
       .optional(),
     model: modelName.optional(),
+    effort: effortName.optional(),
     defaultTemplate: templateName,
     templates: z.record(templateName, template),
     limits: z
@@ -207,7 +220,7 @@ export async function workspace(options: Location = {}, currentFolder?: string):
 
 export async function updateSetting(
   home: string,
-  change: { vault: string; model?: string } | { model: string | undefined },
+  change: { vault?: string; model?: string; effort?: Effort },
 ) {
   await directory(home);
   const file = join(home, "config.yaml");
@@ -215,7 +228,7 @@ export async function updateSetting(
     const original = await configText(home);
     const previous = parseConfig(original);
     const doc = parseDocument(original);
-    if ("vault" in change) {
+    if (change.vault !== undefined) {
       const saved = previous.vault
         ? await realpath(resolve(home, previous.vault)).catch(() => undefined)
         : undefined;
@@ -226,7 +239,8 @@ export async function updateSetting(
       if (!modelName.safeParse(change.model).success)
         throw new UserError("Use ata model provider/id or ata model off.");
       doc.set("model", change.model);
-    } else if (!("vault" in change)) doc.delete("model");
+    } else if ("model" in change) doc.delete("model");
+    if (change.effort) doc.set("effort", change.effort);
     const next = doc.toString();
     parseConfig(next);
     await replaceOwned(file, next);
