@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { appendFile, mkdir, readdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
@@ -8,6 +17,19 @@ import { fixture } from "./fixture.ts";
 import { provider, selectFirstKey } from "./provider.ts";
 
 const cli = resolve("src/cli.ts");
+test("Account owner: read-only profile still answers", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "Ready";
+  await chmod(f.ws.home, 0o500);
+  f.cleanup.defer(() => chmod(f.ws.home, 0o700));
+  const result = await promisify(execFile)(
+    process.execPath,
+    [cli, "--model", "fixture/fixture", "-p", "hi"],
+    { env: f.env, timeout: 18000 },
+  );
+  assert.equal(result.stdout.trim(), "Ready");
+  assert.equal(f.requests.length, 1);
+});
 test("Account review: print reports only transitions on stderr and explains missing choices", async (t) => {
   const f = await provider(t);
   f.behavior.answer = "Ready";
@@ -45,6 +67,29 @@ test("Account review: shell rejects an unknown provider", async (t) => {
     invoke(f.env, "account", "nosuch"),
     (e: Error & { code: number; stderr: string }) => e.code === 1 && /Unknown provider/.test(e.stderr),
   );
+});
+test("Account owner: ask and print share the last destination", async (t) => {
+  const f = await provider(t);
+  const path = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const data = JSON.parse(await readFile(path, "utf8"));
+  const entry = data.fixture;
+  entry.accounts = [
+    { name: "default", key: f.secret },
+    { name: "second", key: crypto.randomUUID() },
+  ];
+  const ask = async (pin: string, cmd: string) => {
+    f.behavior.answer = cmd === "ask" ? "Ready [1]" : "Ready";
+    entry.pinned = pin;
+    await writeFile(path, JSON.stringify(data));
+    return promisify(execFile)(process.execPath, [cli, "--model", "fixture/fixture", cmd, "retrieval"], {
+      env: f.env,
+      timeout: 18000,
+    });
+  };
+  assert.equal((await ask("default", "-p")).stderr, "");
+  assert.match((await ask("second", "ask")).stderr, /fixture.*Account 2/);
+  assert.equal((await ask("second", "-p")).stderr, "");
+  assert.match((await ask("default", "-p")).stderr, /fixture.*Account 1/);
 });
 test("Print retry keeps progress off stdout and returns only one answer", async (t) => {
   const f = await provider(t);

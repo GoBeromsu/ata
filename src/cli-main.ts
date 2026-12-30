@@ -694,33 +694,28 @@ Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
       const scope = (await resolveWorkspace(f, process.cwd())) ?? (await conversationOnly(f));
       if (!f.local && scope.config.model) {
         const { converse } = await import("./chat.ts");
-        const { accountView } = await import("./account-display.ts");
         const { replyText } = await import("./senpi.ts");
         const { reason } = await import("./reply-flow.ts");
         const korean = (f.lang ?? process.env.ATA_LANG ?? "en").startsWith("ko");
         const chat: Chat = { turns: [] };
         const { ws, project } = await limited(scope, true);
         let announced = 0;
-        const { reply, sources, usage, partial } = await accountView.run(
-          { print: (text) => process.stderr.write(text) },
-          () =>
-            converse(skilled(ws), chat, query, {
-              signal,
-              onRetry(wait) {
-                if (!wait || wait.attempt === announced) return;
-                announced = wait.attempt;
-                const cause =
-                  reason(wait.cause, (k, e) => (korean ? k : e)) +
-                  (wait.cause === "timeout" ? ` (${wait.elapsed}s)` : "");
-                process.stderr.write(
-                  korean
-                    ? `${cause} · ${wait.seconds}초 후 재시도 (${wait.attempt}/3)\n`
-                    : `${cause}. Trying again in ${wait.seconds}s (${wait.attempt} of 3)\n`,
-                );
-              },
-              thinking: ws.config.effort,
-            }),
-        );
+        const { reply, sources, usage, partial } = await converse(skilled(ws), chat, query, {
+          signal,
+          onRetry(wait) {
+            if (!wait || wait.attempt === announced) return;
+            announced = wait.attempt;
+            const cause =
+              reason(wait.cause, (k, e) => (korean ? k : e)) +
+              (wait.cause === "timeout" ? ` (${wait.elapsed}s)` : "");
+            process.stderr.write(
+              korean
+                ? `${cause} · ${wait.seconds}초 후 재시도 (${wait.attempt}/3)\n`
+                : `${cause}. Trying again in ${wait.seconds}s (${wait.attempt} of 3)\n`,
+            );
+          },
+          thinking: ws.config.effort,
+        });
         const summary = replyText(reply);
         const refs = sources.flatMap((ref, i) =>
           summary.includes(`[${i + 1}]`) ? [`[${i + 1}] ${redact(ref.title)}`] : [],
@@ -762,7 +757,8 @@ process.stdout.on("error", (error: NodeJS.ErrnoException) => {
 try {
   if (process.versions.bun || Number(process.versions.node.split(".")[0]) < 24)
     throw new UserError("Run Ataraxia with Node.js 24.15+.");
-  await command.parseAsync();
+  const { accountView } = await import("./account-display.ts");
+  await accountView.run({ print: (text) => process.stderr.write(text) }, () => command.parseAsync());
 } catch (error) {
   if (!(error instanceof CommanderError && !error.exitCode)) {
     const result =

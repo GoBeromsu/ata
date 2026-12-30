@@ -7,7 +7,6 @@ import {
   checkedStore,
   forgetAccount,
   refusedRefresh,
-  rememberLabels,
   saveAccount,
   selection,
 } from "./auth.ts";
@@ -29,7 +28,7 @@ export async function inventory(rt: ModelRuntime, request: Request) {
   const { provider, home, signal } = request;
   if (!/^[a-z0-9_-]{1,64}$/.test(provider)) throw new UserError("Choose a provider.");
   const store = await checkedStore(rt, signal);
-  const { slots, pin, slot: active, labels: known } = await selection(store, home, provider);
+  const { slots, pin, slot: active, labels: known, remember } = await selection(rt, store, request);
   const shown = store.get(provider);
   const source = rt.getProviderAuthStatus(provider).source;
   const external = slots.length
@@ -47,28 +46,11 @@ export async function inventory(rt: ModelRuntime, request: Request) {
   if (new Set(all.map((s) => s.name)).size !== all.length) throw new AdmissionFailure("auth_failed");
   const path = store.getStoragePath();
   if (!path) throw new AdmissionFailure("auth_failed");
-  const ids = slots.map((s) => accountId(path, provider, s.name));
-  let labels = known;
-  if (request.interactive && ids.some((id) => !known[id])) {
-    try {
-      labels = await rememberLabels(home, ids);
-    } catch (error) {
-      // A read-only profile still supports session-only model selection.
-      // Do not mask errors for deliberate writes such as a rename.
-      if (
-        !(
-          error instanceof Error &&
-          "code" in error &&
-          ["EACCES", "EPERM", "EROFS"].includes(String(error.code))
-        )
-      )
-        throw error;
-    }
-  }
+  const labels = request.interactive ? await remember() : known;
   const rows = slots.map((slot, index) => {
     const { name } = slot;
-    const number = index + 1;
     const id = accountId(path, provider, name);
+    const number = labels[id]?.number ?? index + 1;
     const proof = destination(rt, provider, slot);
     const pinned = name === pin;
     const selected = name === active?.name;
@@ -89,7 +71,7 @@ export async function inventory(rt: ModelRuntime, request: Request) {
       signInAgain: refusedRefresh.get(id) === proof,
       async rename(value: string) {
         if (!current()) return false;
-        await rememberLabels(home, [id], redact(clean(value)).replace(/\s+/g, " ").trim().slice(0, 48));
+        await remember({ id, name: redact(clean(value)).replace(/\s+/g, " ").trim().slice(0, 48) });
         return true;
       },
       async select() {

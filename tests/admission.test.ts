@@ -184,6 +184,24 @@ test("Account selection: identical labels stay distinct, renewable and signed-ou
   assert.deepEqual(f.accounts, ["account-b"]);
 });
 
+test("Account owner: malformed hints do not hide the independent field", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  const entry = await f.stored();
+  const email = `${crypto.randomUUID().slice(0, 5)}@example.invalid`;
+  for (const [i, slot] of entry.accounts.entries()) {
+    const claims = {
+      "https://api.openai.com/profile": { email: i ? null : email },
+      "https://api.openai.com/auth": { chatgpt_plan_type: i ? "plus" : 7 },
+    };
+    slot.access = `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.fake`;
+  }
+  await writeFile(authFile(f), JSON.stringify({ [oauthId]: entry }));
+  const { inventory } = await import("../src/accounts.ts");
+  const list = await inventory(await runtime(f), { ...request(f), interactive: true });
+  assert.ok(list.rows[0]?.label.includes(email));
+  assert.ok(list.rows[1]?.label.includes("plus"));
+});
 test("OAuth first send after login makes exactly one request with the logged-in account", async (t) => {
   const f = await oauthProvider(t);
   await signIn(f, "account-a");
@@ -572,13 +590,18 @@ async function unverified(f: Fixture, chat: Chat) {
   assert.equal(f.requests.length - before, 1);
 }
 
-test("A moved pin beats a saved choice; a signed-out choice falls back to the pin", async (t) => {
+test("A moved pin beats a live choice; a signed-out choice requires selection", async (t) => {
   const f = await oauthProvider(t);
   await f.store("account-a");
   await signIn(f, "account-b");
   const entry = await f.stored();
   for (const slot of entry.accounts) if (slot.name !== "account-a") slot.signedOut = true;
   await writeFile(authFile(f), JSON.stringify({ [oauthId]: entry }));
+  await assert.rejects(send(f, { turns: [] }), /\/accounts/);
+  assert.deepEqual(f.accounts, []);
+  const { inventory } = await import("../src/accounts.ts");
+  const list = await inventory(await runtime(f), request(f));
+  assert.ok(await list.rows[0]?.select());
   await send(f, { turns: [] });
   await f.store("account-a");
   await signIn(f, "account-a");
@@ -641,6 +664,51 @@ test("A new sign-in generation alone invalidates anonymous history with the same
   await unverified(f, chat);
 });
 
+test("Account owner: both version-one formats keep choices without trusting unbound names", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  await identify(f, "account-a");
+  const { inventory } = await import("../src/accounts.ts");
+  const rt = await runtime(f);
+  const options = { ...request(f), interactive: true };
+  const list = await inventory(rt, options);
+  const second = list.rows[1];
+  assert.ok(second && (await second.select()));
+  const data = JSON.parse(await readFile(choice(f), "utf8"));
+  for (const entry of Object.values<{ owner?: string }>(data.accounts)) delete entry.owner;
+  for (const old of [
+    { version: 1, accounts: data.accounts },
+    { ...data, labels: { [second.id]: { name: "Former", seen: "2000-01-01" } } },
+  ]) {
+    await writeFile(choice(f), JSON.stringify(old));
+    const current = await inventory(rt, options);
+    assert.ok(current.rows[1]?.active);
+    assert.doesNotMatch(current.rows[1].label, /Former|2000-01-01/);
+    await send(f, { turns: [] });
+  }
+  assert.deepEqual(f.accounts, ["account-b", "account-b"]);
+});
+test("Account owner: a different anonymous login cannot keep a name or date", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  const entry = await f.stored();
+  entry.accounts[0].loginId = "initial";
+  await writeFile(authFile(f), JSON.stringify({ [oauthId]: entry }));
+  const { inventory } = await import("../src/accounts.ts");
+  const rt = await runtime(f);
+  const options = { ...request(f), interactive: true };
+  const initial = (await inventory(rt, options)).rows[0];
+  assert.ok(initial && (await initial.rename("Former")) && (await initial.select()));
+  const data = JSON.parse(await readFile(choice(f), "utf8"));
+  data.labels[initial.id].seen = "2000-01-01";
+  await writeFile(choice(f), JSON.stringify(data));
+  entry.accounts[0].loginId = "other";
+  await writeFile(authFile(f), JSON.stringify({ [oauthId]: entry }));
+  const current = await inventory(rt, options);
+  assert.ok(current.rows[0] && !current.rows[0].active);
+  assert.doesNotMatch(current.rows[0].label, /Former|2000-01-01/);
+  assert.doesNotMatch(await readFile(choice(f), "utf8"), /Former|2000-01-01/);
+});
 test("Invalid account choices block sending until the next login repairs them", async (t) => {
   const f = await oauthProvider(t);
   await f.store("account-a");

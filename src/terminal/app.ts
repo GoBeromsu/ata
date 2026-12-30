@@ -65,7 +65,7 @@ import type { Answer, Job } from "../tasks.ts";
 import { passage, readNote } from "../vault.ts";
 import { accountMenu } from "./accounts.ts";
 import { type Panel, prompt, signIn } from "./choose.ts";
-import { resolveCommand, startsText } from "./commands.ts";
+import { closestProvider, privateLogin, resolveCommand, startsText } from "./commands.ts";
 import { clipped, cover, ends, hud, margin, palette, spaces, type Translate } from "./design.ts";
 import { type Draft, safe, saveDraft, takeDraft } from "./drafts.ts";
 import { ChatScreen, composerInput, draftEnter, edit, pasteGuard, viewportKeys } from "./editor.ts";
@@ -277,19 +277,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const browse = navigator(editor, (text) => history.remember(text));
     editor.onChange = (text) => {
       browse.finish();
-      const login = /^\s*\/(?:login|logi|log|lo|l)[ \t]+(\S*)([\s\S]*)$/i.exec(editor.getExpandedText());
-      if (login) {
-        const provider = (login[1] ?? "").toLowerCase();
-        const rest = (login[2] ?? "").trim();
-        if (
-          (provider && !providerNames.some((id) => id.startsWith(provider))) ||
-          !"--api-key".startsWith(rest)
-        ) {
-          blockedLogin.add(editor);
-          editor.setText("");
-          message = privateInput;
-          return;
-        }
+      if (privateLogin(editor.getExpandedText(), providerNames)) {
+        blockedLogin.add(editor);
+        editor.setText("");
+        message = privateInput;
+        return;
       }
       if (room.editor === editor) deliberate.clear();
       if (
@@ -347,7 +339,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let shownAccount: string | undefined;
   const screen = {
     show(next: Destination) {
-      const changed = shownAccount !== next.proof;
+      const changed = shownAccount === undefined ? ("first" as const) : shownAccount !== next.proof;
       shownAccount = next.proof;
       signedOut = false;
       const label = next.label();
@@ -1466,7 +1458,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
 
   function recoveryFor(target: Room, question: string): Recovery | undefined {
     const pending = activePending(target.chat).findLast(
-      (row) => row.query === question && needsRecovery(row),
+      (row) =>
+        row.query === question &&
+        (needsRecovery(row) || (row.cancelled && row.failureCode === "screen_changed")),
     );
     return pending
       ? { question, pending, refused: pending.refused }
@@ -1541,7 +1535,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
                 account_unverified: "이 대화의 계정을 확인할 수 없습니다.",
                 auth_busy: "인증 저장소가 사용 중입니다. 잠시 후 다시 보내세요.",
                 auth_failed: "인증 저장소를 확인할 수 없습니다.",
-                screen_changed: "계정이 변경되었습니다. 계정을 확인하고 Enter를 다시 누르세요.",
+                screen_changed: error.firstDisplay
+                  ? "이 계정을 사용합니다. Enter로 보내세요."
+                  : "계정이 변경되었습니다. 계정을 확인하고 Enter를 다시 누르세요.",
               }[error.code],
               error.message,
             )
@@ -2347,7 +2343,28 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (cmd === "home") return home();
     if (cmd === "details") return details();
-    if (cmd === "login") return connect(arg, s);
+    if (cmd === "login") {
+      if (arg) {
+        if (!providerNames.length) {
+          const { loginOptions } = await import("../senpi.ts");
+          providerNames = (await loginOptions(s)).map((o) => o.provider);
+        }
+        if (privateLogin(text, providerNames)) {
+          message = privateInput;
+          return;
+        }
+        const [word = ""] = arg.split(/\s+/);
+        if (!providerNames.includes(word) || !/^\S+(?: --api-key)?$/.test(arg)) {
+          const suggestion = closestProvider(word, providerNames)?.name ?? "";
+          message = t(
+            `알 수 없는 서비스입니다. /login ${suggestion}`,
+            `Unknown provider. Try /login ${suggestion}`,
+          );
+          return refusedCommand(raw);
+        }
+      }
+      return connect(arg, s);
+    }
     if (cmd === "accounts" || cmd === "logout") {
       await manageAccounts(cmd, arg || scope.config.model?.split("/")[0] || "", s);
       return;
@@ -2630,10 +2647,15 @@ export async function terminal(options: Options, signal: AbortSignal) {
           message =
             error.code === "account_changed_before_refresh"
               ? t(
-                  "계정이 변경되어 이전 대화를 보내지 않았습니다.",
-                  "Account changed. Earlier messages were not sent.",
+                  "계정이 변경되어 이전 대화를 보내지 않았습니다. /accounts 에서 원래 계정을 선택하세요.",
+                  "Account changed. Earlier messages were not sent. Choose the original account with /accounts.",
                 )
-              : t("계정이 변경되었습니다. 계정을 확인하고 Enter를 다시 누르세요.", error.message);
+              : t(
+                  error.firstDisplay
+                    ? "이 계정을 사용합니다. Enter로 보내세요."
+                    : "계정이 변경되었습니다. 계정을 확인하고 Enter를 다시 누르세요.",
+                  error.message,
+                );
           return;
         }
         if (error instanceof RejectedQuestion && raw !== undefined) {

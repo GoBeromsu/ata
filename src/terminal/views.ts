@@ -213,8 +213,8 @@ function sections(t: Translate) {
       "/accounts marks the current account with ✓. Enter selects, Ctrl+R saves a name until sign-out, Del signs out, Esc cancels. /logout defaults to Keep because it affects other Senpi programs too.",
     ),
     t(
-      "다른 곳에서 계정이 바뀌면 전송을 보류합니다. 계정을 확인하고 Enter를 다시 누르세요. 모델 목록 조회 성공은 대화 권한을 보장하지 않습니다.",
-      "If the account changed elsewhere, check it before pressing Enter again. Retrieving the model list does not verify chat access.",
+      "번호와 이름은 계정을 따릅니다. 다른 곳에서 로그아웃했다면 /accounts 에서 다시 선택하세요. 시작할 때 계정을 읽지 못했거나 계정이 바뀌면 표시된 계정을 확인한 뒤 Enter를 다시 누르세요. 모델 목록 조회 성공은 대화 권한을 보장하지 않습니다.",
+      "Numbers and names belong to the account. After an external sign-out, choose again with /accounts. If the account changed elsewhere or was unavailable at startup, check it before pressing Enter again. Retrieving the model list does not verify chat access.",
     ),
     t(
       "/login 에서 계정을 추가합니다. Ctrl+U 전체 링크, Ctrl+B 브라우저 열기, Ctrl+Y 링크 복사. API 키는 가려진 입력란에만 넣으세요. 확인하지 못한 키는 저장해도 인증이 보장되지 않습니다.",

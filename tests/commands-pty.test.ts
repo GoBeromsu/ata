@@ -2821,6 +2821,8 @@ if ((await import("node:child_process")).execFile !== blocked) process.exit(97);
 
 const create = ModelRuntime.create.bind(ModelRuntime);
 ModelRuntime.create = async (config) => {
+  if(server && existsSync("slow-start"))
+    await (await import("node:timers/promises")).setTimeout(1300,undefined,{signal:config.signal});
   const runtime = await create(config);
   if (server && runtime.authStorage) {
     const reload = runtime.authStorage.reload.bind(runtime.authStorage);
@@ -2942,6 +2944,72 @@ async function recovery(t: TestContext, anonymous = false) {
 }
 
 const signChoice = /→ Sign in to Fixture OAuth[\s\S]*Not now/;
+for (const change of ["replacement", "signed out"]) {
+  test(`Account owner: ${change} cannot inherit a choice`, async (t) => {
+    const f = await recovery(t);
+    await f.store();
+    const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+    const data = JSON.parse(await readFile(file, "utf8"));
+    const term = await f.start();
+    await term.see(empty);
+    await term.enter("/accounts");
+    await term.see(/✓ Account 1/);
+    term.send("\x1b[B");
+    await term.see(/→ Account 2/);
+    term.send("\x12");
+    await term.see(/Account name/);
+    term.send("Studio\r");
+    await term.see(/Studio/);
+    await term.accept("2. Studio");
+    await term.see(/Now using 2. Studio/);
+    await term.close();
+    const profile = join(f.ws.home, "accounts.json");
+    const meta = JSON.parse(await readFile(profile, "utf8"));
+    for (const label of Object.values<{ name?: string; seen: string }>(meta.labels))
+      if (label.name) label.seen = "2001-02-03";
+    await writeFile(profile, JSON.stringify(meta));
+    const second = data["fixture-oauth"].accounts[1];
+    if (change === "replacement") {
+      second.subject = "stranger";
+      second.access = crypto.randomUUID();
+      f.tokens.set(second.access, "stranger");
+    } else {
+      second.signedOut = true;
+      delete second.access;
+      delete second.refresh;
+    }
+    await writeFile(file, JSON.stringify(data));
+    const next = await f.start();
+    const first = await next.see(empty);
+    await next.enter("Private request");
+    const grid = await next.see(/Harbor ready|Add an account/);
+    assert.deepEqual(f.accounts, []);
+    assert.doesNotMatch(first + grid, /Studio|2001-02-03/);
+    assert.match(grid, /Add an account/);
+    assert.ok(!(await readFile(profile, "utf8")).includes("Studio"));
+    next.send("\x1b");
+    await next.see(typed("Private request"));
+    await next.close();
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [
+            "--import",
+            pathToFileURL(join(f.root, "recovery.mjs")).href,
+            resolve("src/cli.ts"),
+            "--model",
+            "fixture-oauth/fixture",
+            "-p",
+            "P two",
+          ],
+          { env: f.env, cwd: f.root, stdio: "pipe", timeout: 18000 },
+        ),
+      (e: Error & { status: number; stderr: Buffer }) =>
+        e.status === 1 && /open ata.*\/accounts/i.test(e.stderr.toString()),
+    );
+  });
+}
 for (const lang of ["ko", "en"])
   for (const cols of [50, 120]) {
     test(`Account destination display ${lang} ${cols}`, async (t) => {
@@ -3002,6 +3070,145 @@ for (const lang of ["ko", "en"])
       await term.close();
     });
   }
+for (const lang of ["ko", "en"])
+  for (const cols of [50, 120]) {
+    test(`Account owner screens ${lang} ${cols}`, async (t) => {
+      const f = await recovery(t);
+      await f.store("second");
+      const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+      const data = JSON.parse(await readFile(file, "utf8"));
+      const entry = data["fixture-oauth"];
+      const email = `shared${crypto.randomUUID().slice(0, 6)}@example.invalid`;
+      for (const slot of entry.accounts) {
+        const claims = {
+          "https://api.openai.com/profile": { email },
+          "https://api.openai.com/auth": { chatgpt_plan_type: slot.name === "first" ? "plus" : "pro" },
+        };
+        slot.access = `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.fake`;
+        f.tokens.set(slot.access, slot.name);
+      }
+      entry.access = entry.accounts[0].access;
+      await writeFile(file, JSON.stringify(data));
+      const node = ["--import", pathToFileURL(join(f.root, "recovery.mjs")).href];
+      const busy = join(f.root, "busy");
+      await writeFile(busy, "");
+      const term = await launch(t, f, ["--model", "fixture-oauth/fixture", "--lang", lang], {
+        node,
+        cols,
+      });
+      const ko = lang === "ko";
+      const idle = ko ? /메시지를 입력하세요/ : empty;
+      await term.see(idle);
+      await unlink(busy);
+      await term.enter("Review");
+      const held = await term.see(/Enter[\s\S]*│ › Review|Harbor ready/);
+      assert.equal(f.requests.length, 0);
+      assert.ok(held.includes(ko ? "이 계정을 사용합니다" : "This account will be used"));
+      assert.ok(held.includes("2. pro · shared"));
+      term.send("\r");
+      await term.see(ko ? /Harbor ready[\s\S]*메시지를 입력하세요/ : answered);
+      assert.deepEqual(f.accounts, ["second"]);
+      await term.enter("/accounts");
+      const list = await term.see(ko ? /계정 추가/ : /Add an account/);
+      assert.ok(list.split(email).length === 3 && list.includes("1. plus") && list.includes("✓ 2. pro"));
+      term.send("\x1b");
+      const status = await term.see(
+        ko ? /메시지를 입력하세요[\s\S]*줄바꿈/ : /Type your message[\s\S]*New line/,
+      );
+      assert.ok(status.includes("2. pro · shared"));
+      await term.enter("/login fixture-oaht");
+      const typo = await term.see(
+        ko
+          ? /알 수 없는 서비스[\s\S]*◢ fixture.*2\. pro[\s\S]*←/
+          : /Unknown provider[\s\S]*◢ fixture.*2\. pro[\s\S]*←/,
+      );
+      assert.ok(typo.includes("fixture-oauth") && typo.includes("│ › /login fixture-oaht"));
+      term.send("\x15");
+      await term.see(idle);
+      entry.accounts.shift();
+      Object.assign(entry, entry.accounts[0]);
+      await writeFile(file, JSON.stringify(data));
+      await term.enter("/accounts");
+      const remaining = await term.see(ko ? /계정 추가/ : /Add an account/);
+      assert.ok(remaining.includes("✓ 2. pro"));
+      term.send("\x1b");
+      await term.see(idle);
+      await term.close();
+    });
+  }
+test("Account owner: slow startup still accepts a provider name", async (t) => {
+  const f = await recovery(t);
+  await f.store();
+  const slow = join(f.root, "slow-start");
+  await writeFile(slow, "");
+  const term = await f.start();
+  await term.see(empty);
+  await unlink(slow);
+  await term.enter("/login fixture-oauth");
+  const prompt = await term.see(/Keep using|Unknown provider|masked prompt/);
+  assert.match(prompt, /Keep using this account/);
+  term.send("\r");
+  await term.see(empty);
+  assert.equal(f.requests.length, 0);
+  await term.close();
+});
+test("Account owner: short words, sentences and long near matches remain editable", async (t) => {
+  const f = await recovery(t);
+  await f.store();
+  const term = await f.start();
+  await term.see(empty);
+  for (const input of ["claude", "page does not open", "chatgpt-subscriptino"]) {
+    await term.enter(`/login ${input}`);
+    const grid = await term.see(/Unknown provider[\s\S]*│ › \/login/);
+    assert.ok(grid.includes(`/login ${input}`));
+    if (input === "chatgpt-subscriptino") assert.match(grid, /chatgpt-subscription/);
+    term.send("\x15");
+    await term.see(empty);
+  }
+  // At the 16-character boundary the intended provider is still incomplete.
+  term.send("/login chathpt-subscrip");
+  const partial = await term.see(/chathpt-subscrip|masked prompt/);
+  assert.match(partial, /chathpt-subscrip/);
+  term.send("tion\r");
+  await term.see(/Unknown provider.*chatgpt-subscription[\s\S]*chathpt-subscription/);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+test("Account owner: another program renews an anonymous login", async (t) => {
+  const f = await recovery(t, true);
+  await f.store();
+  const term = await f.start();
+  await term.see(empty);
+  await f.store();
+  await term.enter("Renewed");
+  await term.see(/Harbor ready|Account changed/);
+  assert.deepEqual(f.accounts, ["first"]);
+  await term.close();
+});
+test("Account owner: stopped resume held at another pin replaces its row", async (t) => {
+  const f = await recovery(t);
+  await f.store();
+  const term = await f.start();
+  await term.see(empty);
+  f.behavior.mode = "stall";
+  const started = Promise.withResolvers<void>();
+  f.behavior.onStart = started.resolve;
+  await term.enter("Unique question");
+  await bounded(started.promise, () => "First request missing");
+  term.send("\x1b");
+  await term.see(/Stopped/);
+  await f.store("second");
+  f.behavior.mode = "answer";
+  await term.enter("/resume");
+  await term.see(/Account changed[\s\S]*│ › Unique question/);
+  assert.deepEqual(f.accounts, ["first"]);
+  term.send("\r");
+  const done = await term.see(answered);
+  assert.equal(done.split("Unique question").length, 2);
+  assert.doesNotMatch(done, /Stopped/);
+  assert.deepEqual(f.accounts, ["first", "second"]);
+  await term.close();
+});
 for (const route of ["second terminal", "pin", "removed", "signed in elsewhere", "ask"]) {
   test(`Account review: ${route} cannot silently redirect the first message`, async (t) => {
     const f = await recovery(t);
@@ -3095,6 +3302,7 @@ test("Account review: manual summary refuses a changed destination and updates t
   await term.enter("/compact");
   const grid = await term.see(/account changed|Account changed/);
   assert.match(grid, /Account 2[\s\S]*│ › \/compact/);
+  assert.match(grid, /\/accounts/);
   assert.deepEqual(f.accounts, ["first"]);
   await term.close();
 });
@@ -3117,6 +3325,23 @@ test("Account review: a refused refresh, not the token lifetime, marks a row", a
   const list = await term.see(/Add an account/);
   assert.match(list, /Account 1.*Sign in again/);
   assert.doesNotMatch(list, /Account 2.*Sign in again/);
+  term.send("\x1b");
+  await term.see(empty);
+  const renewed = f.pauseRefresh();
+  await term.enter("Retry renewal");
+  const access = crypto.randomUUID();
+  f.tokens.set(access, "first");
+  (await renewed).end(
+    JSON.stringify({
+      subject: "first",
+      access,
+      refresh: crypto.randomUUID(),
+      expires: Date.UTC(2100, 0),
+    }),
+  );
+  await term.see(answered);
+  await term.enter("/accounts");
+  assert.doesNotMatch(await term.see(/Add an account/), /Sign in again/);
   await term.close();
 });
 
@@ -3179,17 +3404,22 @@ test("Account review: interactive claims, remembered name and private first-seen
   await next.close();
 });
 
-for (const form of ["filter", "same write", "bare", "inline", "flag", "split", "side"]) {
+for (const form of ["typed filter", "filter", "same write", "bare", "inline", "flag", "split", "side"]) {
   test(`Account review: private login input ${form}`, async (t) => {
     const f = await provider(t);
     const term = await launch(t, f, chatArgs);
     await term.see(empty);
     const secret = `sk-${crypto.randomUUID()}`;
     const paste = (text: string) => `\x1b[200~${text}\x1b[201~`;
-    if (form === "filter") {
+    if (form === "filter" || form === "typed filter") {
       await term.enter("/login");
       await term.see(/Sign in[\s\S]*Filter/);
-      term.send(paste(secret));
+      if (form === "typed filter") {
+        term.send(secret.slice(0, 7));
+        await term.see(/Discarded|sk-.{4}/);
+        term.send(secret.slice(7));
+        assert.ok(!term.bytes().includes(secret.slice(0, 6)));
+      } else term.send(paste(secret));
     } else if (form === "same write") term.send(`/login\r${paste(secret)}`);
     else {
       if (form === "side") {

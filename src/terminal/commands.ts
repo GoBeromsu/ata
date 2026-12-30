@@ -2,7 +2,7 @@ import { decodeKittyPrintable, type SlashCommand } from "@earendil-works/pi-tui"
 import type { Translate } from "./design.ts";
 
 // Compare one command token, never its (possibly sensitive) arguments.
-function distance(token: string, name: string) {
+function distance(token: string, name: string, prefix = false) {
   let costs = Array.from({ length: name.length + 1 }, (_, i) => i);
   for (const letter of token) {
     const next = [(costs[0] ?? 0) + 1];
@@ -17,9 +17,28 @@ function distance(token: string, name: string) {
     }
     costs = next;
   }
-  return costs[name.length] ?? Infinity;
+  return prefix ? Math.min(...costs) : (costs[name.length] ?? Infinity);
 }
 
+export function closestProvider(word: string, names: readonly string[]) {
+  if (word.length > 66) return;
+  return names
+    .map((name) => ({ name, cost: distance(word.toLowerCase(), name) }))
+    .sort((a, b) => a.cost - b.cost)[0];
+}
+export function privateLogin(text: string, names: readonly string[]) {
+  const rest = /^\s*\/(?:login|logi|log|lo|l)[ \t]+([\s\S]*)$/i.exec(text)?.[1];
+  if (!rest) return false;
+  return rest.split(/\s+/).some((word, index) => {
+    if (word.length < 16) return false;
+    if (!names.length && index === 0) return false;
+    // Allow an incomplete provider with a typo while the user is still typing.
+    const token = word.toLowerCase();
+    return !names.some(
+      (name) => token.length <= name.length + 2 && distance(token, name, index === 0) <= 2,
+    );
+  });
+}
 const aliases = new Set(["session", "clear", "side", "lint"]);
 export function resolveCommand(text: string, catalog: readonly SlashCommand[], t: Translate) {
   const word = /^\/(\S+)/.exec(text)?.[1];

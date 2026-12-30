@@ -29,7 +29,9 @@ If access expires, choose **Sign in** or **Not now**. For browser sign-in, ata o
 
 If the account changed elsewhere, ata holds the request and shows the new account. Check it before pressing **Enter** again. A missing choice opens the account list instead of silently switching. A conversation with history still requires the usual confirmation. **Sign in again** means a renewal was refused, not just that a short-lived token reached its renewal time.
 
-On your own screen, ata may show the email and plan reported by the sign-in, or a number with the sign-in date or the date first seen. Token claims are display hints only. ata does not save those hints; it saves your own names and first-seen dates in `accounts.json`.
+On your own screen, ata shows the account number, then the plan and email when available. The email may be shortened. Otherwise look for the sign-in date or the date first seen. Token claims are display hints only. ata does not save those hints. It keeps your names, numbers and first-seen dates in `accounts.json`, tied to the account identity or login ID. Signing out a different account does not renumber yours. If another sign-in replaces your choice, choose again with `/accounts`.
+
+If ata could not read the account at startup, the first question shows which account will be used. Press **Enter** again to send. A misspelt provider stays editable with a suggestion; a long key-like word is discarded. Enter keys only at the masked prompt.
 
 `/login <provider>` offers to keep the current account, add another or sign out. While waiting for browser sign-in, **Ctrl+U** reveals the full link (**PgUp/PgDn** for long links), **Ctrl+B** opens it and **Ctrl+Y** copies it. Treat the link as private.
 
@@ -37,7 +39,7 @@ Enter API keys only at the masked prompt. Where supported, ata requests the mode
 
 `/logout [provider]` signs out the active account. To remove another, press **Delete** on its row in `/accounts`. **Keep** is the default. Confirming removes the sign-in for other Senpi programs too and clears a pin on that account. Keys from the environment or `models.json` must be removed at their source.
 
-Outside chat, use `ata account [provider]`, `ata account --json` (numbers instead of private labels), or `ata logout [provider]` in an interactive terminal. `ata login` offers to keep an existing account first. `ata -p` writes the provider and account number to stderr only when the destination differs from the previous print request in this profile and store. The first use is silent.
+Outside chat, use `ata account [provider]`, `ata account --json` (numbers instead of private labels), or `ata logout [provider]` in an interactive terminal. `ata login` offers to keep an existing account first. Shell requests to a model, including `ata -p` and `ata ask`, report a changed destination on stderr using the provider and account number, not private labels. First use is silent. A read-only profile can still send but may not remember the last destination.
 
 ## In a conversation
 

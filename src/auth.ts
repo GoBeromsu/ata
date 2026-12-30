@@ -2,7 +2,16 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { AuthStorage, type ModelRuntime } from "@code-yeongyu/senpi";
 import { z } from "zod";
-import { accountId, accountLabel, accountView, destination } from "./account-display.ts";
+import {
+  accountId,
+  accountLabel,
+  accountView,
+  assignLabels,
+  destination,
+  labelSchema,
+  owner,
+  temporaryOwner,
+} from "./account-display.ts";
 import { PassingError } from "./reply-flow.ts";
 import {
   directory,
@@ -59,9 +68,11 @@ const admissionMessages: Record<AdmissionFailureCode, string> = {
 
 export class AdmissionFailure extends DraftRequired {
   readonly code: AdmissionFailureCode;
-  constructor(code: AdmissionFailureCode) {
-    super(admissionMessages[code]);
+  readonly firstDisplay: boolean;
+  constructor(code: AdmissionFailureCode, firstDisplay = false) {
+    super(firstDisplay ? "This account will be used. Press Enter to send." : admissionMessages[code]);
     this.code = code;
+    this.firstDisplay = firstDisplay;
   }
 }
 
@@ -154,16 +165,20 @@ export function providerFailure(
 // a reusable key fingerprint. A new process can still verify an unchanged login ID.
 const processSalt = randomUUID();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
+type Labels = Record<string, z.infer<typeof labelSchema>>;
 const accountSchema = z.strictObject({
   version: z.literal(1),
-  labels: z
-    .record(digest, z.strictObject({ seen: z.string().date(), name: z.string().max(48).optional() }))
-    .default({}),
-  printed: z.record(digest, digest).default({}),
+  labels: z.record(digest, labelSchema).default({}).catch({}),
+  printed: z.record(digest, digest).default({}).catch({}),
   accounts: z.record(
     z.string().regex(/^[a-f0-9]{64}:[a-z0-9_-]{1,64}$/),
     z
-      .strictObject({ slot: digest, pin: digest.optional(), signIn: z.string().uuid().optional() })
+      .strictObject({
+        slot: digest,
+        pin: digest.optional(),
+        signIn: z.string().uuid().optional(),
+        owner: digest.optional(),
+      })
       .nullable(),
   ),
 });
@@ -184,20 +199,26 @@ async function readAccount(path: string, repair = false): Promise<z.infer<typeof
   throw new UserError("accounts.json is invalid. Sign in again with /login.");
 }
 
-export async function rememberLabels(home: string, ids: readonly string[], rename?: string) {
-  const path = join(await directory(home), "accounts.json");
-  return exclusive(path, async () => {
-    const data = await readAccount(path);
-    const today = new Date().toISOString().slice(0, 10);
-    let changed = false;
-    for (const id of ids) {
-      if (data.labels[id] && rename === undefined) continue;
-      data.labels[id] = { seen: data.labels[id]?.seen ?? today, name: rename };
-      changed = true;
-    }
-    if (changed) await replaceOwned(path, JSON.stringify(data));
-    return data.labels;
-  });
+// Presentation is optional. This never handles a failed credential or choice read.
+async function displayWrite(
+  home: string,
+  update: (data: z.infer<typeof accountSchema>) => boolean,
+  required = false,
+) {
+  try {
+    const path = join(await directory(home), "accounts.json");
+    await exclusive(
+      path,
+      async () => {
+        const data = await readAccount(path);
+        if (update(data)) await replaceOwned(path, JSON.stringify(data));
+      },
+      required,
+    );
+  } catch (error) {
+    if (required || !(error instanceof Error && ("code" in error || error instanceof UserError)))
+      throw error;
+  }
 }
 
 function accountScope(store: AuthStorage, provider: string) {
@@ -220,12 +241,14 @@ export async function saveAccount(
   if (storePath && !login.selecting)
     refusedRefresh.delete(accountId(storePath, login.provider, login.slot));
   const slot = hash(login.slot);
+  const chosen = rt.authStorage.listSlots(login.provider).find((s) => s.name === login.slot);
   const path = join(await directory(home), "accounts.json");
   await exclusive(path, async () => {
     const data = await readAccount(path, !login.selecting);
     const { accounts } = data;
     accounts[key] = {
       slot,
+      owner: chosen && owner(rt, login.provider, chosen),
       pin: pinHash,
       signIn: login.selecting ? accounts[key]?.signIn : randomUUID(),
     };
@@ -390,26 +413,69 @@ export async function checkedStore(rt: ModelRuntime, signal: AbortSignal) {
   return store;
 }
 
-export async function selection(store: AuthStorage, home: string, provider: string) {
+export async function selection(
+  rt: ModelRuntime,
+  store: AuthStorage,
+  request: { home: string; provider: string },
+) {
+  const { home, provider } = request;
   const { key, pin, pinHash } = accountScope(store, provider);
   const { accounts, labels } = await readAccount(join(home, "accounts.json"));
   const saved = accounts[key];
   const all = store.listSlots(provider);
-  const missing = saved && !all.some((s) => hash(s.name) === saved.slot);
   const slots = all.filter((s) => !s.signedOut);
-  const preferred =
-    saved && saved.pin === pinHash ? slots.find((s) => hash(s.name) === saved.slot) : undefined;
+  const selected = saved && slots.find((s) => hash(s.name) === saved.slot);
+  const missing = saved && (!selected || (saved.owner && saved.owner !== owner(rt, provider, selected)));
+  const preferred = saved && saved.pin === pinHash ? selected : undefined;
   const first = slots[0];
   const sameKey = first?.key && slots.every((s) => s.key === first.key && !s.env);
   const slot = preferred ?? (pin ? slots.find((s) => s.name === pin) : first);
   const recent = saved?.signIn;
   const failure =
-    ((saved === null || missing) && slots.length) || (!preferred && slots.length > 1 && !pin && !sameKey)
+    (missing && all.length) ||
+    (saved === null && slots.length) ||
+    (!preferred && slots.length > 1 && !pin && !sameKey)
       ? "multiple_slots"
       : pin && !slot
         ? "pin_changed"
         : undefined;
-  return { slots, pin, slot: failure ? undefined : slot, recent, failure, labels } as const;
+  const path = store.getStoragePath();
+  if (!path) throw new AdmissionFailure("auth_failed");
+  const pool = hash(key);
+  const entries = slots.map((s) => ({
+    id: accountId(path, provider, s.name),
+    owner: owner(rt, provider, s) ?? temporaryOwner(destination(rt, provider, s)),
+  }));
+  const assigned = assignLabels(labels, entries, pool);
+  const stale = (data: Labels) =>
+    Object.keys(data).filter((id) => data[id]?.pool === pool && !assigned[id]);
+  async function remember(rename?: { id: string; name: string }) {
+    if (!rename && !stale(labels).length && entries.every(({ id }) => labels[id] === assigned[id]))
+      return assigned;
+    let current = assigned;
+    await displayWrite(
+      home,
+      (data) => {
+        current = assignLabels(data.labels, entries, pool);
+        for (const id of stale(data.labels)) delete data.labels[id];
+        const target = rename && current[rename.id];
+        if (target) current[rename.id] = { ...target, name: rename.name };
+        Object.assign(data.labels, current);
+        return true;
+      },
+      !!rename,
+    );
+    return current;
+  }
+  return {
+    slots,
+    pin,
+    slot: failure ? undefined : slot,
+    recent,
+    failure,
+    labels: assigned,
+    remember,
+  } as const;
 }
 
 export async function admit(
@@ -419,7 +485,7 @@ export async function admit(
 ) {
   const { provider, signal, sessionId } = request;
   const store = await checkedStore(rt, signal);
-  const { slot, recent, failure, slots, labels } = await selection(store, request.home, provider);
+  const { slot, recent, failure, slots, labels } = await selection(rt, store, request);
   if (failure) throw new AdmissionFailure(failure);
   const selected = async (afterRefresh = false) => {
     let credential: Awaited<ReturnType<typeof store.readSlot>> | undefined;
@@ -451,10 +517,16 @@ export async function admit(
   };
   const credential = await selected();
   const view = accountView.getStore();
-  const number = slot ? slots.indexOf(slot) + 1 : 0;
   const path = store.getStoragePath();
   if (!path) throw new AdmissionFailure("auth_failed");
   const id = accountId(path, provider, slot?.name ?? "");
+  const number = labels[id]?.number ?? (slot ? slots.indexOf(slot) + 1 : 0);
+  const printed = {
+    id: hash(id + (slot ? (owner(rt, provider, slot) ?? "") : "")),
+    path,
+    provider,
+    number,
+  };
   // The projection can carry a provider-level name. Only the selected pool
   // slot names the destination, including after a token refresh.
   const actual =
@@ -502,7 +574,7 @@ export async function admit(
   // parent session by confirming a side question.
   const comparison = source === scope ? binding : { ...binding, ...identify(resolved, source) };
   const changed = resolved && view?.show?.(target);
-  if (changed && !admission.continues) throw new AdmissionFailure("screen_changed");
+  if (changed && !admission.continues) throw new AdmissionFailure("screen_changed", changed === "first");
   if (admission.anchor && !resolved) throw new AdmissionFailure("sign_in_required");
   if (admission.anchor)
     checkContinuity(
@@ -511,7 +583,7 @@ export async function admit(
       credential?.type === "oauth",
     );
   checkContinuity(admission, comparison, credential?.type === "oauth");
-  if (changed) throw new AdmissionFailure("screen_changed");
+  if (changed) throw new AdmissionFailure("screen_changed", changed === "first");
   const refused = admission.refused;
   const prior =
     refused?.binding ?? (admission.resume && admission.denied ? admission.expected : undefined);
@@ -559,7 +631,7 @@ export async function admit(
       anonymous.set(scope, { generation, digest: tokenPair(after) });
       admission.accept?.(binding);
     }
-    if (view?.print) await printChoice(request.home, { id, path, provider, number }, view.print);
+    if (view?.print) await printChoice(request.home, printed, view.print);
     if (slot && (credential.refresh !== after.refresh || credential.access !== after.access)) {
       const renewed = { ...slot, ...after, name: slot.name };
       view?.show?.({
@@ -575,7 +647,7 @@ export async function admit(
     resolved.type === "api_key" && resolved.key
       ? { ...resolved, key: resolved.key.replace(/^!|\$/g, (match) => `$${match}`) }
       : resolved;
-  if (view?.print) await printChoice(request.home, { id, path, provider, number }, view.print);
+  if (view?.print) await printChoice(request.home, printed, view.print);
   return AuthStorage.inMemory({ [provider]: literal });
 }
 
@@ -585,15 +657,13 @@ async function printChoice(
   choice: { id: string; path: string; provider: string; number: number },
   print: (text: string) => void,
 ) {
-  const file = join(await directory(home), "accounts.json");
-  await exclusive(file, async () => {
-    const data = await readAccount(file);
+  await displayWrite(home, (data) => {
     const key = hash(choice.path);
     const previous = data.printed[key];
-    if (previous === choice.id) return;
+    if (previous === choice.id) return false;
     data.printed[key] = choice.id;
-    await replaceOwned(file, JSON.stringify(data));
     if (previous)
       print(`${choice.provider} · ${choice.number ? `Account ${choice.number}` : "configured key"}\n`);
+    return true;
   });
 }
