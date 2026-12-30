@@ -30,6 +30,7 @@ import { capture, textSource } from "../capture.ts";
 import {
   activePending,
   type Chat,
+  compactChat,
   hasProtectedContent,
   needsRecovery,
   nextEffort,
@@ -58,6 +59,7 @@ import { PassingError, type Retry, reason, ScopeChanged, SourceEdited } from "..
 import { explain, RejectedQuestion, redact, statIfPresent, UserError } from "../safety.ts";
 import { accessRevision, allowed } from "../scope.ts";
 import type { Effort, efforts } from "../senpi.ts";
+import { verified } from "../summary.ts";
 import type { Answer, Job } from "../tasks.ts";
 import { passage, readNote } from "../vault.ts";
 import { accountMenu } from "./accounts.ts";
@@ -225,10 +227,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let exitWarning = "";
   function makeEditor(side = false) {
     const available = catalog.filter(({ name }) => {
-      if (side) return ["btw", "copy", "details", "help", "prompts", "quit", "exit"].includes(name);
+      if (side)
+        return ["btw", "copy", "find", "details", "help", "prompts", "quit", "exit"].includes(name);
       if (
         options.local &&
-        ["login", "logout", "accounts", "model", "btw", "thinking", "new"].includes(name)
+        ["login", "logout", "accounts", "model", "btw", "thinking", "new", "compact"].includes(name)
       )
         return false;
       return (
@@ -245,6 +248,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
           "model",
           "btw",
           "copy",
+          "compact",
+          "summary",
+          "find",
           "new",
           "sessions",
           "prompts",
@@ -510,6 +516,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       "Searching Markdown": t("노트를 찾고 있습니다", "Searching notes"),
       "Reading evidence": t("근거를 읽고 있습니다", "Reading sources"),
       "Checking sources": t("답변 작성 및 출처 확인 중", "Checking sources · writing answer"),
+      Summarizing: t("이전 대화 요약 중", "Summarizing earlier turns"),
       "Retrying provider · 1/1": t("한 번 더 연결하고 있습니다", "Reconnecting once"),
     };
     const current = busy ? stage : (room.progress ?? "");
@@ -680,6 +687,24 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const recent = room.chat.turns.at(-1);
       const last =
         recent && model === `${recent.reply.provider}/${recent.reply.model}` ? recent : undefined;
+      const n = room.chat.summary?.model === model ? room.chat.summary?.count : undefined;
+      const missing = (last?.omissions?.omitted ?? 0) + (last?.omissions?.compressed.length ?? 0);
+      if (n || missing || last?.omissions?.restricted || room.chat.summaryInvalid) {
+        const label = n
+          ? t(`대화 ${n}개 요약됨`, `${n} ${n === 1 ? "turn" : "turns"} summarized`)
+          : missing
+            ? t(`대화 ${missing}개 축약됨`, `${missing} turns shortened`)
+            : t("일부 대화 제외됨", "Some turns excluded");
+        const usage = room.chat.compactUsage;
+        rows.push(
+          p.warm(
+            clipped(
+              `${label}${n ? " · /summary" : ""}${usage ? ` · ↑${usage.input} ↓${usage.output}` : ""}`,
+              w,
+            ),
+          ),
+        );
+      }
       const status =
         exitWarning ||
         (quit && t("Ctrl+C를 한 번 더 누르면 종료합니다", "Press Ctrl+C again to quit")) ||
@@ -801,8 +826,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
             folder,
             local: options.local,
             thinking: (room.stop ? room.effort : fitted(askedEffort())) ?? last?.thinking,
-            percent: last?.percent,
-            usage: last?.usage,
+            percent: room.chat.compactUsage ? undefined : last?.percent,
+            usage: room.chat.compactUsage ?? last?.usage,
             activity: activityHints,
             detail,
           }),
@@ -2190,6 +2215,36 @@ export async function terminal(options: Options, signal: AbortSignal) {
       throw new UserError(`/${cmd} ${definition.argumentHint}`);
     }
     if (cmd === "help") return navigate(help(t));
+    if (cmd === "compact") {
+      if (options.local || !thread.chat.turns.length) {
+        message = t("요약할 대화가 없습니다.", "Nothing to summarize.");
+        return;
+      }
+      stage = "Summarizing";
+      home();
+      if (!(await compactChat(scope, thread.chat, s)))
+        message = t(
+          "요약하지 못했습니다. 원문은 그대로입니다.",
+          "Could not summarize. Original messages are intact.",
+        );
+      return;
+    }
+    if (cmd === "summary") {
+      const value = verified(scope, thread.chat.turns, thread.chat.summary);
+      if (!value || value.model !== scope.config.model) {
+        message = t("사용 가능한 요약이 없습니다.", "No summary available.");
+        return;
+      }
+      return navigate({
+        title: t("이전 대화 요약", "Earlier messages summarized"),
+        blocks: [
+          {
+            label: t("모델용 요약 · 원문 아님", "For the model · not verbatim"),
+            lines: value.text.split("\n"),
+          },
+        ],
+      });
+    }
     if (cmd === "prompts") {
       if (arg === "clear") {
         if (

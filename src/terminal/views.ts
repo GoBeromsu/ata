@@ -85,6 +85,8 @@ export function commands(t: Translate): SlashCommand[] {
     ["audit", "", "ata 밖에서 바뀐 노트 점검", "Check edits made outside ata"],
     ["copy", "", "마지막 답변 복사", "Copy the last answer"],
     ["find", "words", "대화에서 찾기", "Find in this chat"],
+    ["compact", "", "이전 대화 요약", "Summarize earlier turns"],
+    ["summary", "", "모델용 요약 보기", "Open the model summary"],
     ["details", "", "출처와 사용량 펼치기", "Toggle source details"],
     ["history", "", "이전 질문과 사용량", "Review earlier lookups"],
     ["prompts", "", "이전 입력 검색", "Find earlier prompts"],
@@ -126,6 +128,8 @@ const groups = [
       "resume",
       "copy",
       "find",
+      "compact",
+      "summary",
       "details",
       "home",
       "help",
@@ -212,6 +216,10 @@ function sections(t: Translate) {
     ),
     "",
     `## ${t("입력과 이동", "Editing and navigation")}`,
+    t(
+      "모델 문맥의 80%를 넘기 전에 이전 대화를 요약합니다. /compact 지금 요약 · /summary 요약 보기 · Esc 중단. 같은 계정과 모델을 사용하며 토큰이 듭니다.",
+      "Before a request crosses 80% of context, earlier turns are summarized. /compact now · /summary to read · Esc stops. This uses tokens on the same model and account.",
+    ),
     t(
       "휠은 세 줄씩 이동합니다. Option 또는 Shift를 누른 채 드래그해 선택하세요. 빈 입력란에서 Ctrl+F 또는 /find 로 대화 검색, Enter 이전, ↑ 다음, Esc 맨 아래. Ctrl+O로 긴 글을 펼칩니다.",
       "Wheel: three rows. Hold Option or Shift while dragging to select. Ctrl+F on empty input or /find searches this chat. Enter older, ↑ newer, Esc bottom. Ctrl+O expands long messages.",
@@ -462,6 +470,7 @@ const frames = new WeakMap<
   {
     turns: Chat["turns"];
     count: number;
+    summary?: Chat["summary"];
     width: number;
     p: Colors;
     t: Translate;
@@ -490,6 +499,7 @@ export function conversation(
     frame &&
     frame.turns === chat.turns &&
     frame.count === chat.turns.length &&
+    frame.summary === chat.summary &&
     frame.width === width &&
     frame.p === p &&
     frame.t === t &&
@@ -524,6 +534,32 @@ export function conversation(
     (a, b) =>
       ("position" in a ? (a.position ?? a.at) : a.at) - ("position" in b ? (b.position ?? b.at) : b.at),
   );
+  const summary = chat.summary;
+  const boundary =
+    summary &&
+    (summary.lastId
+      ? chat.turns.find((row) => row.turnId === summary.lastId)
+      : chat.turns[summary.count - 1]);
+  function divider() {
+    if (!summary) return;
+    const n = summary.count;
+    rows.push(p.line("─".repeat(w)));
+    const notice =
+      n === 1
+        ? t(
+            "첫 대화를 모델용으로 요약했습니다. 원문은 위에서 읽을 수 있습니다.",
+            "Turn 1 is now summarized for the model. You can still read it above.",
+          )
+        : t(
+            `1~${n}번째 대화를 모델용으로 요약했습니다. 원문은 위에서 읽을 수 있습니다.`,
+            `Turns 1-${n} are now summarized for the model. You can still read them above.`,
+          );
+    rows.push(
+      ...wrapTextWithAnsi(notice, w).map((line) => p.accent(line)),
+      p.quiet(t("/summary 요약 보기", "/summary to open")),
+      "",
+    );
+  }
   for (const turn of ordered) {
     const cached = "reply" in turn && rendered.get(turn);
     if (
@@ -534,6 +570,7 @@ export function conversation(
       cached.expanded === expanded
     ) {
       rows.push(...cached.rows);
+      if (turn === boundary) divider();
       continue;
     }
     const begin = rows.length;
@@ -592,6 +629,32 @@ export function conversation(
         `   ${p.warm(t("일부 노트만 검색했습니다.", "Search covered only part of this folder."))}`,
       );
     const o = turn.omissions;
+    if (o?.failed || o?.invalid || o?.omitted || o?.compressed.length) {
+      const notice = o.failed
+        ? t(
+            "요약하지 못해 이전 대화를 줄였습니다.",
+            "Could not summarize. Earlier context was shortened.",
+          )
+        : o.invalid
+          ? t("이전 요약은 더 이상 사용하지 않습니다.", "The previous summary is no longer in use.")
+          : t("이전 대화를 줄였습니다.", "Earlier context was shortened.");
+      rows.push(...wrapTextWithAnsi(notice, w).map((line) => p.warm(line)), "");
+      for (const id of o.compressed) {
+        const index = chat.turns.findIndex((row) => row.turnId === id);
+        const n = chat.turns[index]?.query.split("\n").length ?? 0;
+        if (n > 12)
+          rows.push(
+            ...wrapTextWithAnsi(
+              t(
+                `${index + 1}번째 대화의 ${n}줄은 모델에 발췌만 보냅니다.`,
+                `Your ${n}-line paste from turn ${index + 1} is now an excerpt for the model.`,
+              ),
+              w,
+            ),
+            "",
+          );
+      }
+    }
     if (expanded && o && (o.compressed.length || o.omitted || o.restricted || o.excerpts)) {
       const label = t(
         `문맥 · 압축 ${o.compressed.length} · 생략 ${o.omitted} · 권한 제외 ${o.restricted} · 발췌 제외 ${o.excerpts}`,
@@ -617,6 +680,7 @@ export function conversation(
     if (expanded && turn.turnId) rows.push(`   ${p.quiet(`/save ${turn.turnId}`)}`);
     if (turn.sources.length || expanded) rows.push("");
     rendered.set(turn, { width, p, t, expanded, rows: rows.slice(begin) });
+    if (turn === boundary) divider();
   }
   if (chat.restricted)
     rows.push(`   ${p.warm(t(`권한 제외 ${chat.restricted}`, `Restricted turns: ${chat.restricted}`))}`);
@@ -628,7 +692,16 @@ export function conversation(
   }
   const lines = rows.map((line) => spaces(x) + clipped(line, w));
   if (stable)
-    frames.set(chat, { turns: chat.turns, count: chat.turns.length, width, p, t, expanded, lines });
+    frames.set(chat, {
+      turns: chat.turns,
+      count: chat.turns.length,
+      summary: chat.summary,
+      width,
+      p,
+      t,
+      expanded,
+      lines,
+    });
   return lines;
 }
 

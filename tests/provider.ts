@@ -51,6 +51,7 @@ export async function provider(
   };
   const server = createServer(async (req, res) => {
     let raw = "";
+    req.setEncoding("utf8");
     for await (const chunk of req) raw += chunk;
     if (req.method === "GET" && req.url === "/v1/models") {
       checks.push(!raw && req.headers.authorization === `Bearer ${secret}`);

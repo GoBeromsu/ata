@@ -37,26 +37,42 @@ Outside chat, use `ata account [provider]`, `ata account --json` (numbers instea
 
 ## In a conversation
 
-| Action                                    | Keys                                                                                    |
-| ----------------------------------------- | --------------------------------------------------------------------------------------- |
-| Switch model or reasoning effort          | **Ctrl+L** or `/model` · **Shift+Tab** or `/thinking`                                   |
-| Start a side conversation, even mid-reply | `/btw …` · **Ctrl+T** switches either way · **Esc** returns from an empty side editor   |
-| Clear and recall text                     | **Esc** twice within 800 ms or **Ctrl+C** · **↑** brings it back                        |
-| Find an earlier prompt                    | **Ctrl+P** or `/prompts` · type to filter · **Enter** recalls without sending           |
-| Undo an edit                              | **Ctrl+-** or **Ctrl+_**                                                                |
-| Start a new line                          | **Shift+Enter**, **Option+Enter** or **Ctrl+J** (use Ctrl+J if Shift+Enter sends)       |
-| Cut to the end of the line and restore it | **Ctrl+K** · **Ctrl+Y**                                                                 |
-| Move to line start or end                 | **Home/End** · with **Ctrl** or empty input, scroll the conversation                    |
-| Suspend and return in a job-control shell | **Ctrl+Z** · `fg`                                                                       |
-| Copy the last answer                      | `/copy` copies its Markdown: a chat reply, or the `/ask` or `/compose` result on screen |
-| Inspect citations and usage               | **Ctrl+O** · `/read 1` previews · `/open 1` opens in the system editor                  |
-| Start fresh or return to a chat           | `/new` · **Ctrl+R** or `/sessions`                                                      |
-| Stop a reply or retry it                  | **Esc** · `/resume`                                                                     |
-| Edit waiting messages                     | **↑** with empty input takes back the newest. **Alt+↑/↓** opens the queue.              |
-| Stop and send the next waiting message    | **Ctrl+N**                                                                              |
-| See commands or exit                      | `/` · **Ctrl+D** or `/quit` · **Ctrl+C** twice within two seconds on empty input        |
+| Action                                    | Keys                                                                                                           |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Switch model or reasoning effort          | **Ctrl+L** or `/model` · **Shift+Tab** or `/thinking`                                                          |
+| Start a side conversation, even mid-reply | `/btw …` · **Ctrl+T** switches either way · **Esc** returns from an empty side editor                          |
+| Clear and recall text                     | **Esc** twice within 800 ms or **Ctrl+C** · **↑** brings it back                                               |
+| Find an earlier prompt                    | **Ctrl+P** or `/prompts` · type to filter · **Enter** recalls without sending                                  |
+| Find text in the conversation             | `/find words` or **Ctrl+F** on empty input · **Enter** older · **↑** or **Shift+Enter** newer · **Esc** bottom |
+| Read earlier messages                     | **PgUp/PgDn**, wheel (three rows), **Ctrl+Home/End** · hold **Option** or **Shift** while dragging to select   |
+| Undo an edit                              | **Ctrl+-** or **Ctrl+_**                                                                                       |
+| Start a new line                          | **Shift+Enter**, **Option+Enter** or **Ctrl+J** (use Ctrl+J if Shift+Enter sends)                              |
+| Cut to the end of the line and restore it | **Ctrl+K** · **Ctrl+Y**                                                                                        |
+| Move to line start or end                 | **Home/End** · with **Ctrl** or empty input, scroll the conversation                                           |
+| Suspend and return in a job-control shell | **Ctrl+Z** · `fg`                                                                                              |
+| Copy the last answer                      | `/copy` copies its Markdown: a chat reply, or the `/ask` or `/compose` result on screen                        |
+| Inspect citations and usage               | **Ctrl+O** · `/read 1` previews · `/open 1` opens in the system editor                                         |
+| Start fresh or return to a chat           | `/new` · **Ctrl+R** or `/sessions`                                                                             |
+| Stop a reply or retry it                  | **Esc** · `/resume`                                                                                            |
+| Edit waiting messages                     | **↑** with empty input takes back the newest. **Alt+↑/↓** opens the queue.                                     |
+| Stop and send the next waiting message    | **Ctrl+N**                                                                                                     |
+| See commands or exit                      | `/` · **Ctrl+D** or `/quit` · **Ctrl+C** twice within two seconds on empty input                               |
 
 `/copy` leaves out the question and the source list. Over SSH or without a desktop clipboard, ata can only ask your terminal to copy, so paste to check.
+
+### Long conversations
+
+**Ctrl+O** expands messages over 12 lines and shows usage and context details. Folding does not shorten what you send. While reading earlier turns, **New output** means a reply has arrived below. Type to follow it. **Ctrl+F** still moves right when there is text in the editor.
+
+When the next main-chat request is estimated to exceed 80% of the model window, ata asks the same model and account to summarize older eligible turns. `/compact` does this now; **Esc** cancels. These calls use tokens. `/summary` opens the saved summary without sending anything. The divider marks the summarized turns. A summary is background, not a source or a quotation. If summarization fails, ata tells you and uses excerpts or omits older turns for that request. Side chats never compact the main chat.
+
+An answer finished while its note was being edited is marked as using an earlier version. It stays readable while access allows, but is not reused. A changed or excluded source also invalidates a summary based on it. Existing chats keep their stored version checks. Originals stay on disk; ata 0.5.0 ignores the extra summary entry and uses its own history limit.
+
+**긴 대화** · 빈 입력란에서 **Ctrl+F** 또는 `/find 검색어`로 대화를 찾습니다. **Enter**는 이전 결과, **↑**나 **Shift+Enter**는 다음 결과, **Esc**는 맨 아래로 이동합니다. 휠은 세 줄씩 이동합니다. **Option** 또는 **Shift**를 누르고 드래그하면 터미널에서 선택할 수 있습니다. **Ctrl+O**로 12줄을 넘는 메시지를 펼칩니다.
+
+다음 요청이 모델 문맥의 80%를 넘을 것으로 예상되면 같은 계정과 모델로 이전 대화를 요약합니다. `/compact`로 지금 요약하고 **Esc**로 중단할 수 있습니다. 요약에도 토큰이 듭니다. `/summary`로 저장된 요약을 확인하세요. 실패하면 알림 후 발췌하거나 일부를 생략합니다. 원문은 남습니다. 답변 도중 수정된 노트의 이전 버전에 근거한 답변은 표시하되 이후 요청과 요약에는 쓰지 않습니다.
+
+### Editing and recovery
 
 **Ctrl+C** stops a running reply first. **Esc** closes a command list or stops a reply without clearing your text. To type `/new`, `/project`, `/init` or `/quit` over a draft, clear it first with **Ctrl+C**. The next chat keeps your draft. If it has a pending sign-in question or a saved draft, that takes priority; find the other text in **↑** history. Changing models moves a closing side chat's draft to main history.
 

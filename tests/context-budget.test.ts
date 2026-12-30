@@ -79,7 +79,7 @@ test("Thirteen completed turns and long Korean input survive restart with rules 
   assert.equal(f.requests.length, 15);
 });
 
-test("Oversized history uses a linked local extract, not another model call or a rewritten turn", async (t) => {
+test("Refused summarization uses a linked local extract without rewriting a turn", async (t) => {
   const f = await provider(t);
   f.behavior.answer = "기억";
   const chat: Chat = { turns: [] };
@@ -87,8 +87,11 @@ test("Oversized history uses a linked local extract, not another model call or a
   const first = await converse(f.ws, chat, long, options());
   assert.ok(first.turnId && chat.id);
   const followup = "나".repeat(6000);
+  f.behavior.onStart = () => {
+    f.behavior.mode = f.requests.length === 2 ? "expired" : "answer";
+  };
   const result = await converse(f.ws, chat, followup, options());
-  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests.length, 3);
   const sent = JSON.stringify(f.requests.at(-1));
   assert.ok(sent.includes(followup));
   assert.ok(sent.includes(first.turnId));
@@ -96,7 +99,11 @@ test("Oversized history uses a linked local extract, not another model call or a
   assert.ok(!sent.includes(long));
   assert.deepEqual(result.omissions?.compressed, [first.turnId]);
   assert.equal(result.execution?.effort, "default");
-  assert.match(screen(chat), /compressed 1/);
+  assert.match(screen(chat), /Could not summarize/);
+  assert.match(
+    conversation(chat, "", "", true, 80, palette(false, 0), (_, en) => en).join("\n"),
+    /compressed 1/,
+  );
   assert.equal((await restoreChat(f.ws, chat.id, options().signal)).turns[0]?.query, long);
 });
 

@@ -164,7 +164,7 @@ export function hud(
   const showEffort = visibleWidth(support) <= room;
   const showPct = visibleWidth((showEffort ? support : "") + pct) <= room;
   const info = p.band(
-    ` ${p.sail.bold("◢")} ${p.warm.bold(title)}${showEffort ? p.quiet(support) : ""}${showPct ? p.accent(pct) : ""} `,
+    ` ${p.sail.bold("◢")} ${p.warm.bold(title)}${showEffort ? p.quiet(support) : ""}${showPct ? (percent !== undefined && percent >= 80 ? p.warm.bold(pct) : p.accent(pct)) : ""} `,
   );
   const width = w - visibleWidth(info) - 2;
   const hint = choices?.find((s) => visibleWidth(s) <= width) ?? "";

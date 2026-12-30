@@ -32,6 +32,7 @@ import {
   type Origin,
   provenance,
   replyText,
+  selectHistory,
 } from "./context.ts";
 import { checkKey } from "./key-check.ts";
 import { instructions, type Mode } from "./profile.ts";
@@ -40,6 +41,7 @@ import { CitationRejected, PassingError, ScopeChanged, SourceEdited } from "./re
 import { clean, directory, hash, redact, UserError } from "./safety.ts";
 import { accessRevision, noteStamp } from "./scope.ts";
 import { selectedSkills, skillPrompt } from "./skills.ts";
+import { combined, type Memory } from "./summary.ts";
 import { loginEvents } from "./terminal/library.ts";
 import type { Evidence } from "./vault.ts";
 
@@ -248,6 +250,7 @@ export type ToolRegistration = (
   stop: (message: string) => void,
 ) => ToolDefinition[] | Promise<ToolDefinition[]>;
 export type Request = Omit<Synthesis, "mode"> & {
+  memory?: Memory;
   admission?: Admission;
   onReady?: (effort: Effort) => void;
   mode: Mode | "chat" | "side";
@@ -381,18 +384,6 @@ export async function respondCore(
       job.onPartial?.();
       job.onProgress?.("Knowledge tools unavailable · Continuing without tools");
     }
-    const resourceLoader = new DefaultResourceLoader({
-      cwd,
-      agentDir: cwd,
-      settingsManager,
-      systemPrompt,
-      noExtensions: true,
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-    });
-    await resourceLoader.reload();
     const omissions = job.omissions ?? { compressed: [], omitted: 0, restricted: 0, excerpts: 0 };
     const eligible = (job.history ?? []).filter((turn) => {
       if (turn.reply.provider === provider && authorized(ws, turn, mode === "side")) return true;
@@ -432,7 +423,51 @@ export async function respondCore(
       throw new UserError(
         "Model context too small. Shorten the question or profile, or choose a larger model.",
       );
-    const history = budget(context(eligible, items), room - estimate(prompt), omissions);
+    const selection =
+      chat && job.memory && job.admission
+        ? await selectHistory(
+            {
+              ws,
+              runtime: rt,
+              model,
+              choice,
+              signal,
+              memory: job.memory,
+              check: checkScope,
+              progress: job.onProgress,
+            },
+            eligible,
+            {
+              prompt,
+              side: mode === "side",
+              prefix: Math.ceil(
+                (Buffer.byteLength(systemPrompt) + Buffer.byteLength(JSON.stringify(customTools))) / 3,
+              ),
+              omissions,
+            },
+          )
+        : undefined;
+    if (selection && items.length && latest && !authorized(ws, latest)) {
+      omissions.excerpts += items.length;
+      items.splice(0);
+      prompt = requestText();
+    }
+    const resourceLoader = new DefaultResourceLoader({
+      cwd,
+      agentDir: cwd,
+      settingsManager,
+      systemPrompt: systemPrompt + (selection?.data ?? ""),
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    });
+    await resourceLoader.reload();
+    const history = selection
+      ? context(selection.history, items)
+      : budget(context(eligible, items), room - estimate(prompt), omissions);
+    const origins = selection?.origins ?? history;
     const sessionManager = SessionManager.inMemory(cwd, { id: job.sessionId });
     for (const { query: content, at: timestamp, reply } of history) {
       sessionManager.appendMessage({ role: "user", content, timestamp });
@@ -521,13 +556,13 @@ export async function respondCore(
     function checkHistory() {
       checkScope();
       if (
-        history.some((turn) => !authorized(ws, turn)) ||
+        origins.some((turn) => !authorized(ws, turn)) ||
         (chat && items.length && latest && !authorized(ws, latest))
       )
         throw new SourceEdited();
     }
     checkHistory();
-    if (chat) job.onOrigin?.(provenance(ws, history, items));
+    if (chat) job.onOrigin?.(provenance(ws, origins, items));
     await session.prompt(prompt, { expandPromptTemplates: false });
     signal.throwIfAborted();
     if (stopped) throw new UserError(stopped);
@@ -551,7 +586,9 @@ export async function respondCore(
     if (!chat || (tools && items.length) || /\[\d+\]/.test(answer))
       validateCitations(answer, items.length);
     job.onContext?.(
-      session.getContextUsage()?.percent ?? undefined,
+      selection
+        ? Math.max(selection.percent, session.getContextUsage()?.percent ?? 0)
+        : (session.getContextUsage()?.percent ?? undefined),
       session.thinkingLevel,
       model.reasoning,
     );
@@ -561,7 +598,7 @@ export async function respondCore(
     // A completed answer can be read after an edit, but never after access loss.
     checkScope();
     if (job.onOrigin) {
-      const originAtCompletion = provenance(ws, history, items);
+      const originAtCompletion = provenance(ws, origins, items);
       if (originAtCompletion.notes.some((n) => !noteStamp(ws, n.path))) throw new SourceEdited();
       job.onOrigin(originAtCompletion);
     }
@@ -600,16 +637,18 @@ export async function respondCore(
       await stopping;
       try {
         const stats = await active.getSessionStats();
-        job.onUsage?.({
-          input: stats.tokens.input - (prior?.tokens.input ?? 0),
-          output: stats.tokens.output - (prior?.tokens.output ?? 0),
-          cacheRead: stats.tokens.cacheRead - (prior?.tokens.cacheRead ?? 0),
-          cacheWrite: stats.tokens.cacheWrite - (prior?.tokens.cacheWrite ?? 0),
-          total: stats.tokens.total - (prior?.tokens.total ?? 0),
-          cost: stats.costUnknown ? undefined : stats.cost - (prior?.cost ?? 0),
-          calls,
-          tools,
-        });
+        job.onUsage?.(
+          combined(job.memory?.usage, {
+            input: stats.tokens.input - (prior?.tokens.input ?? 0),
+            output: stats.tokens.output - (prior?.tokens.output ?? 0),
+            cacheRead: stats.tokens.cacheRead - (prior?.tokens.cacheRead ?? 0),
+            cacheWrite: stats.tokens.cacheWrite - (prior?.tokens.cacheWrite ?? 0),
+            total: stats.tokens.total - (prior?.tokens.total ?? 0),
+            cost: stats.costUnknown ? undefined : stats.cost - (prior?.cost ?? 0),
+            calls,
+            tools,
+          }),
+        );
       } finally {
         active.dispose();
         await active.whenToolChildClosed();

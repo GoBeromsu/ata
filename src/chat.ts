@@ -6,6 +6,7 @@ import {
   AdmissionFailure,
   type AdmissionFailureCode,
   AuthenticationFailed,
+  admit,
   type Binding,
   DraftRequired,
   ModelUnavailable,
@@ -13,7 +14,14 @@ import {
   restartedKey,
 } from "./auth.ts";
 import type { Workspace } from "./config.ts";
-import { authorized, currentScope, type Omissions, type Origin, readable } from "./context.ts";
+import {
+  authorized,
+  currentScope,
+  type Omissions,
+  type Origin,
+  readable,
+  selectHistory,
+} from "./context.ts";
 import {
   answerQuestion,
   type Cause,
@@ -34,7 +42,8 @@ import {
   UserError,
 } from "./safety.ts";
 import { accessRevision, noteStamp } from "./scope.ts";
-import { type Effort, type Exchange, type Execution, replyText, type Usage } from "./senpi.ts";
+import { type Effort, type Exchange, type Execution, replyText, runtime, type Usage } from "./senpi.ts";
+import { type Memory, type Summary, verified } from "./summary.ts";
 import type { Evidence } from "./vault.ts";
 
 export { context, withChatScope } from "./context.ts";
@@ -79,6 +88,9 @@ export type PendingTurn = {
   revision?: string;
 };
 export type Chat = {
+  summary?: Summary;
+  summaryInvalid?: boolean;
+  compactUsage?: Usage;
   turns: Turn[];
   id?: string;
   file?: string;
@@ -186,6 +198,67 @@ function recordAttempt(
 
 const changedElsewhere = "This session changed in another terminal. Reopen it with /sessions.";
 
+// /compact is not a question: never create an unanswered row or advance a retry.
+export async function compactChat(ws: Workspace, chat: Chat, signal: AbortSignal) {
+  const { file, id } = chat;
+  const choice = ws.config.model;
+  if (!file || !id || !choice || !chat.turns.length) return false;
+  const provider = choice.slice(0, choice.indexOf("/"));
+  const modelId = choice.slice(provider.length + 1);
+  const scope = currentScope(ws);
+  const access = accessRevision(ws, scope.revision);
+  function check() {
+    signal.throwIfAborted();
+    const current = currentScope(ws);
+    if (current.project !== scope.project || (chat.project && chat.project !== current.project))
+      throw new ScopeChanged(true);
+    if (accessRevision(ws, current.revision) !== access || choice !== ws.config.model)
+      throw new ScopeChanged(false);
+  }
+  return exclusive(
+    `${file}.run`,
+    async () => {
+      check();
+      const sm = SessionManager.open(file, dir(ws));
+      if (sm.getLeafId() !== chat.leaf) throw new UserError(changedElsewhere);
+      if (chat.model?.split("/")[0] !== provider)
+        throw new UserError("Start /new before sending a conversation to another provider.");
+      const base = await runtime(signal);
+      if (!base.getPhysicalModel(provider, modelId))
+        throw new UserError("Choose a physical model with /model before sending.");
+      const credentials = await admit(
+        base,
+        { home: ws.home, provider, signal, sessionId: id },
+        { expected: chat.binding, continues: true },
+      );
+      if (!credentials) return false;
+      const rt = await runtime(signal, undefined, credentials);
+      const model = rt.getPhysicalModel(provider, modelId);
+      if (!model) return false;
+      const turns = chat.turns.filter(
+        (turn) => turn.reply.provider === provider && authorized(ws, turn),
+      );
+      if (!turns.length) return false;
+      const memory: Memory = { summary: chat.summary };
+      await selectHistory({ ws, runtime: rt, model, choice, signal, memory, check }, turns, {
+        manual: true,
+        prompt: "",
+        prefix: 0,
+        omissions: { compressed: [], omitted: 0, restricted: 0, excerpts: 0 },
+      });
+      check();
+      chat.compactUsage = memory.usage;
+      if (!memory.summary || !verified(ws, turns, memory.summary)) return false;
+      sm.appendCustomEntry("ata-summary", memory.summary);
+      chat.leaf = sm.getLeafId();
+      chat.summary = memory.summary;
+      chat.summaryInvalid = false;
+      return true;
+    },
+    false,
+  );
+}
+
 // The latest choice replaces the level of every unanswered question, also after a restart.
 export async function setPendingEffort(ws: Workspace, chat: Chat, thinking: Effort) {
   const rows = activePending(chat);
@@ -220,8 +293,10 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
   const unanswered: PendingTurn[] = [];
   const chat: Chat = { turns: [], file, id: sm.getSessionId(), unanswered };
   let details: Details = { sources: [] };
+  let saved: unknown;
   for (const entry of await sm.getEntries()) {
     signal.throwIfAborted();
+    if (entry.type === "custom" && entry.customType === "ata-summary") saved = entry.data;
     if (entry.type === "custom" && entry.customType === "ata-project" && typeof entry.data === "string")
       chat.project = entry.data;
     if (entry.type === "custom" && entry.customType === "ata-model" && typeof entry.data === "string")
@@ -301,6 +376,10 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
     }
   }
   chat.leaf = sm.getLeafId();
+  if (saved) {
+    chat.summary = verified(ws, chat.turns, saved);
+    chat.summaryInvalid = !chat.summary;
+  }
   for (const row of unanswered) {
     if (row.fragment && !authorized(ws, row)) {
       row.fragment = undefined;
@@ -446,6 +525,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       excerpts: (chat.excerpts?.length ?? 0) - items.length,
     };
     const meta: Details = { sources: [], turnId: row?.id, omissions };
+    const memory: Memory = { summary: chat.summary, invalid: chat.summaryInvalid };
     const background = hasProtectedContent(chat) ? undefined : hooks.background?.at(-1);
     const parent =
       hooks.parent ?? (background && { id: background.sessionId, binding: background.binding });
@@ -462,6 +542,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         ws,
         {
           mode: side ? "side" : "chat",
+          memory,
           query,
           model,
           items,
@@ -560,9 +641,23 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       if (!authorized(ws, meta)) {
         meta.earlier = true;
         if (!readable(ws, { ...meta, query, at, reply })) throw new SourceEdited();
+        if (memory.summary && !authorized(ws, memory.summary)) {
+          memory.summary = undefined;
+          omissions.invalid = true;
+        }
       }
       chat.excerpts = items.filter((_, i) => cited.has(i + 1)).slice(0, 5);
       if (sm) {
+        if (
+          memory.summary?.fingerprint !== chat.summary?.fingerprint ||
+          memory.summary?.model !== chat.summary?.model ||
+          chat.summaryInvalid
+        ) {
+          sm.appendCustomEntry("ata-summary", memory.summary ?? null);
+          chat.summary = memory.summary;
+          chat.summaryInvalid = false;
+        }
+        chat.compactUsage = undefined;
         sm.appendCustomEntry("ata-references", meta);
         sm.appendMessage(reply);
         const ids = new Set(row?.supersedes);
