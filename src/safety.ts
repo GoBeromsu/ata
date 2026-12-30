@@ -16,10 +16,10 @@ export function clean(value: string): string {
 }
 
 const credentialWord =
-  /(?:^|[^\p{L}\p{N}])(?:access|refresh|auth|authorization|authentication|bearer|api|secret|password|passcode|pin|otp|2fa|mfa|login|session|verification|인증|보안|비밀번호|액세스|일회용)$/iu;
+  /(?:^|[^\p{L}\p{N}])(?:access|refresh|auth|authorization|authentication|bearer|api|secret|password(?: reset)?|passcode|pin|otp|2fa|mfa|login|session|verification|one[- ]time|인증(?:번호|용)?|로그인|보안|비밀번호|액세스|일회용)[\s():]*$/iu;
 // Closed endings, not a prefix match: decimals, truncated passages (…) and code suffixes stay hidden.
 const tokenCount =
-  /^token\s*[:=]\s*\d{1,7}(?:개|건|회|번|자|줄|명|장|원|초|분|시간)?(?:은|는|이|가|을|를|의|에|에서|로|으로|와|과|도|만|까지|부터|당|씩|만큼|보다|정도|가량|쯤|이다|입니다)?[.,!?;:。！？、，]*$/i;
+  /^token\s*[:=]\s*\d{1,7}(?:k|개|건|회|번|자|줄|명|장|원|초|분|시간)?(?:은|는|이|가|을|를|의|에|에서|로|으로|와|과|도|만|까지|까지만|부터|당|씩|만큼|보다|정도|가량|쯤|이다|입니다|면|이면|인데|라서|쯤이야)?[.,!?;:。！？、，]*$/i;
 
 export function redact(value: string): string {
   return (
@@ -29,16 +29,21 @@ export function redact(value: string): string {
         "[redacted]",
       )
       // Consume whole number groups, never the start of a following label such as 2FA.
-      .replace(/(?<!\S)(token\s*[:=]\s*)\d+(?:\s+\p{N}+(?=$|[\s.,!?;:。！？、，]))+/giu, "$1[redacted]")
+      .replace(
+        /(token\s*[:=]\s*)\d+(?:(?:[.,]?[ \t]+|,)\p{N}+(?=$|[\s.,!?;:。！？、，)]))+/giu,
+        "$1[redacted]",
+      )
       .replace(
         /((?:authorization|(?:api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret|token))["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s&"']+/gi,
         (match: string, prefix: string, offset: number, text: string) => {
           // Only an unquoted, standalone count in prose. Never a URL/key suffix or bearer value.
+          const wrapped = text.charAt(offset - 1) === "(" && match.endsWith(")");
+          const start = wrapped ? offset - 1 : offset;
           if (
-            tokenCount.test(match) &&
-            (!offset || /\s/.test(text.charAt(offset - 1))) &&
+            tokenCount.test(wrapped ? match.slice(0, -1) : match) &&
+            (!start || /\s/.test(text.charAt(start - 1))) &&
             (offset + match.length === text.length || /\s/.test(text.charAt(offset + match.length))) &&
-            !credentialWord.test(text.slice(0, offset).trimEnd().slice(-32))
+            !credentialWord.test(text.slice(0, start).trimEnd().slice(-40))
           )
             return match;
           return `${prefix}[redacted]`;

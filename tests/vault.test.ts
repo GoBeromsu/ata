@@ -199,6 +199,11 @@ test("Explicit preferences and scoped, reversible memory never load from an untr
 });
 
 test("Token context: credential labels and grouped digits are not public counts", () => {
+  for (const label of ["인증번호", "인증용", "로그인", "one-time", "password reset", "(OTP)", "OTP:"]) {
+    for (const digits of ["482913", "482, 913", "482,913"]) {
+      assert.doesNotMatch(redact(`${label} token: ${digits}`), /482|913/);
+    }
+  }
   assert.equal(redact("token: 482 913 222"), "token: [redacted]");
   assert.doesNotMatch(redact("token: 500 2FA token: 482913"), /482913/);
   for (const word of "access refresh auth bearer API secret password passcode PIN OTP 2FA MFA login session verification 인증 보안 비밀번호 액세스 일회용".split(
@@ -225,6 +230,10 @@ test("Token context: credential labels and grouped digits are not public counts"
 test("Token context: sentence endings and Korean counts are ordinary prose", () => {
   for (const text of [
     "Budget token: 500",
+    "token: 500\n1. 첫 번째",
+    "token: 1000개면 충분해?",
+    "token: 4k",
+    "(token: 500)",
     "max token: 4096",
     "token: 500",
     "token: 500.",
