@@ -84,6 +84,7 @@ export function commands(t: Translate): SlashCommand[] {
     ["restore", "number or ID", "노트 변경 되돌리기 미리보기", "Preview undoing a note change"],
     ["audit", "", "ata 밖에서 바뀐 노트 점검", "Check edits made outside ata"],
     ["copy", "", "마지막 답변 복사", "Copy the last answer"],
+    ["find", "words", "대화에서 찾기", "Find in this chat"],
     ["details", "", "출처와 사용량 펼치기", "Toggle source details"],
     ["history", "", "이전 질문과 사용량", "Review earlier lookups"],
     ["prompts", "", "이전 입력 검색", "Find earlier prompts"],
@@ -124,6 +125,7 @@ const groups = [
       "prompts",
       "resume",
       "copy",
+      "find",
       "details",
       "home",
       "help",
@@ -210,6 +212,10 @@ function sections(t: Translate) {
     ),
     "",
     `## ${t("입력과 이동", "Editing and navigation")}`,
+    t(
+      "휠은 세 줄씩 이동합니다. Option 또는 Shift를 누른 채 드래그해 선택하세요. 빈 입력란에서 Ctrl+F 또는 /find 로 대화 검색, Enter 이전, ↑ 다음, Esc 맨 아래. Ctrl+O로 긴 글을 펼칩니다.",
+      "Wheel: three rows. Hold Option or Shift while dragging to select. Ctrl+F on empty input or /find searches this chat. Enter older, ↑ newer, Esc bottom. Ctrl+O expands long messages.",
+    ),
     t(
       "답변 중 Enter로 최대 20개까지 대기합니다. ↑로 마지막 메시지 수정, Alt+↑↓로 선택, Enter 수정, Del 삭제, Ctrl+↑↓ 순서 변경, Ctrl+N 다음 메시지 바로 전송. Ctrl+Shift+↑/↓로 질문 사이를 이동합니다.",
       "Enter queues up to 20 messages. ↑ edits the last. Alt+↑/↓ opens the queue: Enter edits, Del removes and Ctrl+↑/↓ moves. Ctrl+N stops and sends the next message. Ctrl+Shift+↑/↓ jumps between prompts.",
@@ -451,6 +457,23 @@ export function show(page: Page, width: number, p: Colors, t: Translate) {
   });
 }
 
+const frames = new WeakMap<
+  Chat,
+  {
+    turns: Chat["turns"];
+    count: number;
+    width: number;
+    p: Colors;
+    t: Translate;
+    expanded: boolean;
+    lines: string[];
+  }
+>();
+const rendered = new WeakMap<
+  Chat["turns"][number],
+  { width: number; p: Colors; t: Translate; expanded: boolean; rows: string[] }
+>();
+
 export function conversation(
   chat: Chat,
   draft: string,
@@ -461,11 +484,31 @@ export function conversation(
   t: Translate,
   activeId?: string,
 ) {
+  const stable = !draft && !live && !activeId && !chat.pending && !chat.unanswered?.length;
+  const frame = stable && frames.get(chat);
+  if (
+    frame &&
+    frame.turns === chat.turns &&
+    frame.count === chat.turns.length &&
+    frame.width === width &&
+    frame.p === p &&
+    frame.t === t &&
+    frame.expanded === expanded
+  )
+    return frame.lines;
   const x = margin(width);
   const w = Math.max(4, width - 2 * x);
   const rows: string[] = [""];
+  function fold(text: string) {
+    if (expanded) return text;
+    const lines = text.split("\n");
+    const n = lines.length - 3;
+    return lines.length <= 12
+      ? text
+      : `${lines.slice(0, 3).join("\n")}\n${t(`… +${n}줄 (Ctrl+O 펼치기)`, `… +${n} lines (Ctrl+O to expand)`)}`;
+  }
   function user(question: string) {
-    const lines = wrap(redact(question), Math.max(1, w - 4), { hard: true }).split("\n");
+    const lines = wrap(fold(redact(question)), Math.max(1, w - 4), { hard: true }).split("\n");
     for (const [i, line] of lines.entries()) {
       const prefix = i === 0 ? p.accent.bold(" › ") : "   ";
       rows.push(p.user(prefix + p.ink(line) + spaces(w - 3 - visibleWidth(line))));
@@ -481,7 +524,19 @@ export function conversation(
     (a, b) =>
       ("position" in a ? (a.position ?? a.at) : a.at) - ("position" in b ? (b.position ?? b.at) : b.at),
   );
-  for (const turn of ordered.slice(-40)) {
+  for (const turn of ordered) {
+    const cached = "reply" in turn && rendered.get(turn);
+    if (
+      cached &&
+      cached.width === width &&
+      cached.p === p &&
+      cached.t === t &&
+      cached.expanded === expanded
+    ) {
+      rows.push(...cached.rows);
+      continue;
+    }
+    const begin = rows.length;
     user(turn.query);
     if (!("reply" in turn)) {
       if (turn.fragment) answer(turn.fragment);
@@ -517,7 +572,7 @@ export function conversation(
       continue;
     }
     const body = turn.reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
-    answer(body);
+    answer(fold(body));
     if (turn.earlier)
       for (const line of wrapTextWithAnsi(
         t("노트의 이전 버전을 바탕으로 한 답변입니다.", "Based on an earlier version of the note."),
@@ -537,7 +592,7 @@ export function conversation(
         `   ${p.warm(t("일부 노트만 검색했습니다.", "Search covered only part of this folder."))}`,
       );
     const o = turn.omissions;
-    if (o && (o.compressed.length || o.omitted || o.restricted || o.excerpts)) {
+    if (expanded && o && (o.compressed.length || o.omitted || o.restricted || o.excerpts)) {
       const label = t(
         `문맥 · 압축 ${o.compressed.length} · 생략 ${o.omitted} · 권한 제외 ${o.restricted} · 발췌 제외 ${o.excerpts}`,
         `Context · compressed ${o.compressed.length} · omitted ${o.omitted} · restricted ${o.restricted} · excerpts removed ${o.excerpts}`,
@@ -561,6 +616,7 @@ export function conversation(
     }
     if (expanded && turn.turnId) rows.push(`   ${p.quiet(`/save ${turn.turnId}`)}`);
     if (turn.sources.length || expanded) rows.push("");
+    rendered.set(turn, { width, p, t, expanded, rows: rows.slice(begin) });
   }
   if (chat.restricted)
     rows.push(`   ${p.warm(t(`권한 제외 ${chat.restricted}`, `Restricted turns: ${chat.restricted}`))}`);
@@ -570,7 +626,10 @@ export function conversation(
     else if (!draft)
       rows.push(`   ${p.quiet(t("미완료   /resume 으로 재시도", "No reply   /resume to retry"))}`, "");
   }
-  return rows.map((line) => spaces(x) + clipped(line, w));
+  const lines = rows.map((line) => spaces(x) + clipped(line, w));
+  if (stable)
+    frames.set(chat, { turns: chat.turns, count: chat.turns.length, width, p, t, expanded, lines });
+  return lines;
 }
 
 type Pair = readonly [ko: string, en: string];

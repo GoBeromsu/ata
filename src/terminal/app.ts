@@ -66,6 +66,7 @@ import { resolveCommand, startsText } from "./commands.ts";
 import { clipped, cover, ends, hud, margin, palette, spaces, type Translate } from "./design.ts";
 import { type Draft, safe, saveDraft, takeDraft } from "./drafts.ts";
 import { ChatScreen, composerInput, draftEnter, edit, pasteGuard, viewportKeys } from "./editor.ts";
+import { finder } from "./find.ts";
 import {
   type Desk,
   options as flags,
@@ -74,7 +75,7 @@ import {
   saveOptions,
   type Target,
 } from "./knowledge.ts";
-import { openInEditor, openLogin, overSsh, shelf } from "./library.ts";
+import { openInEditor, openLogin, overSsh, shelf, trackMouse } from "./library.ts";
 import { navigator, prompts, rejection } from "./prompts.ts";
 import { Outbox } from "./queue.ts";
 import {
@@ -177,7 +178,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   // Notes, drafts and the conversation go through the selected project. Projects, memory and task
   // history stay on the folder itself.
   let access: Access = { ws: scope, check() {} };
-  let search: ReturnType<typeof openSearch> | undefined;
+  let noteSearch: ReturnType<typeof openSearch> | undefined;
   let embedded: ReturnType<typeof openSearch> | undefined;
   const observed = new Map<string, AuditItem>();
   let outside = 0;
@@ -187,23 +188,27 @@ export async function terminal(options: Options, signal: AbortSignal) {
   function adopt(next: Access) {
     access = next;
     scope = next.ws;
-    search = undefined;
+    noteSearch = undefined;
     embedded = undefined;
     recount();
   }
   // One search per open project. Hybrid uses keywords and links; note text reaches the embedding
   // server only for semantic mode or when the person adds --embedding.
-  function finder(embedding: boolean) {
+  function noteFinder(embedding: boolean) {
     if (embedding) {
       embedded ??= openSearch(access, { embedding, local: options.local });
       return embedded;
     }
-    search ??= openSearch(access, { local: options.local });
-    return search;
+    noteSearch ??= openSearch(access, { local: options.local });
+    return noteSearch;
   }
   const projectName = () => access.project?.project.name;
   const device = new ProcessTerminal({ onExternalStdoutWrite() {} });
-  const ui = new ChatScreen(device, true, state, { mouse: false, copyOnSelect: false });
+  const ui = new ChatScreen(device, true, state, {
+    mouse: true,
+    wheelScrollLines: 3,
+    copyOnSelect: false,
+  });
   let color = palette(process.env.ATA_THEME === "light");
   const listTheme: SelectListTheme = {
     selectedPrefix: (s) => color.accent(s),
@@ -386,20 +391,30 @@ export async function terminal(options: Options, signal: AbortSignal) {
     disarm();
     refresh();
   }
+  let search: ReturnType<typeof finder> | undefined;
+  let newOutput = false;
   const main = box((w) => {
     if (pendingQuestion) return show({ title: pendingQuestion }, w, color, t);
     if (page) return show(page, w, color, t);
-    if (room.chat.turns.length || room.draft || room.chat.unanswered?.length || room.chat.pending)
-      return conversation(
+    if (
+      search ||
+      room.chat.turns.length ||
+      room.draft ||
+      room.chat.unanswered?.length ||
+      room.chat.pending
+    ) {
+      const rows = conversation(
         room.chat,
         room.draft ?? "",
         room.stream ?? "",
-        Boolean(room.expanded),
+        Boolean(room.expanded || search),
         w,
         color,
         t,
         room.activeId,
       );
+      return search?.draw(rows, refresh) ?? rows;
+    }
     if (room === side)
       return show(
         {
@@ -614,6 +629,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         w = Math.max(6, width - 2 * x),
         p = color;
       const wrap = (lines: string[]) => lines.map((line) => spaces(x) + clipped(line, w));
+      if (search) return wrap(search.render(w));
       if (managingAccounts && !panel) return wrap([p.quiet(t("계정 확인 중", "Checking accounts"))]);
       if ((panel || notice) && !exitWarning) {
         const text = visibleWidth(notice) > w ? notice.replace("  ·  ", "\n") : notice;
@@ -649,6 +665,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
       }
       const rows: string[] = [];
       const inner = Math.max(2, w - 6);
+      if (scroll.isFollowingEnd) newOutput = false;
+      if (newOutput)
+        rows.push(p.accent(t("새 출력 · 입력하면 아래로 이동", "New output · type to follow")));
       editorWidth = inner;
       const editing = ui.draft(room.editor, inner);
       if (!busy) awaitingDraft = false;
@@ -822,6 +841,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return wrap(rows);
     },
     handleInput(data) {
+      if (search && !matchesKey(data, Key.ctrl("z"))) {
+        if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
+          search.close();
+          search = undefined;
+        } else search.key(data);
+        return refresh();
+      }
       if (data.startsWith("\x1b[200~")) {
         const keys = paste.decode(
           data,
@@ -916,6 +942,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
         return refresh();
       }
       if (!busy && !answers) {
+        if (!page && !room.editor.getText() && matchesKey(data, Key.ctrl("f"))) {
+          search = finder("", scroll, t);
+          return refresh();
+        }
         const queue = room.queue;
         if (queue.selected !== undefined && data === "\n") return;
         if (!(isEscape && room.stop) && queue.handle(data, selectDraft)) return refresh();
@@ -1043,6 +1073,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const unseen = awaitingDraft ? room.editor.getText() : undefined;
       // Submit clears the editor before input() consumes the restored turn.
       const editing = room;
+      if (!page && startsText(data)) scroll.scrollToEnd();
       edit(room.editor, data);
       if (!editing.editor.getText()) editing.repeat = undefined;
       if (unseen !== undefined && unseen !== room.editor.getText()) awaitingDraft = false;
@@ -1604,6 +1635,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
           background: target.background,
           onText: (delta) => {
             target.stream += delta;
+            if (room === target && !scroll.isFollowingEnd) newOutput = true;
             refresh();
           },
           onProgress: (label) => {
@@ -1985,6 +2017,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return asideChat(question);
     }
     if (/^\/copy(?:\s|$)/i.test(value)) return copyAnswer();
+    if (/^\/find(?:\s|$)/i.test(value)) {
+      home();
+      search = finder(value.slice(5).trim(), scroll, t);
+      return refresh();
+    }
     if (room === side && /^\/(back|main|close)$/.test(value)) return changeRoom(thread);
     if (room === side && !room.stop && value === "/resume") {
       const pending = activePending(room.chat).at(-1);
@@ -2297,7 +2334,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (!o.rest) throw new UserError("/search query");
       stage = "Searching Markdown";
       pendingQuestion = o.rest;
-      const find = finder(o.has("embedding"));
+      const find = noteFinder(o.has("embedding"));
       return navigate(searchPage(o.rest, await find(o.rest, { mode, signal: s }), t));
     }
     const handler = knowledge(cmd);
@@ -2512,6 +2549,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   ui.setLayoutRoot(frame);
   ui.setFocus(composer);
   const restoreKeys = viewportKeys();
+  const untrack = trackMouse((data) => device.write(data));
   signal.addEventListener("abort", exit, { once: true });
   ui.onTerminalColorSchemeChange((scheme) => {
     if (process.env.ATA_THEME) return;
@@ -2565,6 +2603,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     process.stdin.off("data", paste.observe);
     restoreKeys();
     ui.stop();
+    untrack();
     thread.editor.browse.finish();
     side?.editor.browse.finish();
     const text = thread.editor.getExpandedText() || unsent;

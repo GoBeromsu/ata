@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { writeSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -26,14 +27,32 @@ export async function shelf(ws: Workspace, signal: AbortSignal) {
   return latest;
 }
 
+// pi-tui owns normal start/stop (including suspend). External launchers
+// can overlap, and an uncaught exception need not unwind the UI's finally.
+let launchers = 0;
+let tracking: ((enabled: boolean) => void) | undefined;
+const mouseOff = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+export function trackMouse(write: (data: string) => void) {
+  const reset = () => writeSync(1, mouseOff);
+  process.on("exit", reset);
+  tracking = (enabled) => write(enabled ? "\x1b[?1000h\x1b[?1002h\x1b[?1006h" : mouseOff);
+  return () => {
+    tracking = undefined;
+    process.off("exit", reset);
+  };
+}
+
 async function openDefault(target: string, signal: AbortSignal, failure: string) {
   signal.throwIfAborted();
   const command = process.platform === "darwin" ? "/usr/bin/open" : "/usr/bin/xdg-open";
+  if (++launchers === 1) tracking?.(false);
   try {
     await promisify(execFile)(command, [target], { signal, timeout: 10000 });
   } catch {
     signal.throwIfAborted();
     throw new UserError(failure);
+  } finally {
+    if (--launchers === 0) tracking?.(true);
   }
 }
 

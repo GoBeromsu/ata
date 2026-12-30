@@ -6,6 +6,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { TerminalScreen, TerminalSession } from "@earendil-works/pi-pty";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { cover, hud, palette } from "../src/terminal/design.ts";
+import { highlights } from "../src/terminal/find.ts";
 import { conversation, show } from "../src/terminal/views.ts";
 import { draftClock } from "./draft-clock.ts";
 import { fixture } from "./fixture.ts";
@@ -178,6 +179,71 @@ test("Narrow paragraphs keep a citation with the preceding words", () => {
 });
 
 const chatFlags = ["--model", "fixture/fixture", "--lang", "en"];
+test("Long transcript highlights every normalized match across soft and hard wraps", () => {
+  const rows = ["  한글 Nee", "  dle and", "  한글", "  needle"];
+  const result = highlights(rows, "한글 NEEDLE".normalize("NFD"));
+  assert.deepEqual(
+    result.matches.map((hit) => hit.map((s) => s.row)),
+    [
+      [2, 3],
+      [0, 1],
+    ],
+  );
+  assert.deepEqual(result.rows.map(stripTerminalSequences), rows);
+  for (const line of result.rows) assert.ok(line.includes("\x1b[7m"));
+});
+test("Long transcript: Home, three wheel notches, Korean search and a real search cursor", async (t) => {
+  const f = await provider(t);
+  const { converse } = await import("../src/chat.ts");
+  const { SessionManager } = await import("@code-yeongyu/senpi");
+  f.behavior.answer = "answer";
+  const seed = await converse(f.ws, { turns: [] }, "TURN-1", { signal: AbortSignal.timeout(10000) });
+  assert.ok(seed.sessionId);
+  const { restoreChat } = await import("../src/chat.ts");
+  const chat = await restoreChat(f.ws, seed.sessionId, AbortSignal.timeout(5000));
+  assert.ok(chat.file);
+  const sm = SessionManager.open(chat.file, join(f.ws.state, "conversations"));
+  for (let i = 2; i <= 200; i++) {
+    const content = `TURN-${i} ${i === 30 || i === 90 ? "한글 Needle" : i === 200 ? "\nline".repeat(119) : ""}`;
+    const id = sm.appendMessage({ role: "user", content, timestamp: seed.at + i });
+    sm.appendCustomEntry("ata-references", {
+      turnId: id,
+      sources: [],
+      origin: seed.origin,
+      binding: seed.binding,
+    });
+    sm.appendMessage(seed.reply);
+  }
+  const term = await launch(t, f, [...chatFlags, "-c"], 50, 25);
+  await term.see(/\+117 lines/);
+  assert.ok(term.bytes().includes("\x1b[?1006h"));
+  term.send("\x1b[H");
+  const top = await term.see(/TURN-1\s/);
+  term.send("\x1b[<65;4;5M".repeat(3));
+  const moved = await term.see(/TURN-6\s/);
+  // The scrollbar thumb moves independently of the text.
+  assert.equal(moved.split("\n")[0]?.slice(0, -1).trim(), top.split("\n")[9]?.slice(0, -1).trim());
+  await term.enter("/find TURN-30");
+  await term.see(/TURN-30[\s\S]*1 of 1/);
+  term.send("\x1b");
+  await term.see(/\+117 lines/);
+  term.send("\x06");
+  await term.see(/Find:/);
+  term.send(`\x1b[200~${"한글".normalize("NFD")} needle\x1b[201~`);
+  await term.see(/TURN-90[\s\S]*1 of 2/);
+  const { cursor, visibleGrid } = term.screen.snapshot();
+  assert.match(visibleGrid[cursor.y] ?? "", /Find:/);
+  assert.ok(term.bytes().lastIndexOf("\x1b[?25h") > term.bytes().lastIndexOf("\x1b[?25l"));
+  term.send("\r");
+  await term.see(/TURN-30[\s\S]*2 of 2/);
+  term.send("\x1b[A");
+  await term.see(/TURN-90[\s\S]*1 of 2/);
+  term.send("\x1b");
+  await term.see(/\+117 lines/);
+  await term.close();
+  assert.ok(term.bytes().lastIndexOf("\x1b[?1006l") > term.bytes().lastIndexOf("\x1b[?1006h"));
+  assert.equal(f.requests.length, 1);
+});
 test("Queue policy: a note edit during the current answer does not strand the next question", async (t) => {
   const gate = Promise.withResolvers<void>();
   const options: { replyGate?: Promise<void> } = {};
