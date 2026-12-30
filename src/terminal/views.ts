@@ -197,12 +197,12 @@ function sections(t: Translate) {
     "",
     `## ${t("입력과 이동", "Editing and navigation")}`,
     t(
-      "답변 중 Enter로 최대 20개까지 대기합니다. ↑로 마지막 메시지 수정, Alt+↑↓로 선택, Enter 수정, Del 삭제, Ctrl+↑↓ 순서 변경, Ctrl+N 다음 메시지 바로 전송.",
-      "Enter queues up to 20 messages. ↑ edits the last. Alt+↑/↓ opens the queue: Enter edits, Del removes and Ctrl+↑/↓ moves. Ctrl+N stops and sends the next message.",
+      "답변 중 Enter로 최대 20개까지 대기합니다. ↑로 마지막 메시지 수정, Alt+↑↓로 선택, Enter 수정, Del 삭제, Ctrl+↑↓ 순서 변경, Ctrl+N 다음 메시지 바로 전송. Ctrl+Shift+↑/↓로 질문 사이를 이동합니다.",
+      "Enter queues up to 20 messages. ↑ edits the last. Alt+↑/↓ opens the queue: Enter edits, Del removes and Ctrl+↑/↓ moves. Ctrl+N stops and sends the next message. Ctrl+Shift+↑/↓ jumps between prompts.",
     ),
     t(
-      "Esc로 중단하면 대기 메시지가 입력창으로 돌아옵니다. /resume 으로 다시 시도하세요. 오류로 멈춘 대기열은 빈 입력창에서 Enter로 계속합니다. 재시도 대기 중 Enter는 즉시 재시도, Esc는 취소입니다. 제한 시간은 시도마다 적용됩니다.",
-      "Esc stops and restores waiting messages. /resume retries. After a failure, Enter on empty input continues the queue. During backoff, Enter retries now and Esc cancels. The time limit applies per attempt.",
+      "Esc로 중단하면 대기 메시지가 입력창으로 돌아옵니다. 노트 기반 답변은 출처 확인 후에만 남습니다. /resume 으로 다시 시도하세요. 재시도에 성공하거나 빈 입력창에서 Enter를 누르면 순서대로 전송합니다. 재시도 대기 중 빈 입력창에서 Enter는 즉시 재시도, Esc는 취소입니다. 제한 시간은 시도마다 적용됩니다.",
+      "Esc stops and restores waiting messages. Only checked note answers can be kept. /resume retries. A successful retry or Enter on empty input continues the queue in order. During backoff, Enter on empty input retries now and Esc cancels. The time limit applies per attempt.",
     ),
     t(
       "Home/End는 줄 처음과 끝으로 이동합니다. 입력이 비었거나 Ctrl을 함께 누르면 대화를 스크롤합니다.",
@@ -468,21 +468,27 @@ export function conversation(
     if (!("reply" in turn)) {
       if (turn.fragment) answer(turn.fragment);
       if (turn.id === activeId) continue;
-      const hint = turn.cancelled
-        ? t(
-            "중단됨. 다른 질문을 하거나 /resume 으로 다시 시도하세요.",
-            "Stopped. Ask something else, or /resume to try again.",
-          )
-        : turn.failureCode === "model_not_found"
-          ? t("/model 에서 다른 모델을 선택하세요.", "Choose another model with /model.")
-          : needsRecovery(turn)
-            ? t("전송 보류 · /resume", "Not sent · /resume")
-            : turn.fragment
-              ? t(
-                  `연결이 끊겼습니다${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume 으로 다시 시도하세요.`,
-                  `Interrupted${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume to try again.`,
-                )
-              : t("응답 없음 · /resume 으로 재시도", "No reply · /resume to try again");
+      const hint =
+        turn.cancelled && turn.unchecked
+          ? t(
+              "중단됨. 출처 확인 전이라 아직 표시할 수 없습니다. /resume 으로 다시 시도하세요.",
+              "Stopped before source checks finished. Nothing could be shown yet. /resume to retry.",
+            )
+          : turn.cancelled
+            ? t(
+                "중단됨. 다른 질문을 하거나 /resume 으로 다시 시도하세요.",
+                "Stopped. Ask something else, or /resume to try again.",
+              )
+            : turn.failureCode === "model_not_found"
+              ? t("/model 에서 다른 모델을 선택하세요.", "Choose another model with /model.")
+              : needsRecovery(turn)
+                ? t("전송 보류 · /resume", "Not sent · /resume")
+                : turn.fragment
+                  ? t(
+                      `연결이 끊겼습니다${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume 으로 다시 시도하세요.`,
+                      `Interrupted${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume to try again.`,
+                    )
+                  : t("응답 없음 · /resume 으로 재시도", "No reply · /resume to try again");
       for (const line of wrapTextWithAnsi(hint, w - 3)) rows.push(`   ${p.quiet(line)}`);
       rows.push("");
       continue;

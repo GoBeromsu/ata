@@ -176,6 +176,231 @@ test("Narrow paragraphs keep a citation with the preceding words", () => {
   }
 });
 
+const chatFlags = ["--model", "fixture/fixture", "--lang", "en"];
+test("Queue policy: a note edit during the current answer does not strand the next question", async (t) => {
+  const gate = Promise.withResolvers<void>();
+  const options: { replyGate?: Promise<void> } = {};
+  const f = await provider(t, options);
+  f.behavior.mode = "search";
+  const term = await launch(t, f, chatFlags, 120, 35);
+  await term.enter("Find retrieval");
+  await term.see(/Retrieved evidence[\s\S]*Type your message/);
+  options.replyGate = gate.promise;
+  f.behavior.answer = "Stale output";
+  const started = Promise.withResolvers<void>();
+  f.behavior.onStart = () => {
+    if (f.requests.length === 3) started.resolve();
+    else f.behavior.answer = "Independent answer";
+  };
+  try {
+    await term.enter("Current question");
+    await requestStarted(started.promise, "Current question");
+    await term.enter("Following question");
+    await term.see(/↳ 1 +Following question/);
+    await writeFile(join(f.ws.vault, "Evidence.md"), "New version");
+  } finally {
+    gate.resolve();
+  }
+  await term.see(/Following question[\s\S]*Independent answer/);
+  assert.doesNotMatch(term.bytes(), /Stale output/);
+  assert.doesNotMatch(
+    JSON.stringify(f.requests.at(-1)),
+    /PRIVATE_PASSAGE|Retrieved evidence|Stale output/,
+  );
+  assert.equal(f.requests.length, 4);
+  await term.close();
+});
+
+test("Queue policy: the singular paused hint describes continuing in order", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "partial";
+  f.behavior.pieces = ["Start here"];
+  const term = await launch(t, f, chatFlags, 120);
+  await term.enter("First");
+  await term.see(/Start here/);
+  await term.enter("Second");
+  await term.see(/↳ 1 +Second/);
+  f.behavior.cut();
+  await term.see(/1 message waiting\. Enter sends the next/);
+  assert.equal(f.requests.length, 1);
+  await term.close();
+});
+
+test("Queue policy: retyping the same failed draft creates a new question", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "limited";
+  f.behavior.retryAfter = "600";
+  const term = await launch(t, f, chatFlags, 120);
+  await term.enter("Same words");
+  await term.see(/600s[\s\S]*│ › Same words/);
+  term.send("\x15");
+  await term.see(/Type your message/);
+  f.behavior.mode = "answer";
+  f.behavior.answer = "New reply";
+  await term.enter("Same words");
+  await term.see(/Same words[\s\S]*No reply[\s\S]*Same words[\s\S]*New reply/);
+  assert.equal(f.requests.length, 2);
+  await term.close();
+});
+test("Queue policy: draft retry after reopen answers its original row and drains the queue", async (t) => {
+  const gate = Promise.withResolvers<void>();
+  const f = await provider(t, { replyGate: gate.promise });
+  f.behavior.mode = "limited";
+  f.behavior.retryAfter = "600";
+  const term = await launch(t, f, chatFlags, 120, 35);
+  await term.enter("Beta question");
+  await term.see(/Queue a message/);
+  try {
+    await term.enter("Next prompt");
+    await term.see(/↳ 1 +Next prompt/);
+  } finally {
+    gate.resolve();
+  }
+  await term.see(/600s[\s\S]*│ › Beta question/);
+  await term.close();
+  const next = await launch(t, f, ["-c"], 120, 35);
+  await next.see(/│ › Beta question/);
+  f.behavior.mode = "answer";
+  f.behavior.answer = "Recovered";
+  next.send("\r");
+  const grid = await next.see(/Recovered[\s\S]*Next prompt[\s\S]*Recovered[\s\S]*Type your message/);
+  assert.equal(grid.split("Beta question").length, 2);
+  assert.equal(f.requests.length, 3);
+  await next.close();
+});
+
+test("Queue policy: a long wait gives local time and date across midnight", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "limited";
+  f.behavior.retryAfter = "90000";
+  const term = await launch(t, f, chatFlags, 120);
+  await term.enter("Wait until tomorrow");
+  await term.see(/90000s[\s\S]*\d{4}-\d\d-\d\d \d\d:\d\d[\s\S]*│ › Wait until tomorrow/);
+  await term.close();
+});
+
+test("Queue policy: Ctrl+N after an edit omits the old answer and still sends", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "search";
+  const term = await launch(t, f, chatFlags, 120, 35);
+  await term.enter("Find retrieval");
+  await term.see(/Retrieved evidence[\s\S]*Type your message/);
+  f.behavior.mode = "stall";
+  await term.enter("Slow");
+  await term.see(/Waiting for fixture/);
+  await term.enter("Send now");
+  await term.see(/↳ 1 +Send now/);
+  await writeFile(join(f.ws.vault, "Evidence.md"), "Updated");
+  f.behavior.mode = "answer";
+  f.behavior.answer = "Fresh result";
+  term.send("\x0e");
+  await term.see(/Fresh result[\s\S]*Type your message/);
+  assert.match(JSON.stringify(f.requests.at(-1)), /Send now/);
+  assert.doesNotMatch(
+    JSON.stringify(f.requests.at(-1)),
+    /Find retrieval|PRIVATE_PASSAGE|Retrieved evidence/,
+  );
+  await term.close();
+});
+
+test("Queue policy: changing live rules before steering keeps all waiting text", async (t) => {
+  const f = await provider(t);
+  const { createProject } = await import("../src/commands.ts");
+  const { exclude } = await import("../src/project.ts");
+  await mkdir(join(f.ws.vault, "Work"));
+  await createProject(f.ws, "alpha", ["Work"]);
+  const term = await launch(t, f, [...chatFlags, "--project", "alpha"], 120);
+  f.behavior.mode = "stall";
+  await term.enter("In flight");
+  await term.see(/Waiting for fixture/);
+  await term.enter("Keep this");
+  await term.see(/↳ 1 +Keep this/);
+  await exclude(f.ws, "alpha", { path: "Work/Private.md" });
+  f.behavior.mode = "answer";
+  f.behavior.answer = "Unexpected send";
+  term.send("\x0e");
+  await term.see(/Permissions changed[\s\S]*│ › Keep this/);
+  assert.equal(f.requests.length, 1);
+  await term.close();
+});
+
+test("Queue policy: an old excluded answer does not block a new queue after reopen", async (t) => {
+  const options: { replyGate?: Promise<void> } = {};
+  const f = await provider(t, options);
+  f.behavior.mode = "search";
+  const term = await launch(t, f, chatFlags, 120);
+  await term.enter("Find retrieval");
+  await term.see(/Retrieved evidence[\s\S]*Type your message/);
+  await term.close();
+  await writeFile(join(f.ws.vault, "Evidence.md"), "Edited");
+  const next = await launch(t, f, ["-c"], 120);
+  await next.see(/Type your message/);
+  const gate = Promise.withResolvers<void>();
+  options.replyGate = gate.promise;
+  f.behavior.answer = "Clean reply";
+  try {
+    await next.enter("Start again");
+    await next.see(/Waiting for fixture/);
+    await next.enter("Next question");
+    await next.see(/↳ 1 +Next question/);
+  } finally {
+    gate.resolve();
+  }
+  await next.see(/Clean reply[\s\S]*Next question[\s\S]*Clean reply/);
+  assert.equal(f.requests.length, 4);
+  assert.doesNotMatch(
+    JSON.stringify(f.requests.slice(2)),
+    /Find retrieval|PRIVATE_PASSAGE|Retrieved evidence/,
+  );
+  await next.close();
+});
+
+test("Queue policy: twenty wait and the next stays editable", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "stall";
+  const term = await launch(t, f, chatFlags);
+  await term.enter("First");
+  await term.see(/Waiting for fixture/);
+  for (let n = 1; n <= 21; n++) await term.enter(`item ${n}`);
+  await term.see(/Queue full \(20 messages\)[\s\S]*↳ \+18 more[\s\S]*│ › item 21/);
+  assert.equal(f.requests.length, 1);
+  await term.close();
+});
+
+test("Queue policy: unchecked note answers show progress and explain a stop", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "search";
+  f.behavior.onStart = () => {
+    if (f.requests.length === 2) f.behavior.mode = "partial";
+  };
+  f.behavior.pieces = ["Unchecked note result [1]\n"];
+  const term = await launch(t, f, chatFlags, 120);
+  await term.enter("Find retrieval");
+  await term.see(/Checking sources/);
+  term.send("\x1b");
+  await term.see(/Stopped[\s\S]*nothing could be shown yet/i);
+  assert.doesNotMatch(term.bytes(), /Unchecked note result/);
+  await term.close();
+});
+
+test("Queue policy: a concurrent terminal lock returns the question to the editor", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "Ready";
+  const term = await launch(t, f, chatFlags);
+  await term.enter("Start");
+  await term.see(/Ready[\s\S]*Type your message/);
+  const second = await launch(t, f, ["-c"]);
+  await second.see(/Ready[\s\S]*Type your message/);
+  f.behavior.mode = "stall";
+  await term.enter("Hold");
+  await term.see(/Waiting for fixture/);
+  await second.enter("Other question");
+  await second.see(/busy[\s\S]*│ › Other question/);
+  assert.equal(f.requests.length, 2);
+  await second.close();
+  await term.close();
+});
+
 test("Reply flow: Esc retains partial text in order across reopen and outside model history", async (t) => {
   const f = await provider(t);
   f.behavior.mode = "partial";

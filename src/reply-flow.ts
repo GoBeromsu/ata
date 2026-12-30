@@ -1,5 +1,4 @@
 import type { Workspace } from "./config.ts";
-import { authorized, type Origin } from "./context.ts";
 import { clean, redact, UserError } from "./safety.ts";
 import type { Request } from "./senpi.ts";
 
@@ -41,12 +40,40 @@ const systemClock = {
     return () => clearTimeout(timer);
   },
 };
+export class ScopeChanged extends UserError {
+  readonly project: boolean;
+  constructor(project: boolean) {
+    super(
+      project
+        ? "Project access changed. Reopen the original project."
+        : "Note access changed. Review the question.",
+    );
+    this.project = project;
+  }
+}
+export class SourceEdited extends UserError {
+  constructor() {
+    super("A source changed. Use /resume to ask again without the old text.");
+  }
+}
 export class PassingError extends UserError {
   readonly cause: Cause;
   readonly delay?: number;
+  readonly retryAt?: string;
   elapsed = 0;
   constructor(message: string, cause: Cause, delay?: number) {
-    super(delay && delay > 60 ? `${message} Try again in ${delay}s.` : message);
+    const now = new Date();
+    const then = new Date(now.getTime() + (delay ?? 0) * 1000);
+    const date =
+      then.toDateString() === now.toDateString()
+        ? ""
+        : `${then.getFullYear()}-${String(then.getMonth() + 1).padStart(2, "0")}-${String(then.getDate()).padStart(2, "0")} `;
+    const retryAt =
+      delay && delay > 60 && Number.isFinite(then.getTime())
+        ? `${date}${then.toTimeString().slice(0, 8)}`
+        : undefined;
+    super(retryAt ? `${message} Try again in ${delay}s (${retryAt}).` : message);
+    this.retryAt = retryAt;
     this.cause = cause;
     this.delay = delay;
   }
@@ -88,7 +115,6 @@ export async function answerQuestion(ws: Workspace, job: Request, hooks: RetryHo
   const { signal, admission } = job;
   const clock = hooks.clock ?? systemClock;
   let output = false;
-  const origins: Origin[] = [];
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
     const start = clock.now();
@@ -99,15 +125,10 @@ export async function answerQuestion(ws: Workspace, job: Request, hooks: RetryHo
         signal: AbortSignal.any([signal, timeout]),
         admission: {
           ...admission,
-          confirmed: !attempt && admission?.confirmed,
           accept(binding) {
             if (!attempt) admission?.accept?.(binding);
             if (admission) admission.anchor = binding;
           },
-        },
-        onOrigin(value) {
-          origins.push(value);
-          job.onOrigin?.(value);
         },
         onText(delta) {
           output ||= !!delta;
@@ -120,7 +141,7 @@ export async function answerQuestion(ws: Workspace, job: Request, hooks: RetryHo
       if (!(failure instanceof PassingError)) throw failure;
       failure.elapsed = Math.round((clock.now() - start) / 1000);
       if (output || !hooks.onRetry || attempt >= 3 || !admission?.anchor) throw failure;
-      const seconds = failure.delay ?? 2 ** (attempt + 1);
+      const seconds = Math.max(1, failure.delay ?? 2 ** (attempt + 1));
       if (seconds > 60) throw failure;
       await countdown(hooks, signal, {
         attempt: attempt + 1,
@@ -128,8 +149,6 @@ export async function answerQuestion(ws: Workspace, job: Request, hooks: RetryHo
         cause: failure.cause,
         elapsed: failure.elapsed,
       });
-      if (origins.some((origin) => !authorized(ws, { origin })))
-        throw new UserError("Evidence access changed. Start /new.");
     }
   }
 }

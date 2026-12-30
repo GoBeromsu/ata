@@ -21,6 +21,13 @@ const credentialWord =
 const tokenCount =
   /^token\s*[:=]\s*\d{1,7}(?:k|개|건|회|번|자|줄|명|장|원|초|분|시간)?(?:은|는|이|가|을|를|의|에|에서|로|으로|와|과|도|만|까지|까지만|부터|당|씩|만큼|보다|정도|가량|쯤|이다|입니다|면|이면|인데|라서|쯤이야)?[.,!?;:。！？、，]*$/i;
 
+function countContext(text: string, start: number) {
+  return (
+    (!start || /\s/.test(text.charAt(start - 1))) &&
+    !credentialWord.test(text.slice(0, start).trimEnd().slice(-40))
+  );
+}
+
 export function redact(value: string): string {
   return (
     clean(value)
@@ -31,7 +38,12 @@ export function redact(value: string): string {
       // Consume whole number groups, never the start of a following label such as 2FA.
       .replace(
         /(token\s*[:=]\s*)\d+(?:(?:[.,]?[ \t]+|,)\p{N}+(?=$|[\s.,!?;:。！？、，)]))+/giu,
-        "$1[redacted]",
+        (match: string, prefix: string, offset: number, text: string) => {
+          // A single sentence separator can introduce a second, unrelated count.
+          const pair = /^\d{1,7}[.,][ \t]+\p{N}+$/u.test(match.slice(prefix.length));
+          if (pair && countContext(text, offset)) return match;
+          return `${prefix}[redacted]`;
+        },
       )
       .replace(
         /((?:authorization|(?:api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret|token))["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s&"']+/gi,
@@ -41,9 +53,8 @@ export function redact(value: string): string {
           const start = wrapped ? offset - 1 : offset;
           if (
             tokenCount.test(wrapped ? match.slice(0, -1) : match) &&
-            (!start || /\s/.test(text.charAt(start - 1))) &&
-            (offset + match.length === text.length || /\s/.test(text.charAt(offset + match.length))) &&
-            !credentialWord.test(text.slice(0, start).trimEnd().slice(-40))
+            countContext(text, start) &&
+            (offset + match.length === text.length || /\s/.test(text.charAt(offset + match.length)))
           )
             return match;
           return `${prefix}[redacted]`;

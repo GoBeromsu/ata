@@ -19,6 +19,7 @@ test("Print retry keeps progress off stdout and returns only one answer", async 
   );
   assert.equal(JSON.parse(result.stdout).summary, "Recovered");
   assert.match(result.stderr, /1 of 3/);
+  assert.equal(result.stderr.trim().split("\n").length, 1);
   assert.equal(f.requests.length, 2);
 });
 async function invoke(env: NodeJS.ProcessEnv, ...args: string[]) {

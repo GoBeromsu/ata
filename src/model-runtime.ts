@@ -34,8 +34,9 @@ import {
 } from "./context.ts";
 import { instructions, type Mode } from "./profile.ts";
 import { reusable } from "./project.ts";
-import { PassingError } from "./reply-flow.ts";
+import { PassingError, ScopeChanged, SourceEdited } from "./reply-flow.ts";
 import { clean, directory, hash, redact, UserError } from "./safety.ts";
+import { accessRevision } from "./scope.ts";
 import { selectedSkills, skillPrompt } from "./skills.ts";
 import { loginEvents } from "./terminal/library.ts";
 import type { Evidence } from "./vault.ts";
@@ -220,7 +221,7 @@ export type Request = Omit<Synthesis, "mode"> & {
   history?: History[];
   omissions?: Omissions;
   onOrigin?: (origin: Origin) => void;
-  scope?: Pick<Origin, "project" | "revision">;
+  scope?: Pick<Origin, "project" | "revision"> & { readonly access?: string };
   sessionId?: string;
   onText?: (text: string) => void;
   onPartial?: () => void;
@@ -287,8 +288,12 @@ export async function respondCore(
   function checkScope() {
     const current = currentScope(ws);
     const expected = job.scope ?? scope;
-    if (current.project !== expected.project || current.revision !== expected.revision)
-      throw new UserError("Project or permissions changed. Start /new.");
+    if (current.project !== expected.project) throw new ScopeChanged(true);
+    if (
+      current.revision !== expected.revision ||
+      (job.scope?.access && job.scope.access !== accessRevision(ws, current.revision))
+    )
+      throw new ScopeChanged(false);
   }
   checkScope();
   const skills = await selectedSkills(ws);
@@ -467,13 +472,10 @@ export async function respondCore(
           stop(error.message);
         }
       }
-      if (
-        !items.length &&
-        !tools &&
-        event.type === "message_update" &&
-        event.assistantMessageEvent.type === "text_delta"
-      )
-        job.onText?.(event.assistantMessageEvent.delta);
+      if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+        if (!items.length && !tools) job.onText?.(event.assistantMessageEvent.delta);
+        else if (chat) job.onProgress?.("Checking sources");
+      }
       if (event.type === "tool_execution_start") {
         job.onProgress?.(event.toolName === "search_notes" ? "Searching Markdown" : "Reading evidence");
         tools++;
@@ -489,7 +491,7 @@ export async function respondCore(
         history.some((turn) => !authorized(ws, turn)) ||
         (chat && items.length && latest && !authorized(ws, latest))
       )
-        throw new UserError("Evidence access changed. Start /new.");
+        throw new SourceEdited();
     }
     checkHistory();
     if (chat) job.onOrigin?.(provenance(ws, history, items));
@@ -523,6 +525,8 @@ export async function respondCore(
       last.responseModel || (reported && reported.id === last.responseId ? reported.model : undefined);
     checkHistory();
     job.onOrigin?.(provenance(ws, history, items));
+    // Only a validated note answer may become a checkpoint while the session closes.
+    if (chat && (items.length || tools)) job.onText?.(answer);
     job.onExecution?.({
       requestedModel: choice,
       servedModel: responseModel,

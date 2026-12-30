@@ -621,10 +621,12 @@ Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
         const korean = (f.lang ?? process.env.ATA_LANG ?? "en").startsWith("ko");
         const chat: Chat = { turns: [] };
         const { ws, project } = await limited(scope, true);
+        let announced = 0;
         const { reply, sources, usage, partial } = await converse(skilled(ws), chat, query, {
           signal,
           onRetry(wait) {
-            if (!wait) return;
+            if (!wait || wait.attempt === announced) return;
+            announced = wait.attempt;
             const cause =
               reason(wait.cause, (k, e) => (korean ? k : e)) +
               (wait.cause === "timeout" ? ` (${wait.elapsed}s)` : "");

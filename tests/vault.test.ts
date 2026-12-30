@@ -199,6 +199,8 @@ test("Explicit preferences and scoped, reversible memory never load from an untr
 });
 
 test("Token context: credential labels and grouped digits are not public counts", () => {
+  for (const text of ["access_token: 482, 913", "refresh-token: 482, 913", "token: 12345678, 913"])
+    assert.doesNotMatch(redact(text), /913/);
   for (const label of ["인증번호", "인증용", "로그인", "one-time", "password reset", "(OTP)", "OTP:"]) {
     for (const digits of ["482913", "482, 913", "482,913"]) {
       assert.doesNotMatch(redact(`${label} token: ${digits}`), /482|913/);
@@ -228,6 +230,13 @@ test("Token context: credential labels and grouped digits are not public counts"
 });
 
 test("Token context: sentence endings and Korean counts are ordinary prose", () => {
+  for (const prose of [
+    "token: 500, 3 paragraphs",
+    "token: 500. 2 retries",
+    "token: 500, 1000 중 뭐가 좋아?",
+  ])
+    assert.equal(redact(prose), prose);
+  assert.doesNotMatch(redact("token: 482, 913, 222"), /482|913|222/);
   for (const text of [
     "Budget token: 500",
     "token: 500\n1. 첫 번째",

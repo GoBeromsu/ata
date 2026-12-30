@@ -406,6 +406,7 @@ export async function admit(
   // Compare copied history in its original scope, but never authorize the
   // parent session by confirming a side question.
   const comparison = source === scope ? binding : { ...binding, ...identify(resolved, source) };
+  if (admission.anchor && !resolved) throw new AdmissionFailure("sign_in_required");
   if (admission.anchor)
     checkContinuity(
       { continues: true, expected: admission.anchor },

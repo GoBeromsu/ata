@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
 import { type Chat, context, converse, restoreChat, sessions } from "../src/chat.ts";
 import { withChatScope } from "../src/context.ts";
@@ -87,7 +88,7 @@ test("Reply retry recovers automatically after a 429 on the same question", asyn
   assert.deepEqual(saved.unanswered, []);
 });
 
-test("Revoked history hides interrupted derivatives and blocks replay and queued sends", async (t) => {
+test("Revoked history hides interrupted derivatives but allows a clean explicit resume", async (t) => {
   const f = await provider(t);
   let exclude: string[] = [];
   const ws = withScope(f.ws, () => ({ project: { exclude } }));
@@ -114,12 +115,149 @@ test("Revoked history hides interrupted derivatives and blocks replay and queued
   exclude = ["Evidence.md"];
   const saved = await restoreChat(ws, chat.id, turn().signal);
   assert.equal(saved.unanswered?.[0]?.fragment, undefined);
-  await assert.rejects(
-    converse(ws, saved, row.query, { ...turn(), resumeId: row.id }),
-    /access changed/,
+  f.behavior.mode = "answer";
+  f.behavior.answer = "Fresh reply";
+  const fresh = await converse(ws, saved, row.query, { ...turn(), resumeId: row.id });
+  assert.equal(fresh.turnId, row.id);
+  assert.equal(f.requests.length, count + 1);
+  const sent = JSON.stringify(f.requests.at(-1));
+  assert.match(sent, /Interrupted/);
+  assert.doesNotMatch(
+    sent,
+    /Sensitive derivative|PRIVATE_PASSAGE|Derived|From the notes|Find retrieval/,
   );
+});
+
+test("Queue policy: changed access rules block even an unrelated pending send", async (t) => {
+  const f = await provider(t);
+  let exclude: string[] = [];
+  const ws = withScope(f.ws, () => ({ project: { exclude } }));
+  const chat: Chat = { turns: [] };
+  f.behavior.answer = "Earlier answer";
+  await converse(ws, chat, "Earlier question", turn());
+  const count = f.requests.length;
+  exclude = ["Evidence.md"];
   await assert.rejects(converse(ws, chat, "Waiting", { ...turn(), queued: true }), /access changed/);
   assert.equal(f.requests.length, count);
+});
+
+test("Queue policy: edit during retry excludes stale evidence but sends the question", async (t) => {
+  const f = await provider(t);
+  const chat: Chat = { turns: [] };
+  f.behavior.mode = "search";
+  await converse(f.ws, chat, "Find retrieval", turn());
+  f.behavior.mode = "retry";
+  f.behavior.answer = "Fresh";
+  const writes: Promise<void>[] = [];
+  await converse(f.ws, chat, "New question", {
+    ...turn(),
+    clock: { now: () => 0, tick: () => () => {} },
+    onRetry(wait) {
+      if (wait) writes.push(writeFile(join(f.ws.vault, "Evidence.md"), "Edited").then(wait.now));
+    },
+  });
+  await Promise.all(writes);
+  assert.equal(f.requests.length, 4);
+  assert.doesNotMatch(
+    JSON.stringify(f.requests.at(-1)),
+    /PRIVATE_PASSAGE|Retrieved evidence|Find retrieval/,
+  );
+});
+
+test("Queue policy: retry stops on changed access rules even without notes", async (t) => {
+  const f = await provider(t);
+  let exclude: string[] = [];
+  const ws = withScope(f.ws, () => ({ project: { exclude } }));
+  f.behavior.mode = "retry";
+  f.behavior.answer = "Unexpected";
+  await assert.rejects(
+    converse(ws, { turns: [] }, "Check", {
+      ...turn(),
+      clock: fakeClock(),
+      onRetry() {
+        exclude = ["Evidence.md"];
+      },
+    }),
+    /access changed/,
+  );
+  assert.equal(f.requests.length, 1);
+});
+
+test("Queue policy: zero retry delay still counts down one second", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "limited";
+  f.behavior.retryAfter = "0";
+  const clock = fakeClock();
+  await assert.rejects(
+    converse(f.ws, { turns: [] }, "Limit", { ...turn(), clock, onRetry() {} }),
+    /429/,
+  );
+  assert.equal(clock.now(), 3000);
+});
+
+test("Queue policy: stopping just after citation checks keeps checked text as a fragment", async (t) => {
+  const f = await provider(t);
+  const chat: Chat = { turns: [] };
+  const stop = new AbortController();
+  f.behavior.mode = "search";
+  await assert.rejects(
+    converse(f.ws, chat, "Find retrieval", {
+      signal: AbortSignal.any([stop.signal, turn().signal]),
+      onText() {
+        stop.abort();
+      },
+    }),
+    { name: "AbortError" },
+  );
+  assert.ok(chat.id);
+  const saved = await restoreChat(f.ws, chat.id, turn().signal);
+  assert.equal(saved.turns.length, 0);
+  assert.equal(saved.unanswered?.[0]?.fragment, "Retrieved evidence [1]");
+  assert.equal(saved.unanswered?.[0]?.cancelled, true);
+});
+
+test("Queue policy: stopping twice before text keeps the same resumable question", async (t) => {
+  const f = await provider(t);
+  const chat: Chat = { turns: [] };
+  f.behavior.answer = "First";
+  await converse(f.ws, chat, "First", turn());
+  f.behavior.mode = "stall";
+  for (let n = 0; n < 2; n++) {
+    const stop = new AbortController();
+    f.behavior.onStart = () => stop.abort();
+    await assert.rejects(
+      converse(f.ws, chat, "Again", {
+        signal: AbortSignal.any([stop.signal, turn().signal]),
+        resumeId: chat.unanswered?.[0]?.id,
+      }),
+      { name: "AbortError" },
+    );
+  }
+  const id = chat.unanswered?.[0]?.id;
+  assert.ok(id);
+  f.behavior.mode = "answer";
+  assert.equal((await converse(f.ws, chat, "Again", { ...turn(), resumeId: id })).turnId, id);
+  assert.deepEqual(chat.unanswered, []);
+});
+
+test("Queue policy: a superseding send keeps the original place through two failures", async (t) => {
+  const f = await provider(t);
+  const chat: Chat = { turns: [] };
+  f.behavior.mode = "limited";
+  await assert.rejects(converse(f.ws, chat, "First", turn()), /429/);
+  const first = chat.unanswered?.[0];
+  assert.ok(first);
+  f.behavior.mode = "answer";
+  f.behavior.answer = "Answer";
+  await converse(f.ws, chat, "Later", turn());
+  f.behavior.mode = "limited";
+  await assert.rejects(converse(f.ws, chat, "First", { ...turn(), supersedes: [first.id] }), /429/);
+  const second = chat.unanswered?.at(-1);
+  assert.ok(second && chat.id);
+  f.behavior.mode = "answer";
+  const result = await converse(f.ws, chat, "First", { ...turn(), supersedes: [second.id, first.id] });
+  assert.equal(result.at, first.at);
+  assert.equal((await restoreChat(f.ws, chat.id, turn().signal)).turns.at(-1)?.at, first.at);
 });
 
 test("A project change during backoff stops the next request", async (t) => {

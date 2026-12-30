@@ -20,6 +20,10 @@ import {
 export const safe = z.string().refine((text) => redact(text) === clean(text) && !text.includes("\x1b"));
 const draft = z.strictObject({
   text: safe,
+  retryId: z
+    .string()
+    .regex(/^[a-f0-9-]{1,64}$/i)
+    .optional(),
   queued: z.union([safe, z.array(safe).max(20)]).optional(),
   revision: z
     .string()
@@ -68,6 +72,7 @@ async function writeDraft(ws: Workspace, id: string | undefined, input: Draft) {
   if (text || queued?.length) {
     const value = JSON.stringify({
       text,
+      retryId: text ? input.retryId : undefined,
       queued,
       revision: queued?.length ? input.revision : undefined,
     });

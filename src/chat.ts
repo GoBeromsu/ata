@@ -14,7 +14,15 @@ import {
 } from "./auth.ts";
 import type { Workspace } from "./config.ts";
 import { authorized, currentScope, type Omissions, type Origin } from "./context.ts";
-import { answerQuestion, type Cause, PassingError, preview, type RetryHooks } from "./reply-flow.ts";
+import {
+  answerQuestion,
+  type Cause,
+  PassingError,
+  preview,
+  type RetryHooks,
+  ScopeChanged,
+  SourceEdited,
+} from "./reply-flow.ts";
 import {
   clean,
   directory,
@@ -24,7 +32,7 @@ import {
   statIfPresent,
   UserError,
 } from "./safety.ts";
-import { noteStamp } from "./scope.ts";
+import { accessRevision, noteStamp } from "./scope.ts";
 import { type Effort, type Exchange, type Execution, replyText, type Usage } from "./senpi.ts";
 import type { Evidence } from "./vault.ts";
 
@@ -60,6 +68,7 @@ export type PendingTurn = {
   supersedes?: string[];
   failureCode?: AdmissionFailureCode | "model_not_found";
   cancelled?: boolean;
+  unchecked?: boolean;
   fragment?: string;
   origin?: Origin;
   cause?: Cause;
@@ -77,11 +86,12 @@ export type Chat = {
   excerpts?: Evidence[];
   project?: string;
   restricted?: number;
+  access?: string;
   binding?: Binding;
 };
 type Hooks = RetryHooks & {
   onPending?: (id: string) => void;
-  queued?: boolean;
+  queued?: boolean | string;
   recovery?: boolean;
   onFailedTurn?: (id: string) => void;
   refused?: Refusal;
@@ -246,6 +256,7 @@ export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal
         row.supersedes = data.supersedes;
         row.failureCode = data.failureCode;
         row.cancelled = data.cancelled;
+        row.unchecked = data.unchecked;
         row.revision = data.revision;
         row.cause = data.cause;
         row.position = data.position;
@@ -317,6 +328,10 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
   const side = hooks.background !== undefined;
   const { project, revision } = currentScope(ws);
   if (chat.project && chat.project !== project) throw new UserError("Different project. Start /new.");
+  const access = accessRevision(ws, revision);
+  const queuedAt = hooks.queued === true ? chat.access : hooks.queued;
+  if (queuedAt && queuedAt !== access) throw new ScopeChanged(false);
+  chat.access = access;
   const retry =
     hooks.resumeId !== undefined
       ? pendingTurn(chat, hooks.resumeId)
@@ -328,12 +343,15 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
   if (replacement && retry.model === model)
     throw new ModelUnavailable("Choose another model with /model before sending the draft.");
   const spent =
-    retry && !replacement && retry.attempt !== 1 && (retry.denied || (!retry.cause && !retry.fragment));
+    retry &&
+    !replacement &&
+    retry.attempt !== 1 &&
+    (retry.denied || (!retry.cancelled && !retry.cause && !retry.fragment));
   if (retry && (!retry.binding?.account || spent)) {
     hooks.onFailedTurn?.(retry.id);
     throw new DraftRequired();
   }
-  if (retry && retry.revision !== revision)
+  if (replacement && retry.revision !== revision)
     throw new UserError("Permissions changed. Review the question in /new.");
   if (retry && (side || retry.query !== query || (!replacement && retry.model !== model) || !chat.file))
     throw new UserError("Select the original conversation and model with /model before retrying.");
@@ -405,17 +423,17 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
     const previous = chat.turns.at(-1);
     const items =
       !side && same && previous && authorized(ws, previous) ? [...(chat.excerpts ?? [])] : [];
-    const removed =
-      chat.turns.some((turn) => !authorized(ws, turn)) ||
-      hooks.background?.some((turn) => !authorized(ws, turn));
-    for (const p of chat.unanswered ?? []) if (p.fragment && !authorized(ws, p)) p.fragment = undefined;
+    for (const p of chat.unanswered ?? []) {
+      if (p.origin && !authorized(ws, p)) {
+        p.fragment = undefined;
+        p.origin = undefined;
+      }
+    }
     if (previous?.origin) {
       const visible = chat.turns.filter((turn) => authorized(ws, turn));
       chat.restricted = (chat.restricted ?? 0) + chat.turns.length - visible.length;
       chat.turns = visible;
     }
-    if ((hooks.queued && removed) || (retry?.origin && !authorized(ws, retry)))
-      throw new UserError("Evidence access changed. Start /new.");
     chat.model = model;
     const omissions: Omissions = {
       compressed: [],
@@ -446,7 +464,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
           signal,
           sessionId,
           history: [...(hooks.background ?? []), ...chat.turns],
-          scope: { project, revision },
+          scope: { project, revision, access },
           omissions,
           onOrigin(origin) {
             meta.origin = origin;
@@ -491,7 +509,10 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
               record();
             }
           },
-          onProgress: hooks.onProgress,
+          onProgress(stage) {
+            if (row && stage === "Checking sources") row.unchecked = true;
+            hooks.onProgress?.(stage);
+          },
           onText(delta) {
             if (!row || signal.aborted || !meta.origin || !authorized(ws, meta)) return;
             raw += delta;
@@ -508,6 +529,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
               chat.leaf = sm.getLeafId();
             }
             row.fragment = safe;
+            row.unchecked = undefined;
             row.origin = meta.origin;
             row.cancelled = false;
             shown = safe;
@@ -580,6 +602,10 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         if (!replacement || row.failureCode !== "model_not_found")
           row.failureCode = error instanceof AdmissionFailure ? error.code : "model_not_found";
         record();
+      }
+      if (error instanceof SourceEdited || error instanceof ScopeChanged) {
+        if (row) row.fragment = undefined;
+        throw error;
       }
       const visible = items.filter(
         (item) => noteStamp(ws, item.path) && item.route?.every((path) => noteStamp(ws, path)) !== false,

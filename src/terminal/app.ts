@@ -53,9 +53,9 @@ import { currentScope, replyText } from "../context.ts";
 import type { Access } from "../permissions.ts";
 import { capturePolicy } from "../policy.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "../profile.ts";
-import { PassingError, type Retry, reason } from "../reply-flow.ts";
+import { PassingError, type Retry, reason, ScopeChanged, SourceEdited } from "../reply-flow.ts";
 import { explain, RejectedQuestion, redact, statIfPresent, UserError } from "../safety.ts";
-import { allowed } from "../scope.ts";
+import { accessRevision, allowed } from "../scope.ts";
 import type { Effort, efforts } from "../senpi.ts";
 import type { Answer, Job } from "../tasks.ts";
 import { passage, readNote } from "../vault.ts";
@@ -105,7 +105,7 @@ type Recovery = {
   readonly refused?: Refusal;
 };
 type Send = {
-  readonly queued?: boolean;
+  readonly queued?: string;
   readonly resumeId?: string;
   readonly recovery?: Recovery;
   readonly automatic?: boolean;
@@ -244,6 +244,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const browse = navigator(editor, (text) => history.remember(text));
     editor.onChange = (text) => {
       browse.finish();
+      // Submit clears the editor before invoking input(). A replacement does not inherit its identity.
+      if (text && room.editor === editor) room.repeat = undefined;
       if (
         exitWarning &&
         text &&
@@ -458,6 +460,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       "Public sources": t("공개 자료를 찾고 있습니다", "Looking up public sources"),
       "Searching Markdown": t("노트를 찾고 있습니다", "Searching notes"),
       "Reading evidence": t("근거를 읽고 있습니다", "Reading sources"),
+      "Checking sources": t("답변 작성 및 출처 확인 중", "Checking sources · writing answer"),
       "Retrying provider · 1/1": t("한 번 더 연결하고 있습니다", "Reconnecting once"),
     };
     const current = busy ? stage : (room.progress ?? "");
@@ -583,19 +586,31 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const q = room.queue;
       if (q.size) {
         rows.push(...q.rows(w, t).map((s) => p.quiet(s)));
-        if (q.selected === undefined)
-          rows.push(
-            p.quiet(
-              room.stop
-                ? t("Alt+↑↓ 편집 · Ctrl+N 바로 전송", "Alt+↑↓ edit · Ctrl+N send next now")
-                : room.editor.getText()
-                  ? t("대기 중 · 입력을 비우고 Enter", "Paused · clear input, Enter sends next")
-                  : t(
-                      `${q.size}개 대기 중 · Enter 다음 전송`,
-                      `${q.size} messages waiting. Enter sends the next one.`,
-                    ),
-            ),
+        if (q.selected === undefined) {
+          const count = t(
+            `${q.size}개 대기 중`,
+            `${q.size} ${q.size === 1 ? "message" : "messages"} waiting`,
           );
+          const hint = room.stop
+            ? t("Alt+↑↓ 편집 · Ctrl+N 바로 전송", "Alt+↑↓ edit · Ctrl+N send next now")
+            : !room.editor.getText()
+              ? t(
+                  `${count} · Enter로 순서대로 전송`,
+                  q.size === 1
+                    ? `${count}. Enter sends the next one.`
+                    : `${count}. Enter sends the next, then the rest in order.`,
+                )
+              : room.repeat || recoveryFor(room, normalizeQuestion(room.editor.getExpandedText()))
+                ? t(
+                    `${count} · Enter로 재시도, 성공하면 순서대로 전송`,
+                    `${count}. Enter retries, then sends the queue on success.`,
+                  )
+                : t(
+                    `${count} · 입력을 비우고 Enter로 순서대로 전송`,
+                    `${count}. Clear input, then Enter to continue in order.`,
+                  );
+          rows.push(...wrapTextWithAnsi(hint, w).map((line) => p.quiet(line)));
+        }
       }
       const wait = room.countdown;
       if (wait) {
@@ -622,7 +637,15 @@ export async function terminal(options: Options, signal: AbortSignal) {
           ? `${spin}  ${activity()}${elapsed > 5 ? `  ${Math.floor(elapsed)}s` : ""}   Esc`
           : undefined;
       const activityHints = progress
-        ? [progress, `${activity()} · Esc`, `${spin}  Esc`, "Esc"]
+        ? [
+            progress,
+            `${activity()} · Esc`,
+            ...(room.progress === "Checking sources"
+              ? [t("출처 확인 · Esc", "Checking sources · Esc"), t("출처 확인", "Checking sources")]
+              : []),
+            `${spin}  Esc`,
+            "Esc",
+          ]
         : menu.length
           ? [t("Tab 완성   Esc 닫기", "Tab complete   Esc close"), "Tab  Esc", "Esc"]
           : room === side
@@ -1007,7 +1030,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (editor.getText() && (saved || chat.pending)) editor.setText("");
     const pending = chat.pending && !options.local ? pendingTurn(chat) : undefined;
     if (pending && needsRecovery(pending)) restoreText(thread, pending.query);
-    if (saved?.text) restoreText(thread, saved.text);
+    if (saved?.text && restoreText(thread, saved.text) && saved.retryId)
+      thread.repeat = activePending(chat).find(
+        (row) => row.id === saved.retryId && row.query === saved.text && row.cause,
+      );
     if (carried) restoreText(thread, carried);
     if (unsent) restoreText(thread, unsent);
     unsent = "";
@@ -1351,7 +1377,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
 
   function sendNext(target: Room) {
     const q = target.queue;
-    if ((q.revision && q.revision !== currentScope(scope).revision) || target.chat.restricted) {
+    const current = currentScope(scope);
+    const revision = accessRevision(scope, current.revision);
+    if (q.revision && q.revision !== revision && q.revision !== current.revision) {
       target.notice = t(
         "권한이 변경되었습니다. 입력을 검토하세요.",
         "Permissions changed. Review the input.",
@@ -1361,7 +1389,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     q.paused = false;
     const next = q.take();
-    if (next) talk(next, target, { queued: true });
+    if (next) talk(next, target, { queued: revision });
   }
 
   function talk(input: string, target = room, send: Send = {}) {
@@ -1373,7 +1401,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
         message = t("대기 메시지는 최대 20개입니다.", "Queue full (20 messages).");
         return refresh();
       }
-      if (!target.queue.size) target.queue.revision = currentScope(scope).revision;
+      if (!target.queue.size)
+        target.queue.revision = accessRevision(scope, currentScope(scope).revision);
       target.queue.messages.push(input);
       refresh();
       return;
@@ -1421,7 +1450,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     target.effort = fitted(level);
     const timer = setInterval(refresh, process.env.ATA_REDUCED_MOTION === "1" ? 1000 : 160);
     const s = AbortSignal.any([controller.signal, signal]);
-    let ok = false;
+    let continueQueue = false;
     let failedId: string | undefined;
     target.done = import("../chat.ts")
       .then(async ({ converse }) => {
@@ -1467,10 +1496,18 @@ export async function terminal(options: Options, signal: AbortSignal) {
         });
         target.sideRefusals?.delete(question);
         if (target.cleared && normalizeQuestion(target.cleared) === question) target.cleared = undefined;
-        ok = true;
+        continueQueue = true;
       })
       .catch((error) => {
         if (exiting) return;
+        if (error instanceof SourceEdited) {
+          target.notice = t(
+            "출처가 바뀌었습니다. /resume 으로 이전 내용을 빼고 다시 물어보세요.",
+            error.message,
+          );
+          continueQueue = true;
+          return;
+        }
         if (error instanceof DraftRequired || error instanceof AuthenticationFailed)
           return recover(target, error, { ...send, failedId });
         if (error instanceof RejectedQuestion) {
@@ -1494,11 +1531,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
         if (error instanceof PassingError) {
           const cause =
             reason(error.cause, t) + (error.cause === "timeout" ? ` (${error.elapsed}s)` : "");
-          const late = error.delay && error.delay > 60;
+          const late = error.retryAt;
           target.notice = late
             ? t(
-                `${cause}. ${error.delay}초 후 다시 시도하세요.`,
-                `${cause}. Try again in ${error.delay}s.`,
+                `${cause}. ${error.delay}초 후 (${late}) 다시 시도하세요.`,
+                `${cause}. Try again in ${error.delay}s (${late}).`,
               )
             : target.stream
               ? t(
@@ -1518,7 +1555,23 @@ export async function terminal(options: Options, signal: AbortSignal) {
                 `No reply: ${cause}. Ctrl+P recalls the question.`,
               );
           }
-        } else if (error instanceof ModelUnavailable || send.automatic || (send.queued && !stopped))
+        } else if (error instanceof Error && "code" in error && error.code === "ELOCKED") {
+          target.notice = t(
+            "다른 터미널에서 이 대화를 사용 중입니다. 잠시 후 다시 보내세요.",
+            "This conversation is busy in another terminal. Try again later.",
+          );
+          restoreText(target, question);
+        } else if (error instanceof ScopeChanged) {
+          target.notice = error.project
+            ? t("프로젝트가 바뀌었습니다. 원래 프로젝트를 다시 여세요.", error.message)
+            : t("접근 권한이 바뀌었습니다. 질문을 검토하세요.", error.message);
+          restoreText(target, question);
+        } else if (
+          error instanceof ModelUnavailable ||
+          send.automatic ||
+          (send.queued && !stopped) ||
+          (error instanceof UserError && error.message.includes("another terminal"))
+        )
           restoreText(target, question);
       })
       .finally(() => {
@@ -1529,7 +1582,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
         target.stop = undefined;
         target.done = undefined;
         const q = target.queue;
-        const advance = q.steer || (ok && !s.aborted && !q.paused && q.selected === undefined);
+        const advance =
+          q.steer ||
+          (continueQueue && !s.aborted && (!q.paused || !!repeated) && q.selected === undefined);
         q.steer = false;
         if (!exiting && q.size && advance) sendNext(target);
         else if (q.size) q.paused = true;
@@ -2349,6 +2404,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const [saved, stored] = await Promise.all([
       saveDraft(scope, thread.chat.id, {
         text,
+        retryId: thread.repeat?.query === text ? thread.repeat.id : undefined,
         queued: thread.queue.messages,
         revision: thread.queue.revision,
       }),

@@ -89,6 +89,45 @@ test("Reply retry rejects a different OAuth account even on the first question",
   assert.deepEqual(f.accounts, ["account-a"]);
 });
 
+test("Queue policy: confirmation lasts for retries of one question only", async (t) => {
+  const f = await provider(t);
+  const chat: Chat = { turns: [] };
+  f.behavior.answer = "First";
+  await converse(f.ws, chat, "Earlier", { signal: limit() });
+  chat.binding = undefined;
+  f.behavior.mode = "retry";
+  await converse(f.ws, chat, "Confirmed", {
+    signal: limit(),
+    confirmed: true,
+    onRetry(wait) {
+      wait?.now();
+    },
+  });
+  assert.equal(f.requests.length, 3);
+  chat.binding = undefined;
+  await assert.rejects(converse(f.ws, chat, "Another", { signal: limit() }), {
+    code: "account_unverified",
+  });
+  assert.equal(f.requests.length, 3);
+});
+
+test("Queue policy: removing the credential during a wait asks for sign-in", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "retry";
+  const writes: Promise<void>[] = [];
+  await assert.rejects(
+    converse(f.ws, { turns: [] }, "First", {
+      signal: limit(),
+      onRetry(wait) {
+        if (wait) writes.push(writeFile(authFile(f), "{}").then(wait.now));
+      },
+    }),
+    { code: "sign_in_required" },
+  );
+  await Promise.all(writes);
+  assert.equal(f.requests.length, 1);
+});
+
 test("Fresh sign-in wins over a stale pin without moving it", async (t) => {
   const f = await oauthProvider(t);
   await f.store("account-a", ["account-a"]);
