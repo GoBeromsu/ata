@@ -193,6 +193,7 @@ export type Synthesis = {
   model: string;
   items: Evidence[];
   signal: AbortSignal;
+  thinking?: Effort;
   onUsage?: (usage: Usage) => void;
   onProgress?: (stage: string) => void;
   onExecution?: (execution: Execution) => void;
@@ -220,7 +221,6 @@ export type Request = Omit<Synthesis, "mode"> & {
   onOrigin?: (origin: Origin) => void;
   scope?: Pick<Origin, "project" | "revision">;
   sessionId?: string;
-  thinking?: Effort;
   onText?: (text: string) => void;
   onPartial?: () => void;
   onContext?: (percent: number | undefined, level: Effort, reasoning: boolean) => void;

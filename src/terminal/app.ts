@@ -33,7 +33,9 @@ import {
   needsRecovery,
   normalizeQuestion,
   type PendingTurn,
+  pendingEffort,
   pendingTurn,
+  setPendingEffort,
 } from "../chat.ts";
 import { failure, openKnowledge, openSearch, searchMode } from "../commands.ts";
 import {
@@ -249,6 +251,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     stop?: AbortController;
     done?: Promise<void>;
     started?: number;
+    // The level of the question being answered.
+    effort?: Effort;
     editor: ReturnType<typeof makeEditor>;
   };
   let thread: Room = { chat: { turns: [] }, editor: makeEditor() };
@@ -266,8 +270,17 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let loginLink: URL | undefined;
   let unsent = "";
   let retry: string | undefined;
+  // Keys typed while a level is loaded or saved. They go to its picker, or to the editor afterwards.
+  let early: string[] | undefined;
+  let replaying = false;
+  function replay(keys: string[] = []) {
+    replaying = true;
+    for (const key of keys) composer.handleInput?.(key);
+    replaying = false;
+  }
   const choose = prompt(t, listTheme, (next) => {
     panel = next;
+    if (next) replay(early?.splice(0));
     refresh();
   });
   let page: Page | undefined;
@@ -554,7 +567,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
             model,
             folder,
             local: options.local,
-            thinking: nextEffort() ?? last?.thinking,
+            thinking: (room.stop ? room.effort : shownEffort(requestedEffort())) ?? last?.thinking,
             percent: last?.percent,
             usage: last?.usage,
             activity: activityHints,
@@ -584,7 +597,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return wrap(rows);
     },
     handleInput(data) {
-      if (!paste.accepts(data)) return;
+      if (!replaying && !paste.accepts(data)) return;
       const isEscape = matchesKey(data, Key.escape);
       if (!isEscape) disarm();
       if (matchesKey(data, Key.ctrl("d"))) return leave();
@@ -649,6 +662,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       }
       if (busy) {
         if (matchesKey(data, Key.escape)) busy.abort();
+        else early?.push(data);
         return;
       }
       if (
@@ -707,17 +721,20 @@ export async function terminal(options: Options, signal: AbortSignal) {
   };
 
   // The chosen level, unless the current model is known not to support it.
-  function chosenEffort() {
-    const level = thinking ?? scope.config.effort;
+  function chosenEffort(chat: Chat) {
+    const level = pendingEffort(chat, scope.config.model) ?? thinking ?? scope.config.effort;
     const known = reasoning?.model === scope.config.model ? reasoning : undefined;
     return !known || (level && known.levels.includes(level)) ? level : undefined;
   }
-  // The level the next message is sent with, following converse() and Senpi's default.
-  function nextEffort() {
+  // The level the next message asks for, as in converse().
+  function requestedEffort({ chat } = room) {
+    return (
+      chosenEffort(chat) ?? (chat.model === scope.config.model ? chat.turns.at(-1)?.thinking : undefined)
+    );
+  }
+  // The level that is sent for it, following Senpi's default.
+  function shownEffort(level: Effort | undefined) {
     if (!reasoning || reasoning.model !== scope.config.model) return;
-    const { chat } = room;
-    const level =
-      chosenEffort() ?? (chat.model === reasoning.model ? chat.turns.at(-1)?.thinking : undefined);
     return level && reasoning.levels.includes(level) ? level : reasoning.fallback;
   }
   // Await this before showing a new model or chat: typing is ignored until the command ends.
@@ -727,9 +744,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
     // Only the display needs this. A model that cannot be read is reported when a message is sent.
     return efforts(model, s).catch(() => undefined);
   }
-  async function saveChoice(change: Parameters<typeof updateSetting>[1], name: string) {
+  async function saveChoice(name: string, save: () => Promise<void>) {
     try {
-      await updateSetting(scope.home, change);
+      await save();
     } catch (error) {
       const reason = localized(explain(error), t);
       return t(
@@ -741,7 +758,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
 
   function copyAnswer() {
     const turn = room.chat.turns.at(-1);
-    if (!turn) {
+    const text = page?.job ? page.text : turn && replyText(turn.reply);
+    if (!text) {
       message = t("아직 복사할 답변이 없습니다.", "Nothing to copy yet.");
       return refresh();
     }
@@ -752,15 +770,22 @@ export async function terminal(options: Options, signal: AbortSignal) {
       env.MOSH_CONNECTION ||
       (platform === "linux" && !env.DISPLAY && !env.WAYLAND_DISPLAY && !env.TERMUX_VERSION);
     void import("@code-yeongyu/senpi")
-      .then(({ copyToClipboard }) => copyToClipboard(replyText(turn.reply)))
+      .then(({ copyToClipboard }) => copyToClipboard(text))
       .then(
         () => {
-          message = unconfirmed
-            ? t(
-                "터미널에 복사를 요청했습니다. 붙여넣어 확인하세요.",
-                "Asked your terminal to copy. Paste to check.",
-              )
-            : t("마지막 답변을 복사했습니다.", "Copied the last answer.");
+          // Senpi sends a terminal at most 100,000 base64 characters.
+          if (unconfirmed && Buffer.byteLength(text) > 75_000)
+            message = t(
+              "너무 길어 터미널로 보내지 못했습니다. 원격 컴퓨터에만 복사했습니다.",
+              "Too long for your terminal. Copied on the remote computer only.",
+            );
+          else
+            message = unconfirmed
+              ? t(
+                  "터미널에 복사를 요청했습니다. 붙여넣어 확인하세요.",
+                  "Asked your terminal to copy. Paste to check.",
+                )
+              : t("마지막 답변을 복사했습니다.", "Copied the last answer.");
         },
         (error: unknown) => {
           const reason = error instanceof Error ? error.message : "";
@@ -1157,6 +1182,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
     target.stop = controller;
     target.progress = t("준비 중", "Preparing");
     target.started = performance.now();
+    const repeated = resumeId ? pendingTurn(target.chat, resumeId) : recovery?.pending;
+    const level =
+      (repeated?.model === scope.config.model ? repeated?.thinking : undefined) ??
+      chosenEffort(target.chat);
+    target.effort = shownEffort(level ?? requestedEffort(target));
     const timer = setInterval(refresh, process.env.ATA_REDUCED_MOTION === "1" ? 1000 : 160);
     const s = AbortSignal.any([controller.signal, signal]);
     let ok = false;
@@ -1178,7 +1208,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
               : undefined,
           parent: target.parent,
           signal: s,
-          thinking: chosenEffort(),
+          thinking: level,
           background: target.background,
           onText: (delta) => {
             target.stream += delta;
@@ -1345,7 +1375,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     // Input stays closed until this command ends, so save before the screen shows the new model.
     const folder = pick.save && ws ? { vault: ws.vault } : {};
-    const unsaved = await saveChoice({ ...folder, model: pick.value }, "Model");
+    const unsaved = await saveChoice("Model", () =>
+      updateSetting(scope.home, { ...folder, model: pick.value }),
+    );
     reasoning = await effortsOf(pick.value, s);
     if (pick.value !== scope.config.model) closeSide();
     scope.config.model = pick.value;
@@ -1429,7 +1461,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     reasoning = await effortsOf(scope.config.model, s);
     await restoreDraft(chat);
-    if (scope.config.model === chat.model) thinking = chat.turns.at(-1)?.thinking;
+    if (scope.config.model === chat.model)
+      thinking = pendingEffort(chat, chat.model) ?? chat.turns.at(-1)?.thinking;
     if (!scope.config.model)
       message = t(
         "대화를 계속하려면 /model 에서 모델을 고르세요.",
@@ -1442,7 +1475,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     room.notice = "";
     message = "";
     if (!/^\/(?:quit|exit)$/i.test(value)) exitWarning = "";
-    if (!/^\/(?:new|clear|project|init|model|sessions?|resume|quit|exit|prompts)\b/i.test(value))
+    if (!/^\/(?:new|clear|project|init|model|sessions?|resume|quit|exit|prompts|copy)\b/i.test(value))
       room.cleared = undefined;
     if (answers) return run(text);
     if (/^\/prompts(?:\s|$)/i.test(value)) return run(value);
@@ -1660,7 +1693,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
               choices: levels.map((value) => ({
                 value,
                 label: value,
-                description: value === nextEffort() ? "✓" : "",
+                description: value === shownEffort(requestedEffort()) ? "✓" : "",
               })),
             },
             s,
@@ -1670,10 +1703,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (!valid) throw new UserError("Choose an available level with /thinking.");
       // A --model override lasts for this session, and so does the effort chosen for it.
       const unsaved =
-        scope.config.model === options.model ? undefined : await saveChoice({ effort: valid }, "Effort");
+        scope.config.model === options.model
+          ? undefined
+          : await saveChoice("Effort", () => updateSetting(scope.home, { effort: valid }));
       scope.config.effort = valid;
       thinking = undefined;
-      if (unsaved) message = unsaved;
+      const forgotten = await saveChoice("Effort", () => setPendingEffort(scope, thread.chat, valid));
+      message = unsaved ?? forgotten ?? "";
       return;
     }
     if (cmd === "new" || cmd === "clear") return reset();
@@ -1822,6 +1858,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const hooks = {
         signal: s,
         project: projectName(),
+        thinking: requestedEffort(),
         onStart: (id: string) => {
           retry = id;
         },
@@ -1864,6 +1901,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       history.remember(text, !text.trim().startsWith("/"));
     message = "";
     busy = new AbortController();
+    early = /^\/thinking\b/i.test(text.trim()) ? [] : undefined;
     stage = t("준비 중", "Preparing");
     started = performance.now();
     const timer = setInterval(refresh, process.env.ATA_REDUCED_MOTION === "1" ? 1000 : 125);
@@ -1912,7 +1950,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
         pendingQuestion = "";
         busy = undefined;
         current = undefined;
+        const keys = early;
+        early = undefined;
         dispatchRecovery();
+        replay(keys);
         if (!exiting) refresh();
       });
   }

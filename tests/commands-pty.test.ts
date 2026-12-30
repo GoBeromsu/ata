@@ -890,6 +890,69 @@ for (const [name, works, extra, expected] of [
     assert.equal(f.requests.length, 1);
   });
 
+test("/copy takes the result on screen, and the chat answer once the result is closed", async (t) => {
+  const f = await provider(t);
+  const board = await clipboard(f);
+  const { env, node } = board;
+  const term = await launch(t, { root: f.root, env }, chatArgs, { node });
+  await term.see(empty);
+  f.behavior.answer = "Chat **answer**";
+  await term.enter("Question");
+  await term.see(/Chat answer[\s\S]*Type your message/);
+  for (const command of ["/ask", "/compose"]) {
+    f.behavior.answer = `Result of **${command}** [1]`;
+    await term.enter(`${command} retrieval`);
+    await term.see(new RegExp(`Result of ${command}[\\s\\S]*Learning`));
+    await term.enter("/copy");
+    await term.see(/Copied the last answer/);
+    assert.equal(await board.read(), f.behavior.answer);
+  }
+  f.behavior.mode = "expired";
+  await term.enter("/ask retrieval");
+  await term.see(/401|sign in/i);
+  await term.enter("/copy");
+  await term.see(/Nothing to copy yet/);
+  await term.enter("/home");
+  await term.see(/Chat answer[\s\S]*Type your message/);
+  await term.enter("/copy");
+  await term.see(/Copied the last answer/);
+  assert.equal(await board.read(), "Chat **answer**");
+  await term.close();
+});
+
+test("/copy between clearing text and /new still carries the cleared text over", async (t) => {
+  const f = await provider(t);
+  const { env, node } = await clipboard(f);
+  const term = await launch(t, { root: f.root, env }, chatArgs, { node });
+  await term.see(empty);
+  term.send("Harbor draft");
+  await term.see(draftText);
+  term.send("\x03");
+  await term.see(empty);
+  await term.enter("/copy");
+  await term.see(/Nothing to copy yet/);
+  await term.enter("/new");
+  await term.see(draftText);
+  term.send("\x03");
+  await term.close();
+});
+
+test("/copy over SSH says so when an answer is too long for the terminal", async (t) => {
+  const f = await provider(t);
+  const board = await clipboard(f);
+  const { env, node } = board;
+  f.behavior.answer = "long words ".repeat(7000).trim();
+  const ssh = { ...env, SSH_TTY: "/dev/stub" };
+  const term = await launch(t, { root: f.root, env: ssh }, chatArgs, { node });
+  await term.see(empty);
+  await term.enter("Question");
+  await term.see(/long words[\s\S]*Type your message/);
+  await term.enter("/copy");
+  assert.doesNotMatch(await term.see(/Too long for your terminal/), /Asked/);
+  assert.equal(await board.read(), f.behavior.answer);
+  await term.close();
+});
+
 const harbor = {
   "Work/Plan.md": "# Harbor plan\n\nSee [[Work/Detail]].",
   "Work/Detail.md": "# Quiet detail\n\nLINKED_MARK",

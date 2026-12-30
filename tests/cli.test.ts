@@ -254,6 +254,9 @@ test("Print mode sends the saved effort, and an unsupported or invalid one is ha
   await writeFile(config, `${plain}effort: high # deep\n`);
   await invoke(env, "-p", "Hi");
   await invoke(env, "--model", "fixture/fixture", "-p", "Hi");
+  behavior.answer = "Uses intervals [1]";
+  await invoke(env, "ask", "retrieval");
+  behavior.answer = "Hello!";
   await invoke(env, "model", "off");
   await invoke(env, "init", join(ws.home, "..", "Other"));
   await invoke(env, "model", "fixture/fixture");
@@ -262,11 +265,11 @@ test("Print mode sends the saved effort, and an unsupported or invalid one is ha
   await invoke(env, "-p", "Hi");
   assert.deepEqual(
     requests.map((request) => request.reasoning_effort),
-    ["high", "high", "medium"],
+    ["high", "high", "high", "medium"],
   );
   await writeFile(config, `${plain}effort: extreme\n`);
   await assert.rejects(invoke(env, "-p", "Hi"), /Invalid config\.yaml • effort/);
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 4);
 });
 
 test("ata sessions lists usable IDs and titles without excerpts, paths or replies", async (t) => {

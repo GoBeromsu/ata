@@ -266,7 +266,11 @@ for (const [mode, description] of [
       const ws = await selected();
       const { project } = await limited(ws, true);
       answer(
-        await runTask(skilled(ws), mode, words.join(" "), { signal, project: project?.project.name }),
+        await runTask(skilled(ws), mode, words.join(" "), {
+          signal,
+          project: project?.project.name,
+          thinking: ws.config.effort,
+        }),
       );
     });
 }
@@ -403,7 +407,8 @@ command
   .description("Retry an interruption (may cost tokens)")
   .action(async (id?: string) => {
     const { resume } = await import("./tasks.ts");
-    answer(await resume(await selected(), id, { signal }));
+    const ws = await selected();
+    answer(await resume(ws, id, { signal, thinking: ws.config.effort }));
   });
 
 command

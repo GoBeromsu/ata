@@ -32,7 +32,7 @@ import {
 import { noteStamp } from "./scope.ts";
 import type { LocalEmbedding } from "./search-embedding.ts";
 import type { SearchMode } from "./search-index.ts";
-import { type Execution, synthesize, type Usage } from "./senpi.ts";
+import { type Effort, type Execution, synthesize, type Usage } from "./senpi.ts";
 import { buildIndex, type Evidence, MAX_NOTE, readNote } from "./vault.ts";
 
 const reference = z.object({ path: z.string(), line: z.number(), digest: z.string() });
@@ -134,6 +134,7 @@ export type Hooks = {
   searchMode?: SearchMode;
   embedding?: LocalEmbedding;
   transport?: Transport;
+  thinking?: Effort;
   onProgress?: (stage: string) => void;
   onStart?: (id: string) => void;
   onModelFailure?: (answer: Answer) => void;
@@ -317,6 +318,7 @@ async function execute(
         mode: run.mode,
         items,
         signal: combined,
+        thinking: hooks.thinking,
         onProgress,
         onExecution(value) {
           execution = value;

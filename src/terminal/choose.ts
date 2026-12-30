@@ -31,6 +31,11 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
   return async ({ title, choices, filter, hint, save, fixed }, signal) => {
     signal.throwIfAborted();
     const { promise, resolve, reject } = Promise.withResolvers<{ value: string; save: boolean }>();
+    // Unmount at once: the keys after Enter can arrive in the same chunk and are not for this list.
+    const finish = (picked: { value: string; save: boolean }) => {
+      mount(undefined);
+      resolve(picked);
+    };
     const input = new Input({
       secret: !choices,
       prompt: "› ",
@@ -40,7 +45,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
     if (choices && filter) input.setValue(filter);
     const cancel = () => reject(new DOMException("Cancelled", "AbortError"));
     let list: SelectList | undefined;
-    let current = 0;
+    let current = 8;
     function update() {
       if (!choices) return;
       const results = fuzzyFilter(
@@ -53,9 +58,11 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
         maxPrimaryColumnWidth: 60,
       });
     }
+    // Keys can arrive before the first render.
+    update();
     signal.addEventListener("abort", cancel, { once: true });
     input.onSubmit = (value) => {
-      if (value.trim()) resolve({ value, save: false });
+      if (value.trim()) finish({ value, save: false });
     };
     input.onEscape = cancel;
     mount({
@@ -87,7 +94,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
           const pin = Boolean(save && matchesKey(data, Key.ctrl("s")));
           if (pin || matchesKey(data, Key.enter)) {
             const item = list.getSelectedItem();
-            if (item) resolve({ value: item.value, save: pin });
+            if (item) finish({ value: item.value, save: pin });
             return;
           }
           if ([Key.up, Key.down, Key.pageUp, Key.pageDown].some((key) => matchesKey(data, key)))

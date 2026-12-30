@@ -920,6 +920,12 @@ test("Model picker changes the next request and lets Senpi choose the available 
   term.send("medium");
   await term.see(/→ medium/);
   term.send("\r");
+  // The default is already medium on screen, so wait for the choice itself.
+  const deadline = Date.now() + 9500;
+  while (!/^effort: medium$/m.test(await readFile(join(f.ws.home, "config.yaml"), "utf8"))) {
+    assert.ok(Date.now() < deadline, "The effort was not saved");
+    await wait(25);
+  }
   await term.see(/◢ reasoner +· +medium/);
   assert.equal(f.requests.length, 0);
   f.behavior.answer = "Reasoned answer";
@@ -1079,4 +1085,170 @@ test("An effort that cannot be saved still applies to this session and says why"
   );
   await term.close();
   assert.equal(await readFile(f.config, "utf8"), before);
+});
+
+// The question stays unanswered: Senpi repeats the 503 once, so only the level of each request counts.
+async function fail(f: Awaited<ReturnType<typeof reasoning>>, term: Terminal, question: string) {
+  f.behavior.mode = "unavailable";
+  await term.enter(question);
+  const shown = await term.see(
+    new RegExp(`${question}[\\s\\S]*/resume turn \\S+[\\s\\S]*Type your message`),
+  );
+  f.behavior.mode = "answer";
+  f.requests.length = 0;
+  return [...shown.matchAll(/\/resume turn (\S+)/g)].at(-1)?.[1] ?? "";
+}
+const shows = (level: string) => new RegExp(`◢ reasoner +· +${level}[\\s\\S]*Type your message`);
+
+test("A level chosen after a refused question is shown and sent when Enter repeats it", async (t) => {
+  const f = await reasoning(t);
+  const term = await launch(t, f, []);
+  await term.enter("/thinking high");
+  await term.see(shows("high"));
+  f.behavior.mode = "expired";
+  await term.enter("One");
+  await term.see(/401[\s\S]*Sign in to fixture/);
+  term.send("\r");
+  await term.see(/Hidden input/);
+  await term.enter(f.secret);
+  await term.see(/Press Enter to send[\s\S]*◢ reasoner +· +high[\s\S]*│ › One/);
+  f.behavior.mode = "answer";
+  await chooseEffort(term, "low");
+  await term.see(/◢ reasoner +· +low[\s\S]*│ › One/);
+  term.send("\r");
+  await term.see(/Plain reply[\s\S]*◢ reasoner +· +low[\s\S]*Type your message/);
+  await term.close();
+  assert.deepEqual(f.sent(), [
+    ["reasoner", "high"],
+    ["reasoner", "low"],
+  ]);
+});
+
+for (const [name, args] of [
+  ["saved", []],
+  ["under --model", ["--model", "fixture/reasoner"]],
+] as const)
+  test(`A level chosen after a failure is used by /resume, by turn ID and after a restart (${name})`, async (t) => {
+    const f = await reasoning(t, args.length ? "limited" : "reasoner");
+    const term = await launch(t, f, [...args]);
+    await term.enter("/thinking high");
+    await term.see(shows("high"));
+    await fail(f, term, "One");
+    const second = await fail(f, term, "Two");
+    await fail(f, term, "Three");
+    await term.enter("/thinking low");
+    await term.see(shows("low"));
+    await term.enter("/resume");
+    await term.see(/Plain reply[\s\S]*◢ reasoner +· +low[\s\S]*Type your message/);
+    await term.enter(`/resume turn ${second}`);
+    await term.see(/Plain reply[\s\S]*Plain reply[\s\S]*◢ reasoner +· +low[\s\S]*Type your message/);
+    await term.close();
+    const next = await launch(t, f, ["-c"]);
+    await next.see(/Plain reply[\s\S]*◢ reasoner +· +low[\s\S]*Type your message/);
+    await next.enter("/resume");
+    await next.see(/Plain reply[\s\S]*Plain reply[\s\S]*Plain reply[\s\S]*Type your message/);
+    await next.close();
+    assert.deepEqual(f.sent(), Array(3).fill(["reasoner", "low"]));
+  });
+
+test("Without a new choice a pending question shows and keeps its own level across a restart", async (t) => {
+  const f = await reasoning(t);
+  const term = await launch(t, f, []);
+  await term.enter("/thinking low");
+  await term.see(shows("low"));
+  await term.enter("Zero");
+  await term.see(/Plain reply[\s\S]*Type your message/);
+  await term.enter("/thinking high");
+  await term.see(shows("high"));
+  await fail(f, term, "One");
+  await fail(f, term, "Two");
+  await term.close();
+  // Another chat changes the saved level meanwhile.
+  await writeFile(f.config, (await readFile(f.config, "utf8")).replace("effort: high", "effort: low"));
+  const next = await launch(t, f, ["-c"]);
+  await next.see(shows("high"));
+  const started = Promise.withResolvers<void>();
+  f.behavior.onStart = started.resolve;
+  f.behavior.mode = "stall";
+  await next.enter("/resume");
+  await started.promise;
+  await next.see(/Thinking[\s\S]*Queue a message/);
+  assert.match(await next.see(/Queue a message/), /◢ reasoner +· +high/);
+  next.send("\x1b");
+  await next.see(/Cancelled[\s\S]*◢ reasoner +· +high[\s\S]*Type your message/);
+  f.behavior.mode = "answer";
+  await next.enter("New question");
+  await next.see(/Plain reply[\s\S]*Plain reply[\s\S]*◢ reasoner +· +high[\s\S]*Type your message/);
+  await next.close();
+  assert.deepEqual(f.sent(), Array(2).fill(["reasoner", "high"]));
+});
+
+test("The level of a failed first question under --model is shown and sent after a restart", async (t) => {
+  const f = await reasoning(t, "limited");
+  const term = await launch(t, f, ["--model", "fixture/reasoner"]);
+  await term.enter("/thinking low");
+  await term.see(shows("low"));
+  await fail(f, term, "One");
+  await term.close();
+  const next = await launch(t, f, ["-c"]);
+  await next.see(shows("low"));
+  await next.enter("/resume");
+  await next.see(/Plain reply[\s\S]*◢ reasoner +· +low[\s\S]*Type your message/);
+  await next.close();
+  assert.deepEqual(f.sent(), [["reasoner", "low"]]);
+});
+
+test("/ask, /compose and /verify send the shown level, and a saved draft records it", async (t) => {
+  const f = await reasoning(t);
+  f.behavior.answer = "Uses intervals [1]";
+  const term = await launch(t, f, [], 80, 40);
+  await term.enter("/thinking high");
+  await term.see(shows("high"));
+  await term.enter("/ask retrieval");
+  await term.see(/Uses intervals[\s\S]*◢ reasoner +· +high/);
+  await term.enter("/home");
+  await term.see(/Ataraxia[\s\S]*Type your message/);
+  await term.enter("/verify retrieval");
+  await term.see(/Uses intervals[\s\S]*◢ reasoner +· +high/);
+  await term.enter("/compose retrieval");
+  await term.see(/Uses intervals[\s\S]*\/save to preview/);
+  await term.enter("/save");
+  await term.see(/effort high/);
+  term.send("\x1b");
+  await term.see(/Not saved/);
+  await term.enter("/model fixture/limited");
+  await term.see(/◢ limited +· +low/);
+  await term.enter("/ask retrieval");
+  await term.see(/Uses intervals[\s\S]*◢ limited +· +low/);
+  await term.close();
+  assert.deepEqual(f.sent(), [
+    ["reasoner", "high"],
+    ["reasoner", "high"],
+    ["reasoner", "high"],
+    ["limited", "low"],
+  ]);
+});
+
+test("Keys typed while a level is chosen or saved are kept, and Enter waits for the new level", async (t) => {
+  const f = await reasoning(t);
+  const { exclusive } = await import("../src/safety.ts");
+  const term = await launch(t, f, []);
+  await term.see(shows("medium"));
+  // The picker is still loading when its first keys arrive.
+  term.send("\x1b[Z");
+  term.send("high");
+  await term.see(/→ high/);
+  await exclusive(f.config, async () => {
+    term.send("\r\x1b[200~One\x1b[201~");
+    await term.see(/^(?![\s\S]*Reasoning effort)/);
+    term.send("\r");
+    term.send("\x1b[200~next draft\x1b[201~");
+    await wait(75);
+    assert.equal(f.requests.length, 0);
+  });
+  await term.see(/Plain reply[\s\S]*◢ reasoner +· +high[\s\S]*│ › next draft/);
+  term.send("\x03");
+  await term.close();
+  assert.deepEqual(f.sent(), [["reasoner", "high"]]);
+  assert.match(await readFile(f.config, "utf8"), /^effort: high$/m);
 });

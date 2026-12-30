@@ -116,6 +116,36 @@ export function pendingTurn(chat: Chat, id?: string) {
   return pending;
 }
 
+// The level that a question still waiting for an answer keeps when it is sent again.
+export function pendingEffort(chat: Chat, model: string | undefined) {
+  const pending = defaultPending(chat);
+  return pending?.model === model ? pending?.thinking : undefined;
+}
+
+function recordAttempt(sm: SessionManager, chat: Chat, { query: _, at: __, ...attempt }: PendingTurn) {
+  sm.appendCustomEntry("ata-attempt", attempt);
+  chat.leaf = sm.getLeafId();
+}
+
+const changedElsewhere = "This session changed in another terminal. Reopen it with /sessions.";
+
+// A level chosen after questions failed replaces theirs, also after a restart.
+export async function setPendingEffort(ws: Workspace, chat: Chat, thinking: Effort) {
+  const rows = activePending(chat).filter((row) => row.model === ws.config.model);
+  for (const row of rows) row.thinking = thinking;
+  const { file } = chat;
+  if (!rows.length || !file) return;
+  await exclusive(
+    `${file}.run`,
+    async () => {
+      const sm = SessionManager.open(file, dir(ws));
+      if (sm.getLeafId() !== chat.leaf) throw new UserError(changedElsewhere);
+      for (const row of rows) recordAttempt(sm, chat, row);
+    },
+    false,
+  );
+}
+
 export async function sessions(ws: Workspace, signal: AbortSignal) {
   if (!(await statIfPresent(dir(ws)))) return [];
   const rows = await SessionManager.list(await realpath(ws.state), dir(ws), undefined, signal);
@@ -241,29 +271,12 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
     signal.throwIfAborted();
     let row = retry;
     const record = () => {
-      if (!sm || !row) return;
-      const { id, attempt, thinking, binding, denied, failureCode, cancelled } = row;
-      sm.appendCustomEntry("ata-attempt", {
-        id,
-        model: row.model,
-        attempt,
-        thinking,
-        binding,
-        denied,
-        refused: row.refused,
-        recovery: row.recovery,
-        supersedes: row.supersedes,
-        failureCode,
-        cancelled,
-        revision,
-      });
-      chat.leaf = sm.getLeafId();
+      if (sm && row) recordAttempt(sm, chat, row);
     };
     if (sm) {
       if (retry && (!chat.unanswered?.includes(retry) || (!replacement && retry.attempt !== 1)))
         throw new UserError("This turn already resumed. Reopen it with /sessions.");
-      if (chat.file && sm.getLeafId() !== chat.leaf)
-        throw new UserError("This session changed in another terminal. Reopen it with /sessions.");
+      if (chat.file && sm.getLeafId() !== chat.leaf) throw new UserError(changedElsewhere);
       if (!chat.file) {
         await sm.persistHeaderNow();
         sm.appendSessionInfo(query.replace(/\s+/g, " ").slice(0, 96));
@@ -337,7 +350,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         },
         thinking:
           retry && !replacement
-            ? retry.thinking
+            ? (retry.thinking ?? hooks.thinking)
             : (hooks.thinking ?? (same ? previous?.thinking : undefined)),
         admission: {
           resume: !!retry,
