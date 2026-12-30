@@ -204,6 +204,9 @@ function prepare(version: string) {
   const date = new Date().toISOString().slice(0, 10);
   const body = render(fragments.map(({ notes }) => notes));
   const changelog = fold(readFileSync("CHANGELOG.md", "utf8"), version, date, body);
+  // Ctrl-C also stops the running npm. Staying alive lets the catch below restore the files.
+  const stay = () => {};
+  process.on("SIGINT", stay);
   try {
     writeFileSync("CHANGELOG.md", changelog);
     for (const { path } of fragments) rmSync(path);
@@ -212,6 +215,8 @@ function prepare(version: string) {
   } catch (error) {
     run("git", "restore", ...files);
     throw error;
+  } finally {
+    process.off("SIGINT", stay);
   }
   run("git", "commit", "-m", `Release Ataraxia ${version}`, "--", ...files);
   run("git", "tag", "-a", `v${version}`, "-m", `Ataraxia ${version}`);
@@ -255,7 +260,8 @@ async function release(version: string) {
           );
           return 2;
         case "absent":
-          return leftover(tag, remote.main, true);
+          // Another commit reaching main during verify is what usually rejects the push.
+          return leftover(tag, after?.main ?? remote.main, true);
         case "taken":
           console.error(`${tag} is taken: origin has ${after?.tags.get(version)}, not ${commit}.`);
           return 1;

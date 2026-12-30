@@ -4,13 +4,14 @@ Ataraxia (`ata`) is a conversational research agent for local Markdown folders.
 
 ## Commands
 
-- `npm run verify` is the whole gate: lint, type check, build and tests.
+- Run `npm ci --ignore-scripts` first in a fresh clone.
+- `npm run verify` is the whole code gate: lint, type check, build and tests. CI also checks change notes and audits dependencies.
 - `npm run format` fixes style.
 - Tests live in `tests/*.test.ts` and run with `npm test`.
 
 ## Changes
 
-- Add one note in `changelog.d/<short-name>.md` for every change users will notice. Never edit `CHANGELOG.md`; the release script writes it.
+- Add one note in `changelog.d/<short-name>.md` for every change users will notice. Never edit `CHANGELOG.md` or delete a pending note; the release script does both.
 - Write commit subjects as one plain sentence, with no `feat:` or `fix:` prefix.
 - Open pull requests against `main`.
 - Keep the four Senpi packages (`@code-yeongyu/senpi`, `@earendil-works/pi-ai`, `@earendil-works/pi-tui`, `@earendil-works/pi-pty`) on one version; bump them together.

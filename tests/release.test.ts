@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { test } from "node:test";
+import { type TestContext, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import semver from "semver";
 import { parse } from "yaml";
@@ -108,33 +108,70 @@ test("only a successful newest main push passes the release gate", () => {
   release.checkCI([{ ...green, databaseId: 3 }, red]);
 });
 
-test("a red main stops the release command before it changes anything", (t) => {
+/** A repository with one change note and its own origin. `npm run verify` runs the given shell line. */
+function scratch(t: TestContext, conclusion: string, verify = "exit 0") {
   const root = mkdtempSync(join(tmpdir(), "ata-release-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, "repo");
   const bin = join(root, "bin");
   const env = {
     ...process.env,
     GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_AUTHOR_NAME: "t",
+    GIT_AUTHOR_EMAIL: "t@example.org",
+    GIT_COMMITTER_NAME: "t",
+    GIT_COMMITTER_EMAIL: "t@example.org",
     // npm test sets a relative cache folder, which would show up as a change in this repository.
     NODE_DISABLE_COMPILE_CACHE: "1",
     PATH: `${bin}${delimiter}${process.env.PATH}`,
   };
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, env, encoding: "utf8" });
-  const red = [{ databaseId: 1, status: "completed", conclusion: "failure", url: "run/1" }];
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: "pipe" }).trim();
+  const list = JSON.stringify([{ databaseId: 1, status: "completed", conclusion, url: "run/1" }]);
+  mkdirSync(join(cwd, "changelog.d"), { recursive: true });
   mkdirSync(bin);
-  writeFileSync(join(bin, "gh"), `#!/bin/sh\necho '${JSON.stringify(red)}'\n`, { mode: 0o755 });
+  writeFileSync(join(bin, "gh"), `#!/bin/sh\necho '${list}'\n`, { mode: 0o755 });
+  writeFileSync(join(bin, "npm"), `#!/bin/sh\n[ "$1" = run ] || exit 0\n${verify}\n`, { mode: 0o755 });
+  for (const file of ["package.json", "npm-shrinkwrap.json"]) writeFileSync(join(cwd, file), "{}\n");
+  writeFileSync(join(cwd, "CHANGELOG.md"), "# Changelog\n");
+  writeFileSync(join(cwd, "changelog.d/note.md"), "### Fixed\n\n- One\n");
+  git("init", "-q", "--bare", "-b", "main", join(root, "origin"));
   git("init", "-q", "-b", "main");
+  git("remote", "add", "origin", join(root, "origin"));
   git("add", ".");
-  git("-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "Work");
-  git("remote", "add", "origin", ".");
+  git("commit", "-qm", "Work");
+  git("push", "-q", "origin", "main");
   const script = fileURLToPath(new URL("../scripts/release.ts", import.meta.url));
-  const { status, stderr } = spawnSync(process.execPath, [script, "1.2.3"], {
-    cwd: root,
-    env,
-    encoding: "utf8",
-  });
+  const cut = () => spawnSync(process.execPath, [script, "1.2.3"], { cwd, env, encoding: "utf8" });
+  return { git, cut };
+}
+
+test("a red main stops the release command before it changes anything", (t) => {
+  const { git, cut } = scratch(t, "failure");
+  const { status, stderr } = cut();
   assert.equal(status, 1);
   assert.match(stderr, /Main CI: failure\. run\/1/);
+  assert.equal(git("status", "--porcelain") + git("tag", "-l"), "");
+});
+
+test("Ctrl-C while verifying leaves the repository ready for the same command", (t) => {
+  const { git, cut } = scratch(t, "success", "kill -INT $PPID; exit 130");
+  assert.equal(cut().status, 1);
+  assert.equal(git("status", "--porcelain") + git("tag", "-l"), "");
+});
+
+test("the printed recovery reaches origin's main when it moved while verifying", (t) => {
+  const { git, cut } = scratch(
+    t,
+    "success",
+    'git push -q origin "$(git commit-tree "HEAD^{tree}" -p HEAD -m Other):refs/heads/main"',
+  );
+  const { status, stderr } = cut();
+  assert.equal(status, 1);
+  assert.match(stderr, /Nothing is public/);
+  for (const line of stderr.split("\n").filter((text) => text.startsWith("git ")))
+    git(...line.split(" ").slice(1));
+  assert.equal(git("rev-parse", "HEAD"), git("ls-remote", "origin", "refs/heads/main").slice(0, 40));
   assert.equal(git("status", "--porcelain") + git("tag", "-l"), "");
 });
 
