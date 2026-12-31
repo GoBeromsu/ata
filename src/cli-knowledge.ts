@@ -139,7 +139,13 @@ const confirmable = (command: Command, what: string) =>
         "apply this change; without it only a preview is shown",
       ),
     )
-    .option("--expect <digest>", `${what} from the preview, required with --confirm`);
+    .option(
+      "--expect <digest>",
+      cliLabel(
+        `미리보기의 ${what === "revision" ? "버전" : what.includes("absent") ? "현재 노트 다이제스트(노트가 없으면 absent)" : "현재 노트 다이제스트"} · --confirm에 필요`,
+        `${what} from the preview, required with --confirm`,
+      ),
+    );
 export const withGit = (command: Command) =>
   command
     .option(

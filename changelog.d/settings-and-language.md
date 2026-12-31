@@ -1,3 +1,3 @@
 ### Added
 
-- Open `/settings`, `/status` or `/version` to see options and storage paths. Change the terminal theme or use `/language ko` and `/language en` to remember your language. `/help` starts with keyboard shortcuts. Leaving restores the terminal and shows how to return.
+- `/settings`, `/status` and `/version` show options and storage paths. Set a theme or remember a language with `/language`. `/help` starts with keyboard shortcuts. When a conversation is open, leaving prints a command to reopen that exact chat in its folder and project.

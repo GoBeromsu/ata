@@ -168,8 +168,16 @@ export async function configText(home: string) {
   return (await optionalText(join(home, "config.yaml"))) ?? (await defaultFile("config.yaml"));
 }
 
-async function settings(options: Location) {
+async function profileRoot(options: Location) {
   const home = homePath(options);
+  if (await statIfPresent(home)) return realpath(home);
+  const parent = dirname(home);
+  return (await statIfPresent(parent))
+    ? resolve(await realpath(parent), home.slice(parent.length + 1))
+    : home;
+}
+async function settings(options: Location) {
+  const home = await profileRoot(options);
   const config = parseConfig(await configText(home));
   if (options.model) {
     if (!modelName.safeParse(options.model).success)
@@ -250,7 +258,7 @@ export async function updateSetting(
 }
 
 export async function initialize(options: Location & { vault: string }) {
-  const home = homePath(options);
+  const home = await profileRoot(options);
   const vault = await directory(resolve(options.vault));
   const root = await realpath(home).catch(() => home);
   if (vault === root || vault.startsWith(root + sep) || root.startsWith(vault + sep))

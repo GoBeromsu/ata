@@ -1,7 +1,14 @@
+import { setImmediate } from "node:timers/promises";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { Chat } from "../chat.ts";
 import type { Workspace } from "../config.ts";
-import { type Conversation, conversations, editConversation, type Listings } from "../conversations.ts";
+import {
+  type Conversation,
+  conversations,
+  conversationText,
+  editConversation,
+  type Listings,
+} from "../conversations.ts";
 import { UserError } from "../safety.ts";
 import type { Select } from "./choose.ts";
 import { clipped, type Translate } from "./design.ts";
@@ -14,7 +21,6 @@ type View = {
   readonly choose: Select;
   readonly t: Translate;
   readonly deleted: () => void;
-  readonly queued: boolean;
 };
 function age(date: Date, compact: boolean, t: Translate) {
   const now = new Date();
@@ -49,10 +55,40 @@ export async function manage(
 ) {
   const { ws, current, choose, t } = view;
   let initial = view.initial;
+  const loaded = new Map<string, string>();
   for (;;) {
     const rows = await conversations(ws, signal, initial);
     initial = undefined;
     if (!rows.length) throw new UserError(t("저장된 대화가 없습니다.", "No conversations yet."));
+    const choices = rows.map((row) => choice(row, view));
+    const load = async (child: AbortSignal, progress: () => void) => {
+      // Yield to the first paint. Keep each subsequent batch interruptible.
+      for (const [i, row] of rows.entries()) {
+        if (i % 16 === 0) {
+          await setImmediate();
+          if (i) progress();
+        }
+        if (child.aborted) return;
+        const key = `${row.id}:${row.leaf}`;
+        let body = loaded.get(key);
+        if (body === undefined) {
+          try {
+            body = await conversationText(ws, row, child);
+          } catch (error) {
+            if (child.aborted) return;
+            if (
+              error instanceof UserError ||
+              (error instanceof Error && "code" in error && error.code === "ENOENT")
+            )
+              continue;
+            throw error;
+          }
+          loaded.set(key, body);
+        }
+        const item = choices[i];
+        if (item) item.body = `${row.title.toLowerCase()}\n${body}`;
+      }
+    };
     const value = action
       ? `${action.cmd}:${current.id}`
       : (
@@ -60,10 +96,11 @@ export async function manage(
             {
               title: t("대화 이어가기", "Resume session"),
               conversations: true,
-              choices: rows.map((row) => choice(row, view)),
+              choices,
+              load,
               hint: t(
-                "^R 이름 변경 · ^D/Del 삭제 · Enter · Esc 취소",
-                "^R Rename · ^D/Del Delete · Enter · Esc cancel",
+                "^R 이름 변경 · Del 삭제 · Enter · ^D/Esc 닫기",
+                "^R Rename · Del Delete · Enter · ^D/Esc cancel",
               ),
             },
             signal,
@@ -81,6 +118,7 @@ export async function manage(
           await choose(
             {
               title: t("대화 이름 변경", "Rename conversation"),
+              nestedChat: true,
               filter: row.title,
               visibleInput: true,
               hint: t("Enter 저장 · Esc 취소", "Enter save · Esc cancel"),
@@ -88,21 +126,24 @@ export async function manage(
             signal,
           )
         ).value;
+      if (!title) {
+        if (action) return { message: "" };
+        continue;
+      }
       const name = await editConversation(ws, row, { action: "rename", title, current });
       if (action) return { message: t(`이름 변경: ${name}`, `Renamed: ${name}`) };
     }
     if (op === "delete") {
-      if (current.file === row.path && view.queued)
-        throw new UserError(t("먼저 대기열을 비우세요.", "Clear the queue first."));
       if (row.title === "…" || !row.title)
         throw new UserError(t("제목을 확인할 수 없습니다.", "Cannot verify the title."));
       const response = await choose(
         {
           title: t(
-            `"${row.title}" 대화를 삭제할까요? 다시 되돌릴 수 없습니다. 입력 기록과 저장한 노트는 남습니다.`,
-            `Delete "${row.title}"? Cannot be undone. Prompt history and saved notes stay.`,
+            `"${row.title}" 대화를 삭제할까요? 초안과 대기 메시지도 삭제하며 되돌릴 수 없습니다. 입력 기록과 저장한 노트는 남습니다.`,
+            `Delete "${row.title}"? Drafts and waiting messages will also be deleted. Cannot be undone. Prompt history and saved notes stay.`,
           ),
           fixed: true,
+          nestedChat: true,
           choices: [
             { value: "keep", label: t("유지", "Keep") },
             { value: "delete", label: t("삭제", "Delete") },

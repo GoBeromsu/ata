@@ -1,3 +1,3 @@
 ### Added
 
-- Search conversations by message or title with Ctrl+R. Rename with Ctrl+R in the list or `/rename`, and confirm permanent removal with Ctrl+D in the list or `/delete`. Saved notes and prompt history stay.
+- Ctrl+R shows conversation titles first and searches messages as they load. Rename with Ctrl+R in the list or `/rename`. Delete or `/delete` asks before permanently removing the chat, summaries, saved drafts and waiting messages. Prompt history and saved notes stay. Ctrl+D or Esc closes one list layer.

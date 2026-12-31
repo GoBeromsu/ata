@@ -60,7 +60,7 @@ import type { Access } from "../permissions.ts";
 import { capturePolicy } from "../policy.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "../profile.ts";
 import { PassingError, type Retry, reason, ScopeChanged } from "../reply-flow.ts";
-import { exclusive, explain, RejectedQuestion, redact, statIfPresent, UserError } from "../safety.ts";
+import { explain, RejectedQuestion, redact, statIfPresent, UserError } from "../safety.ts";
 import { accessRevision, allowed } from "../scope.ts";
 import type { Effort, efforts } from "../senpi.ts";
 import { failureText, verified } from "../summary.ts";
@@ -248,6 +248,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
   const catalog = commands(t);
   const paste = pasteGuard();
   const deliberate = draftEnter(Date.now);
+  let closedByCtrlD = Number.NEGATIVE_INFINITY;
+  let loadingChats = false;
   const privateHistory = new Map<string, string[]>();
   let history = prompts(scope, privateHistory);
   let exitWarning = "";
@@ -321,6 +323,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   }
   type Room = {
     chat: Chat;
+    savedText?: string;
     background?: Chat["turns"];
     parent?: Pick<Chat, "binding" | "id">;
     sideRefusals?: Map<string, Recovery>;
@@ -1018,7 +1021,23 @@ export async function terminal(options: Options, signal: AbortSignal) {
         if (!ui.suspend()) message = t("일시 중단을 지원하지 않습니다.", "Suspend unavailable.");
         return refresh();
       }
-      if (!panel?.conversations && matchesKey(data, Key.ctrl("d"))) return leave();
+      if (matchesKey(data, Key.ctrl("d"))) {
+        const now = performance.now();
+        if (repeat || (!panel?.conversations && !panel?.nestedChat && now - closedByCtrlD < 500)) {
+          closedByCtrlD = now;
+          return;
+        }
+        if (!panel && loadingChats) {
+          closedByCtrlD = now;
+          busy?.abort();
+          return;
+        }
+        if (!panel?.conversations && !panel?.nestedChat) return leave();
+        closedByCtrlD = now;
+        panel.handleInput("\x1b");
+        return refresh();
+      }
+      closedByCtrlD = Number.NEGATIVE_INFINITY;
       if (!panel && blockedLogin.has(room.editor)) {
         if (isEscape || interrupt || enter) blockedLogin.delete(room.editor);
         message = privateInput();
@@ -1064,6 +1083,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
         return;
       }
       if (panel) {
+        if (panel.nestedChat && isEscape) {
+          panel.handleInput(data);
+          return refresh();
+        }
         if (reviewing && paged(data)) return;
         if (isEscape || interrupt) {
           busy?.abort();
@@ -1307,7 +1330,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const carried = thread.editor.getExpandedText() || thread.cleared;
     for (const queued of thread.queue.messages) history.remember(queued);
     if (thread.queue.size && !thread.editor.getText()) editor.setText(thread.queue.restore(""));
-    thread = { chat, editor, queue: new Outbox(saved?.queued) };
+    thread = { chat, editor, savedText: saved?.text, queue: new Outbox(saved?.queued) };
     thread.queue.revision = saved?.revision;
     closeSide();
     if (editor.getText() && (saved || chat.pending)) editor.setText("");
@@ -1440,7 +1463,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       );
     })().catch((error) => {
       if (until.aborted || exiting) return;
-      message = `${t("밖에서 바뀐 노트를 지켜보지 못합니다. /audit 로 점검하세요.", "Unable to watch for outside edits. Use /audit.")} · ${explain(error)}`;
+      message = `${t("밖에서 바뀐 노트를 지켜보지 못합니다. /audit 로 점검하세요.", "Unable to watch for outside edits. Use /audit.")} · ${localized(explain(error), t)}`;
       refresh();
     });
     watching = { stop, done };
@@ -1817,7 +1840,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
           ? t("중단했습니다.", "Stopped")
           : timeout
             ? t("제한 시간에 도달했습니다.", "Time limit reached")
-            : explain(error);
+            : localized(explain(error), t);
         if (error instanceof PassingError) {
           const cause =
             reason(error.cause, t) + (error.cause === "timeout" ? ` (${error.elapsed}s)` : "");
@@ -2095,8 +2118,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
         width: device.columns,
         choose,
         t,
-        deleted: () => reset(),
-        queued: !!thread.queue.size,
+        deleted: () => {
+          thread.queue = new Outbox();
+          if (thread.savedText === thread.editor.getExpandedText()) thread.editor.setText("");
+          reset();
+        },
       },
       s,
       action,
@@ -2129,15 +2155,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     reasoning = await effortsOf(scope.config.model, s);
     if (previousProvider !== scope.config.model?.split("/")[0]) signedOut = false;
     await displayAccount(s);
-    if (chat.file)
-      await exclusive(
-        `${chat.file}.run`,
-        () => {
-          opened.open(scope, chat);
-          return restoreDraft(chat);
-        },
-        false,
-      );
+    opened.open(scope, chat);
+    await restoreDraft(chat);
     if (scope.config.model === chat.model)
       thinking = nextEffort(chat, chat.model, undefined, waitingQuestion(chat, chat.model));
     if (!scope.config.model)
@@ -2635,9 +2654,14 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const body = list.map((row) => `- \x60${row.id}\x60  ${row.text}`).join("\n");
       return navigate({
         title: t("기억 검토", "Review memory"),
-        text: [await profileText(ws, "MEMORY.md"), `## ${t("검토 대기", "Pending")}`, body || "—"].join(
-          "\n\n",
-        ),
+        text: [
+          (await profileText(ws, "MEMORY.md")).replace(
+            /^# Approved memory$/m,
+            t("# 승인한 기억", "# Approved memory"),
+          ),
+          `## ${t("검토 대기", "Pending")}`,
+          body || "—",
+        ].join("\n\n"),
         notes: ["/approve <id>  ·  /reject <id>  ·  /undo"],
       });
     }
@@ -2723,6 +2747,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       history.remember(text, !text.trim().startsWith("/"));
     message = "";
     busy = new AbortController();
+    loadingChats = restore === true || /^\/(?:sessions?|resume|rename|delete)$/i.test(text.trim());
     const loadingPicker =
       /^\/login\b/i.test(text.trim()) ||
       /^\/(?:settings|language|rename|delete|thinking|model|sessions?|resume|project|prompts)$/i.test(
@@ -2810,6 +2835,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       .finally(() => {
         clearInterval(timer);
         pendingQuestion = "";
+        loadingChats = false;
         busy = undefined;
         current = undefined;
         const keys = early;
@@ -2928,7 +2954,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       history.finish(),
     ]);
     opened.close();
-    if (startedScreen) titleBar.leave(thread.chat);
+    if (startedScreen) titleBar.leave(thread.chat, scope, projectName());
     if (!stored)
       process.stderr.write(t("입력 기록을 저장하지 못했습니다.\n", "Prompt history not saved.\n"));
     if (!saved || privateHistory.size)

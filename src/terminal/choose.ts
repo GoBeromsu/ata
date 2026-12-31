@@ -23,6 +23,8 @@ type Question = {
   fixed?: boolean;
   accounts?: boolean;
   conversations?: boolean;
+  nestedChat?: boolean;
+  load?: (signal: AbortSignal, progress: () => void) => Promise<void>;
   visibleInput?: boolean;
   providers?: readonly string[];
   loginAction?: boolean;
@@ -30,6 +32,7 @@ type Question = {
 export type Select = (q: Question, signal: AbortSignal) => Promise<{ value: string; save: boolean }>;
 export type Panel = {
   readonly conversations?: boolean;
+  readonly nestedChat?: boolean;
   render(w: number, p: Colors, rows: number): string[];
   handleInput(data: string): void;
 };
@@ -46,6 +49,8 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
       fixed,
       accounts,
       conversations,
+      nestedChat,
+      load,
       visibleInput,
       providers,
       loginAction,
@@ -73,15 +78,14 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
     let current = 8;
     let filtered = choices;
     let previousQuery = "";
-    function update() {
+    let loading = !!load;
+    function update(progress = false) {
       if (!choices) return;
       const query = input.getValue().trim().normalize().toLowerCase();
+      const selected = progress ? list?.getSelectedItem()?.value : undefined;
       const results = conversations
-        ? (filtered && query.startsWith(previousQuery) ? filtered : choices).filter(
-            (c) =>
-              c.label.toLowerCase().includes(query) ||
-              c.body?.includes(query) ||
-              c.value.startsWith(query),
+        ? (!progress && filtered && query.startsWith(previousQuery) ? filtered : choices).filter((c) =>
+            c.body?.includes(query),
           )
         : fuzzyFilter(choices, input.getValue(), (c) => `${c.label} ${c.description ?? ""} ${c.value}`);
       if (conversations) {
@@ -92,6 +96,10 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
         minPrimaryColumnWidth: 12,
         maxPrimaryColumnWidth: 60,
       });
+      if (selected) {
+        const index = results.findIndex((c) => c.value === selected);
+        if (index >= 0) list.setSelectedIndex(index);
+      }
     }
     // Keys can arrive before the first render.
     update();
@@ -100,8 +108,9 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
       if (value.trim()) finish({ value, save: false });
     };
     input.onEscape = cancel;
-    mount({
+    const panel: Panel = {
       conversations,
+      nestedChat,
       render(w, p, rows) {
         const height = Math.max(1, Math.min(8, rows - 9));
         if (height !== current) {
@@ -122,7 +131,8 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
           ...wrapTextWithAnsi(p.ink.bold(redact(title)), w),
           ...(fixed ? [] : input.render(w)),
           "",
-          ...(choices && !list?.getSelectedItem()
+          ...(loading ? [p.quiet(t("대화 본문 불러오는 중…", "Loading messages…"))] : []),
+          ...(choices && !list?.getSelectedItem() && !loading
             ? [p.quiet(t("일치하는 항목이 없습니다.", "No matches"))]
             : (list?.render(w) ?? [])),
           "",
@@ -132,7 +142,8 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
         ];
       },
       handleInput(data) {
-        if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) return cancel();
+        if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c")))
+          return nestedChat ? finish({ value: "", save: false }) : cancel();
         if ((providers || loginAction) && data.startsWith("\x1b[200~")) {
           discarded = true;
           return;
@@ -141,9 +152,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
         if (list && choices) {
           if (
             (accounts || conversations) &&
-            (matchesKey(data, Key.delete) ||
-              (conversations && matchesKey(data, Key.ctrl("d"))) ||
-              matchesKey(data, Key.ctrl("r")))
+            (matchesKey(data, Key.delete) || matchesKey(data, Key.ctrl("r")))
           ) {
             const item = list.getSelectedItem();
             if (item && item.value === shown && item.value !== "add")
@@ -173,10 +182,31 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
         }
         update();
       },
-    });
+    };
+    mount(panel);
+    const work = new AbortController();
+    if (load) {
+      const child = AbortSignal.any([signal, work.signal]);
+      const progress = () => {
+        if (!child.aborted) {
+          update(true);
+          mount(panel);
+        }
+      };
+      void load(child, progress).then(
+        () => {
+          loading = false;
+          progress();
+        },
+        (error) => {
+          if (!child.aborted) reject(error);
+        },
+      );
+    }
     try {
       return await promise;
     } finally {
+      work.abort();
       signal.removeEventListener("abort", cancel);
       input.dispose();
       mount(undefined);

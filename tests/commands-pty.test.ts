@@ -2789,7 +2789,9 @@ test("Git commits a note only after the push risk is accepted for named paths", 
   const term = await launch(t, f, ["--lang", "ko"]);
   await term.see(ready);
   await term.enter("/edit Work/Note.md --allow-body --git Work | second\n");
-  const warning = await term.see(/never push[\s\S]*backup/);
+  const warning = await term.see(
+    /푸시하지 않습니다[\s\S]*backup[\s\S]*다른 도구가\s+나중에 푸시할 수 있습니다/,
+  );
   assert.doesNotMatch(warning, /example\.invalid|적용할까요/);
   await term.enter("/edit Work/Note.md --allow-body --git-push-risk | second\n");
   await term.see(said("--git 뒤에 허용할 볼트 경로를 적으세요"));

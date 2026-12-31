@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access, realpath } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import { basename } from "node:path";
 import { addAbortSignal } from "node:stream";
 import chalk from "chalk";
@@ -18,7 +18,7 @@ import {
   skillCommands,
   withGit,
 } from "./cli-knowledge.ts";
-import { cliLabel, selectLanguage } from "./cli-label.ts";
+import { cliLabel, cliMessage, selectLanguage, writeHelp } from "./cli-label.ts";
 import { failure, openKnowledge, openSearch, searchMode, searchModes, withSkills } from "./commands.ts";
 import {
   conversationOnly,
@@ -33,7 +33,7 @@ import {
 import { koreanError } from "./error-language.ts";
 import type { Grants } from "./mcp.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "./profile.ts";
-import { explain, readBounded, redact, statIfPresent, UserError } from "./safety.ts";
+import { explain, readBounded, redact, UserError } from "./safety.ts";
 import type { Usage } from "./senpi.ts";
 import type { Answer } from "./tasks.ts";
 import { buildIndex, citation, type Evidence, MAX_NOTE, passage, readNote } from "./vault.ts";
@@ -49,7 +49,10 @@ if (
   args.includes("--help") ||
   args.includes("-h") ||
   args[0] === "help" ||
-  (!args.length && !process.stdin.isTTY)
+  ((!process.stdin.isTTY || !process.stdout.isTTY) &&
+    !args.includes("-p") &&
+    !args.includes("--print") &&
+    !args.includes("--json"))
 ) {
   try {
     await selectLanguage({ home: helpFlag("--home"), lang: helpFlag("--lang") });
@@ -85,7 +88,7 @@ const command = new Command()
     cliLabel("프로필 및 작업 폴더 (ATA_HOME)", "profile and task directory (ATA_HOME)"),
   )
   .option(
-    "--vault <dir>",
+    "-C, --vault <dir>",
     cliLabel(
       "이번 명령에 사용할 Markdown 폴더 (ATA_VAULT)",
       "Markdown folder for this command (ATA_VAULT)",
@@ -119,7 +122,7 @@ const command = new Command()
   )
   .showSuggestionAfterError(false)
   .exitOverride()
-  .configureOutput({ writeErr: () => {} });
+  .configureOutput({ writeOut: writeHelp, writeErr: () => {} });
 command.options.find(({ short }) => short === "-V")?.hideHelp();
 type Flags = Location & {
   json?: boolean;
@@ -220,7 +223,7 @@ function answer({ job, summary, items, notices, claims }: Answer) {
     [
       summary ? `${summary}\n` : "",
       evidence(items),
-      ...notices.map((s) => chalk.yellow(s)),
+      ...notices.map((s) => chalk.yellow(cliMessage(s))),
       usage(job.usage),
       chalk.dim(`${job.mode} · ${job.id} · ${job.status}`),
     ].filter(Boolean),
@@ -285,7 +288,11 @@ command
     };
     print(
       info,
-      Object.entries(info).map(([key, value]) => chalk.cyan(key.padEnd(12)) + redact(String(value))),
+      Object.entries(info).map(
+        ([key, value]) =>
+          chalk.cyan(key.padEnd(12)) +
+          (value === "local excerpts" ? cliLabel("로컬 발췌", value) : redact(String(value))),
+      ),
     );
   });
 
@@ -474,8 +481,7 @@ command
   .option("-n, --limit <n>", cliLabel("표시 개수, 최대 100개", "entries, up to 100"))
   .action(async (opts: { limit?: string }) => {
     const { conversations } = await import("./conversations.ts");
-    const home = homePath(flags());
-    const options = { ...flags(), home: (await statIfPresent(home)) ? await realpath(home) : home };
+    const options = flags();
     const scope = (await resolveWorkspace(options, process.cwd())) ?? (await conversationOnly(options));
     const { ws } = await limited(scope, true);
     const rows = (await conversations(ws, signal))
@@ -735,7 +741,10 @@ command
       throw new UserError("Use ata memory --help to see available actions.");
     const content =
       action === "undo" ? await revise(ws, "MEMORY.md") : await profileText(ws, "MEMORY.md");
-    print({ content }, redact(content));
+    print(
+      { content },
+      redact(content).replace(/^# Approved memory$/m, cliLabel("# 승인한 기억", "# Approved memory")),
+    );
   });
 
 command
@@ -795,9 +804,12 @@ command
     const modes = (["enable", "disable", "check", "status"] as const).filter((k) => opts[k]);
     if (modes.length > 1) throw new UserError("Choose one update option.");
     const result = await update(homePath(flags()), modes[0] ?? "install", signal, (v) => {
-      if (!flags().json) process.stderr.write(`Installing Ataraxia ${v} with npm…\n`);
+      if (!flags().json)
+        process.stderr.write(
+          cliLabel(`npm으로 Ataraxia ${v} 설치 중…\n`, `Installing Ataraxia ${v} with npm…\n`),
+        );
     });
-    print(result, result.message);
+    print(result, cliMessage(result.message));
   });
 
 async function openTerminal(folder?: string) {
@@ -811,10 +823,12 @@ async function openTerminal(folder?: string) {
     const { automaticUpdate } = await import("./update.ts");
     try {
       const message = await automaticUpdate(homePath(flags()), signal);
-      if (message) return print({ message }, message);
+      if (message) return print({ message }, cliMessage(message));
     } catch (error) {
       if (signal.aborted) throw error;
-      process.stderr.write(`Update skipped · ${explain(error)}\n`);
+      process.stderr.write(
+        `${cliLabel("업데이트 건너뜀", "Update skipped")} · ${cliMessage(explain(error))}\n`,
+      );
     }
   }
   const { terminal } = await import("./terminal/app.ts");
@@ -937,6 +951,7 @@ try {
   await accountView.run({ print: (text) => process.stderr.write(text) }, () => command.parseAsync());
 } catch (error) {
   if (!(error instanceof CommanderError && !error.exitCode)) {
+    if (error instanceof CommanderError) await selectLanguage({ home: flags().home });
     const result =
       error instanceof CommanderError
         ? { error: "Invalid arguments. Run ata --help for usage." }

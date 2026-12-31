@@ -563,12 +563,151 @@ const messages = new Map<string, string>([
     "Invalid arguments. Run ata --help for usage.",
     "인수가 올바르지 않습니다. ata --help로 사용법을 확인하세요.",
   ],
-  ["Invalid appearance.json.", "appearance.json이 올바르지 않습니다."],
+  [
+    "Enter an Aside request without credentials (up to 4000 characters).",
+    "인증 정보를 빼고 4000자 이내로 Aside에 요청하세요.",
+  ],
+  [
+    "Use a message without credentials, up to 16,000 characters.",
+    "인증 정보 없이 16,000자 이내로 입력하세요.",
+  ],
+  ["Use a short preference without credentials.", "인증 정보 없이 선호 사항을 짧게 입력하세요."],
+  [
+    "Enter a question without credentials (up to 4000 characters).",
+    "인증 정보를 빼고 4000자 이내의 질문을 입력하세요.",
+  ],
+  [
+    "Choose another model with /model before sending the draft.",
+    "초안을 보내기 전에 /model에서 다른 모델을 선택하세요.",
+  ],
+  [
+    "Automatic updates enabled for normal terminal launches.",
+    "터미널 시작 시 자동 업데이트를 켰습니다.",
+  ],
+  ["Automatic updates disabled.", "자동 업데이트를 껐습니다."],
+  [
+    "Source excerpts only. Choose a model with ata model for synthesis.",
+    "원문 발췌만 표시합니다. 답변을 종합하려면 ata model로 모델을 선택하세요.",
+  ],
+  [
+    "No matching evidence. Try a shorter query or another source.",
+    "일치하는 근거가 없습니다. 검색어를 줄이거나 다른 출처를 사용하세요.",
+  ],
+  [
+    "Index limit reached. Narrow the vault to search the remaining files.",
+    "색인 한도에 도달했습니다. 나머지 파일을 검색하려면 보관함 범위를 줄이세요.",
+  ],
+  [
+    "Access still denied. Sign in with another account.",
+    "접근이 계속 거절됩니다. 다른 계정으로 로그인하세요.",
+  ],
 ]);
+const patterns: readonly [RegExp, string][] = [
+  [/^Use a JSON object for (.+)\.$/, "$1에 JSON 객체를 지정하세요."],
+  [/^Choose a number from 1 to (\d+)\.$/, "1에서 $1 사이의 숫자를 선택하세요."],
+  [/^Invalid grant(.*)\.$/, "올바르지 않은 권한 설정입니다$1."],
+  [
+    /^Invalid project (.+?)\. Use short visible values without credentials\.$/,
+    "프로젝트 $1 설정 오류입니다. 인증 정보 없이 짧고 읽을 수 있는 값을 입력하세요.",
+  ],
+  [/^Choose a passage of up to (\d+) characters\.$/, "$1자 이하의 구절을 선택하세요."],
+  [
+    /^Source returned HTTP (\d+).*$/,
+    "출처에서 HTTP $1을 반환했습니다. 공개 URL을 확인하거나 나중에 다시 시도하세요.",
+  ],
+  [/^Local embedding request failed (\(HTTP \d+\))\.$/, "로컬 임베딩 요청에 실패했습니다 $1."],
+  [/^Skill not found: (.+)$/, "스킬을 찾을 수 없습니다: $1"],
+  [
+    /^Skill (.+) must be your own regular file.*$/,
+    "스킬 $1은 본인 소유이며 다른 사람이 수정할 수 없는 일반 파일이어야 합니다.",
+  ],
+  [/^Skill (.+) is empty\.$/, "스킬 $1이 비어 있습니다."],
+  [/^Choose up to (\d+) skills\.$/, "스킬을 최대 $1개 선택하세요."],
+  [
+    /^Skill (.+) is not approved in its current form.*$/,
+    "스킬 $1의 현재 내용은 승인되지 않았습니다. 먼저 검토하세요.",
+  ],
+  [
+    /^Cancelled\. Retry explicitly with ata resume (.+)\.$/,
+    "중단했습니다. ata resume $1 명령으로 다시 시도하세요.",
+  ],
+  [
+    /^Time limit reached\. Retry explicitly with ata resume (.+)\.$/,
+    "시간이 초과됐습니다. ata resume $1 명령으로 다시 시도하세요.",
+  ],
+  [
+    /^Resume requires the original model (.+?)\. Select it.*$/,
+    "원래 모델 $1을 직접 선택하거나 로컬에서 새 질문을 시작하세요.",
+  ],
+  [/^Unable to check GitHub Releases (\(HTTP \d+\))\.$/, "GitHub 릴리스를 확인할 수 없습니다 $1."],
+  [/^Unexpected (.+) version\.$/, "예상하지 못한 $1 버전입니다."],
+  [
+    /^Could not verify an updated (.+?) installation\..*then run `(.+)`\..*$/,
+    "$1 설치를 확인하지 못했습니다. ata --version과 ataraxia --version을 확인하고 설치 경로 권한을 수정한 뒤 `$2`를 실행하세요. 권한 상승을 시도하지 않았습니다.",
+  ],
+  [/^Automatic updates on · (.+)$/, "자동 업데이트 켜짐 · $1"],
+  [/^Automatic updates off · (.+)$/, "자동 업데이트 꺼짐 · $1"],
+  [/^Ataraxia (.+) available\. Run ata update\.$/, "Ataraxia $1 사용 가능 · ata update로 설치하세요."],
+  [/^Ataraxia (.+) is current\.$/, "Ataraxia $1은 최신 버전입니다."],
+  [
+    /^Updated Ataraxia (.+)\. Run ata to open the new version\.$/,
+    "Ataraxia $1 업데이트 완료. ata로 새 버전을 여세요.",
+  ],
+  [
+    /^(\d+) unreadable or oversized notes skipped\.$/,
+    "읽을 수 없거나 너무 큰 노트 $1개를 건너뛰었습니다.",
+  ],
+  [
+    /^(\d+) style examples changed since approval and were not used\.$/,
+    "승인 후 변경된 문체 예문 $1개를 제외했습니다.",
+  ],
+  [/^(\d+) pinned notes could not be read\.$/, "고정 노트 $1개를 읽지 못했습니다."],
+  [
+    /^(\d+) quotations or links do not match the evidence exactly\.$/,
+    "인용 또는 링크 $1개가 근거와 일치하지 않습니다.",
+  ],
+  [
+    /^ata would commit this note and never push\. This repository has remotes (.+), and another tool.*$/,
+    "ata는 커밋만 하고 푸시하지 않습니다. 원격 저장소 $1에 다른 도구가 나중에 푸시할 수 있습니다. Git 사용 전 이 위험에 명시적으로 동의하세요.",
+  ],
+  [
+    /^ata would commit this note and never push\. No remote was found, and another tool.*$/,
+    "ata는 커밋만 하고 푸시하지 않습니다. 현재 원격 저장소가 없어도 나중에 다른 도구가 푸시할 수 있습니다. Git 사용 전 이 위험에 명시적으로 동의하세요.",
+  ],
+];
+function providerReason(message: string) {
+  const match = /^No complete response from (\S+)\. (.+)$/.exec(message);
+  if (!match) return;
+  const [, provider, detail = ""] = match;
+  const retry = detail.match(/Try again in (\d+)s \(([^)]+)\)\.$/);
+  const suffix = retry ? ` ${retry[1]}초 후 (${retry[2]}) 다시 시도하세요.` : "";
+  const reasons: readonly [RegExp, string][] = [
+    [
+      /^This model is unavailable/,
+      "이 계정에서는 이 모델을 쓸 수 없습니다. /model에서 다른 모델을 선택하고 초안을 다시 보내세요.",
+    ],
+    [/^Rate limit/, "요청 한도 초과(429). 기다리거나 사용 한도를 확인하세요."],
+    [/^Time limit/, "시간을 초과했습니다. 요청을 줄여 다시 시도하세요."],
+    [
+      /^Service unavailable/,
+      `서비스 오류 ${detail.match(/\(\d+\)/)?.[0] ?? ""}. 나중에 다시 시도하세요.`,
+    ],
+    [/^Network error/, "네트워크 오류입니다. 연결을 확인하고 다시 시도하세요."],
+    [
+      /^(Refresh refused|Access denied)/,
+      `인증 거절(401). ata login ${provider} 또는 /login으로 다시 로그인하세요.`,
+    ],
+    [/^Check provider/, "서비스 상태와 모델 설정을 확인하세요."],
+  ];
+  return `${provider}에서 응답을 완료하지 못했습니다. ${reasons.find(([pattern]) => pattern.test(detail))?.[1] ?? "다시 시도하세요."}${suffix}`;
+}
 export function koreanError(message: string) {
   const fixed = messages.get(message);
   if (fixed) return fixed;
   if (message.startsWith("Invalid config.yaml •"))
     return `${message.split(" (v1)")[0]?.replace("Invalid config.yaml", "config.yaml 설정 오류")} (v1). defaults/config.yaml 예시를 확인하세요.`;
+  const reason = providerReason(message);
+  if (reason) return reason;
+  for (const [pattern, ko] of patterns) if (pattern.test(message)) return message.replace(pattern, ko);
   return message;
 }

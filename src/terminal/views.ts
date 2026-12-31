@@ -115,10 +115,25 @@ export function commands(t: Translate): SlashCommand[] {
     ["quit", "", "종료", "Exit Ataraxia"],
     ["exit", "", "종료", "Exit Ataraxia"],
   ] as const;
+  const hints: Record<string, string> = {
+    question: "질문",
+    query: "검색어",
+    "topic or URL": "주제 또는 URL",
+    "number or path": "번호 또는 경로",
+    request: "요청",
+    claim: "주장",
+    "title | text": "제목 | 원문",
+    note: "노트",
+    "number or ID": "번호 또는 ID",
+    words: "검색어",
+    preference: "선호 사항",
+    id: "ID",
+    folder: "폴더",
+  };
   return catalog.map(([name, hint, ko, en]) => ({
     name,
     description: t(ko, en),
-    argumentHint: hint || undefined,
+    argumentHint: hint ? t(hints[hint] ?? hint, hint) : undefined,
     requiresArguments: !!hint,
   }));
 }
@@ -223,6 +238,10 @@ function sections(t: Translate) {
     ]),
     ...(other.length ? ["", `## ${t("그 밖에", "Other")}`, ...other.map(line)] : []),
     "",
+    t(
+      "대화 목록은 제목부터 표시합니다. 본문을 불러오는 중에도 검색하세요. Delete는 초안·대기 메시지·요약까지 영구 삭제합니다. 기본값은 유지이며 Esc 또는 Ctrl+D로 한 단계 닫습니다. 입력 기록과 저장한 노트는 남습니다. 종료 시 열린 대화가 있으면 다시 열 명령이 표시됩니다.",
+      "Search while messages load. Delete permanently removes the chat, drafts, waiting messages and summaries after confirmation. Keep is selected first. Esc or Ctrl+D closes one layer. Prompt history and saved notes stay. On exit, paste the printed command to reopen the active chat.",
+    ),
     `## ${t("저장 계정", "Saved accounts")}`,
     t(
       "/accounts 에서 ✓는 사용 중인 계정입니다. Enter 선택, Ctrl+R 이름 저장, Del 로그아웃, Esc 취소. 이름은 로그아웃할 때 지워집니다. /logout 은 다른 Senpi 프로그램에도 적용되므로 기본값은 유지입니다.",
@@ -296,10 +315,10 @@ export function help(t: Translate): Page {
         ["Ctrl+F", t("대화에서 찾기", "find in chat")],
         ["Ctrl+L / Shift+Tab", t("모델 / 추론 강도", "model / effort")],
         ["Ctrl+R", t("대화 목록 · 목록에서 이름 변경", "chats · rename in list")],
-        ["Ctrl+D / Delete", t("목록에서 삭제 확인", "confirm deletion in list")],
+        ["Delete", t("목록에서 삭제 확인", "confirm deletion in list")],
         ["Ctrl+T", t("별도 대화", "side chat")],
         ["Ctrl+O", t("상세 정보", "details")],
-        ["Ctrl+D", t("초안 저장 후 종료", "save draft and quit")],
+        ["Ctrl+D", t("목록 닫기 / 입력 중 저장 후 종료", "close list / save draft and quit")],
       ].map(([key, label]) => `${key}  ·  ${label}`),
       "",
       t(
@@ -865,7 +884,6 @@ const korean: [RegExp, string][] = [
   [/^Semantic search sends/, "의미 검색은 노트 내용을 임베딩 서버로 보냅니다. --local 없이 실행하세요."],
   [/^Choose a search mode/, "검색 방식은 lexical, semantic, graph, hybrid 중 하나입니다."],
   [/^Conversation open in another/, "다른 터미널에서 이 대화를 닫은 뒤 다시 시도하세요."],
-  [/^Open this conversation and review/, "이 대화를 열고 저장한 초안을 먼저 확인하세요."],
   [/^Conversation changed/, "대화가 바뀌었습니다. /sessions에서 다시 여세요."],
   [/^Unsafe conversation/, "안전한 대화 경로인지 확인할 수 없습니다."],
   [/^Enter a title without/, "인증 정보를 제외한 제목을 입력하세요."],

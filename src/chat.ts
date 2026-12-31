@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { SessionManager } from "@code-yeongyu/senpi";
+import { parseSessionEntries, SessionManager } from "@code-yeongyu/senpi";
 import {
   AdmissionFailure,
   type AdmissionFailureCode,
@@ -15,6 +16,7 @@ import {
 } from "./auth.ts";
 import type { Workspace } from "./config.ts";
 import { authorized, currentScope, type Omissions, type Origin, selectHistory } from "./context.ts";
+import { sessions } from "./conversation-list.ts";
 import {
   answerQuestion,
   type Cause,
@@ -23,15 +25,7 @@ import {
   type RetryHooks,
   ScopeChanged,
 } from "./reply-flow.ts";
-import {
-  clean,
-  directory,
-  exclusive,
-  RejectedQuestion,
-  redact,
-  statIfPresent,
-  UserError,
-} from "./safety.ts";
+import { clean, directory, exclusive, RejectedQuestion, redact, UserError } from "./safety.ts";
 import { accessRevision } from "./scope.ts";
 import { type Effort, type Exchange, type Execution, replyText, runtime, type Usage } from "./senpi.ts";
 import {
@@ -201,6 +195,25 @@ function recordAttempt(
 
 const changedElsewhere = "This session changed in another terminal. Reopen it with /sessions.";
 
+// Under .run, accept only a contiguous chain of title entries. Even one
+// additional attempt, binding, message or summary requires an explicit reopen.
+async function followRenames(sm: SessionManager, chat: Chat) {
+  if (sm.getLeafId() === chat.leaf) return;
+  const entries = await sm.getEntries();
+  let parent = chat.leaf;
+  let title = chat.title;
+  const index = entries.findIndex((entry) => entry.id === parent);
+  if (index < 0 || chat.id !== sm.getSessionId()) throw new UserError(changedElsewhere);
+  for (const entry of entries.slice(index + 1)) {
+    if (entry.type !== "session_info" || entry.parentId !== parent || !entry.name)
+      throw new UserError(changedElsewhere);
+    parent = entry.id;
+    title = entry.name;
+  }
+  if (parent !== sm.getLeafId()) throw new UserError(changedElsewhere);
+  chat.leaf = parent;
+  chat.title = title;
+}
 // Never put hidden content on Chat: views, /copy and side chats all use
 // its public turns. Recheck those private rows when access is restored.
 const hidden = new WeakMap<Chat, Map<number, Turn>>();
@@ -274,7 +287,7 @@ export async function compactChat(ws: Workspace, chat: Chat, signal: AbortSignal
     async () => {
       check();
       const sm = SessionManager.open(file, dir(ws));
-      if (sm.getLeafId() !== chat.leaf) throw new UserError(changedElsewhere);
+      await followRenames(sm, chat);
       if (chat.model?.split("/")[0] !== provider)
         throw new UserError("Start /new before sending a conversation to another provider.");
       const base = await runtime(signal);
@@ -321,7 +334,7 @@ export async function setPendingEffort(ws: Workspace, chat: Chat, thinking: Effo
     `${file}.run`,
     async () => {
       const sm = SessionManager.open(file, dir(ws));
-      if (sm.getLeafId() !== chat.leaf) throw new UserError(changedElsewhere);
+      await followRenames(sm, chat);
       for (const row of rows) {
         recordAttempt(sm, chat, { ...row, thinking });
         row.thinking = thinking;
@@ -331,12 +344,7 @@ export async function setPendingEffort(ws: Workspace, chat: Chat, thinking: Effo
   );
 }
 
-export async function sessions(ws: Workspace, signal: AbortSignal) {
-  if (!(await statIfPresent(dir(ws)))) return [];
-  const rows = await SessionManager.list(await realpath(ws.state), dir(ws), undefined, signal);
-  signal.throwIfAborted();
-  return rows.filter((row) => row.name).sort((a, b) => +b.modified - +a.modified);
-}
+export { sessions };
 
 export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal): Promise<Chat> {
   const rows = (await sessions(ws, signal)).filter((row) => row.id.startsWith(id));
@@ -350,13 +358,22 @@ export async function readConversation(
   signal: AbortSignal,
 ): Promise<Chat> {
   const file = row.path;
-  const sm = SessionManager.open(file, dir(ws));
+  // Opening a writer for browsing creates a .lock and may rewrite the file.
+  await using reader = await open(
+    file,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  const info = await reader.stat();
+  if (!info.isFile() || info.nlink !== 1) throw new UserError(changedElsewhere);
+  const entries = parseSessionEntries(await reader.readFile({ encoding: "utf8", signal }));
+  const header = entries[0];
+  if (header?.type !== "session" || header.id !== row.id || header.cwd !== ws.state)
+    throw new UserError(changedElsewhere);
   const unanswered: PendingTurn[] = [];
-  if (sm.getSessionId() !== row.id) throw new UserError(changedElsewhere);
   const chat: Chat = { turns: [], file, id: row.id, title: row.name, unanswered };
   let details: Details = { sources: [] };
   let saved: unknown;
-  for (const entry of await sm.getEntries()) {
+  for (const entry of entries) {
     signal.throwIfAborted();
     if (entry.type === "custom" && entry.customType === "ata-summary") saved = entry.data;
     if (entry.type === "custom" && entry.customType === "ata-summary-delay")
@@ -435,7 +452,7 @@ export async function readConversation(
       details = { sources: [] };
     }
   }
-  chat.leaf = sm.getLeafId();
+  chat.leaf = entries.at(-1)?.id;
   refreshHistory(ws, chat);
   if (saved) {
     chat.summary = verified(ws, chat.turns, saved);
@@ -513,7 +530,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
     if (sm) {
       if (retry && !chat.unanswered?.includes(retry))
         throw new UserError("This turn already resumed. Reopen it with /sessions.");
-      if (chat.file && sm.getLeafId() !== chat.leaf) throw new UserError(changedElsewhere);
+      if (chat.file) await followRenames(sm, chat);
       if (!chat.file) {
         await sm.persistHeaderNow();
         chat.title = query.replace(/\s+/g, " ").slice(0, 96);

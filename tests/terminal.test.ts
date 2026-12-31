@@ -243,7 +243,7 @@ test("Delete conversation keeps by default and removes only the selected file", 
   term.send("discard");
   await term.see(/discard\s+[\s\S]*→ discard me/);
   const before = await homeSnapshot(f.root);
-  term.send("\x04");
+  term.send("\x1b[3~");
   await term.see(/Delete "discard me"\?[\s\S]*→ Keep/);
   term.send("\r\r\r");
   await term.see(/Resume session[\s\S]*discard me/);
@@ -342,7 +342,7 @@ test("Shell receives a continuation hint without the editor or an email in the t
   f.behavior.answer = "sample answer";
   const term = await launch(t, f, chatFlags);
   await term.see(/Type your message/);
-  await term.enter("sensitive@example.test hello");
+  await term.enter("sensitive@example.test other＠example.test hello");
   await term.see(/sample answer/);
   await term.close();
   const bytes = term.bytes();
@@ -351,14 +351,16 @@ test("Shell receives a continuation hint without the editor or an email in the t
     .slice(1)
     .map((value) => value.split("\x07")[0]);
   assert.match(titles.join("\n"), /ata - .*hello/);
-  assert.doesNotMatch(titles.join("\n"), /@/);
+  assert.doesNotMatch(titles.join("\n"), /[@＠]/);
   assert.ok(bytes.includes("\x1b[23;2t"));
   const shell = bytes.slice(bytes.lastIndexOf("\x1b[?1049l"));
-  assert.match(shell, /Continue: ata -c · Choose: ata -r/);
+  const [saved] = await (await import("../src/chat.ts")).sessions(f.ws, AbortSignal.timeout(5000));
+  assert.ok(saved);
+  assert.ok(shell.includes(`ata -r ${saved.id} --home ${f.ws.home} --vault ${f.ws.vault} --no-project`));
   assert.doesNotMatch(shell, /│ ›|sample answer|@|╭|╰|Type your message|New line:|─{4}/);
 });
 for (const risk of ["directory link", "saved draft"] as const)
-  test(`Deletion refuses a ${risk} and preserves every file`, async (t) => {
+  test(`Deletion checks a ${risk} that appears during confirmation`, async (t) => {
     const f = await provider(t);
     f.behavior.answer = "unchanged";
     const { converse } = await import("../src/chat.ts");
@@ -368,8 +370,8 @@ for (const risk of ["directory link", "saved draft"] as const)
     assert.ok(seed.sessionId);
     const term = await launch(t, f, [...chatFlags, "-r"]);
     await term.see(/→ candidate/);
-    term.send("\x04");
-    await term.see(/Delete "candidate"\?[\s\S]*→ Keep/);
+    term.send("\x1b[3~");
+    await term.see(/Delete "candidate"\?[\s\S]*Drafts and waiting messages[\s\S]*→ Keep/);
     if (risk === "directory link") {
       const original = join(f.ws.state, "conversations");
       const outside = join(f.root, "outside");
@@ -385,10 +387,207 @@ for (const risk of ["directory link", "saved draft"] as const)
     term.send("\x1b[B");
     await term.see(/→ Delete/);
     term.send("\r");
-    await term.see(risk === "directory link" ? /Unsafe conversation path/ : /review its saved draft/);
+    if (risk === "directory link") await term.see(/Unsafe conversation path/);
+    else {
+      await term.see(/Conversation deleted/);
+      const files = [...before.keys()].filter(
+        (path) =>
+          path.endsWith(`_${seed.sessionId}.jsonl`) ||
+          (path.includes("/composer/") && path.endsWith(".json")),
+      );
+      assert.equal(files.length, 2);
+      for (const file of files) before.delete(file);
+    }
     assert.deepEqual(await homeSnapshot(f.root), before);
     await term.close();
   });
+test("Manage: linked profile works for sending and listing", async (t) => {
+  const f = await provider(t);
+  const link = join(f.root, "linkhome");
+  await symlink(f.ws.home, link, "dir");
+  f.behavior.answer = "linked answer";
+  const term = await launch(t, { ...f, env: { ...f.env, ATA_HOME: link } }, chatFlags);
+  await term.enter("new q via link");
+  const text = await term.see(/linked answer|Unsafe conversation path/);
+  assert.match(text, /linked answer/);
+  term.send("\x12");
+  await term.see(/→ new q via link/);
+  term.send("\x1b");
+  await term.see(/Type your message/);
+  await term.close();
+});
+for (const busy of [true, false])
+  test(`Manage: read an existing chat ${busy ? "while locked" : "in a read-only folder"}`, async (t) => {
+    const f = await provider(t);
+    f.behavior.answer = "readable reply";
+    const { converse, sessions } = await import("../src/chat.ts");
+    const signal = AbortSignal.timeout(12000);
+    await converse(f.ws, { turns: [] }, "view only", { signal });
+    const [row] = await sessions(f.ws, signal);
+    assert.ok(row);
+    const dir = join(f.ws.state, "conversations");
+    if (busy) await mkdir(`${row.path}.run.lock`);
+    else {
+      await chmod(dir, 0o500);
+      f.cleanup.defer(() => chmod(dir, 0o700));
+    }
+    const term = await launch(t, f, [...chatFlags, "-c"]);
+    const screen = await term.see(/readable reply|Permission denied|item is busy/);
+    assert.match(screen, /readable reply/);
+    await term.close();
+  });
+test("Manage: shell names the older chat and never recommends a nonexistent one", async (t) => {
+  const f = await provider(t);
+  const { converse } = await import("../src/chat.ts");
+  f.behavior.answer = "old reply";
+  const signal = AbortSignal.timeout(12000);
+  const older = await converse(f.ws, { turns: [] }, "older chat", { signal });
+  assert.ok(older.sessionId);
+  await converse(f.ws, { turns: [] }, "newest chat", { signal });
+  const term = await launch(t, f, [...chatFlags, "-r", older.sessionId]);
+  await term.see(/old reply/);
+  await term.close();
+  assert.ok(term.bytes().includes(`-r ${older.sessionId}`));
+  const empty = await launch(t, f, chatFlags);
+  await empty.see(/Type your message/);
+  await empty.close();
+  assert.doesNotMatch(
+    empty.bytes().slice(empty.bytes().lastIndexOf("\x1b[?1049l")),
+    /Continue:|ata -[cr]/,
+  );
+});
+for (const mode of ["forbidden", "unsupported", "length"])
+  test(`Manage: Korean failure ${mode}`, async (t) => {
+    const f = await provider(t);
+    f.behavior.mode = mode;
+    const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "ko"], 120);
+    await term.enter("합성 질문");
+    const screen = await term.see(
+      /No complete response|answer was truncated|서비스 상태|다른 모델|답변이 잘렸/,
+    );
+    assert.doesNotMatch(screen, /No complete response|answer was truncated/);
+    await term.close();
+  });
+test("Manage: restored queue is covered by deletion and not carried to the next chat", async (t) => {
+  const f = await provider(t);
+  const { converse } = await import("../src/chat.ts");
+  const { saveDraft } = await import("../src/terminal/drafts.ts");
+  const c: import("../src/chat.ts").Chat = { turns: [] };
+  await converse(f.ws, c, "queued chat", { signal: AbortSignal.timeout(10000) });
+  assert.ok(c.file && c.id);
+  assert.ok(await saveDraft(f.ws, c.id, { text: "", queued: ["waiting-77"] }));
+  const term = await launch(t, f, [...chatFlags, "-c"]);
+  await term.see(/waiting-77/);
+  const expected = await homeSnapshot(f.root);
+  await term.enter("/delete");
+  const prompt = await term.see(/Clear the queue first|→ Keep/);
+  assert.match(prompt, /waiting messages/);
+  term.send("\x1b[B");
+  await term.see(/→ Delete/);
+  term.send("\r");
+  assert.doesNotMatch(await term.see(/Conversation deleted/), /waiting-77/);
+  expected.delete(c.file);
+  for (const p of expected.keys()) if (p.startsWith(`${c.file}.open-`)) expected.delete(p);
+  assert.deepEqual(await homeSnapshot(f.root), expected);
+  await term.close();
+  assert.equal(f.requests.length, 1);
+});
+test("Manage: Ctrl+D closes each picker layer without quitting, filter ignores decoration", async (t) => {
+  const f = await provider(t);
+  const { converse } = await import("../src/chat.ts");
+  await converse(f.ws, { turns: [] }, "candidate", { signal: AbortSignal.timeout(10000) });
+  const term = await launch(t, f, [...chatFlags, "-r"]);
+  await term.see(/→ candidate/);
+  const before = await homeSnapshot(f.root);
+  term.send("turn");
+  await term.see(/No matches/);
+  term.send("\x15");
+  await term.see(/→ candidate/);
+  term.send("\x1b[3~");
+  await term.see(/→ Keep/);
+  term.send("\x04");
+  await term.see(/Resume session/);
+  term.send("\x12");
+  await term.see(/Rename conversation/);
+  term.send("\x04");
+  await term.see(/Resume session/);
+  term.send("\x04");
+  await term.see(/Type your message/);
+  term.send("\x04".repeat(12));
+  term.send("retained");
+  await term.see(/│ › retained/);
+  assert.deepEqual(await homeSnapshot(f.root), before);
+  await term.close();
+});
+test("Manage: theme reopens in light and draft carries explicit send instruction", async (t) => {
+  const f = await fixture(t);
+  await writeFile(join(f.ws.home, "appearance.json"), JSON.stringify({ theme: "light" }));
+  const first = await launch(t, f, []);
+  await first.see(/Type your message/);
+  first.send("saved words");
+  await first.see(/│ › saved words/);
+  await first.close();
+  const term = await launch(t, f, []);
+  await term.see(/Press Enter to send[\s\S]*│ › saved words/);
+  assert.ok(term.bytes().includes("38;2;163;33;66m╭"));
+  assert.ok(term.bytes().includes("48;2;242;227;230m"));
+  await term.close();
+});
+test("Manage: project, -C and renamed conversation reopen with the displayed command", async (t) => {
+  const f = await provider(t);
+  const { createProject } = await import("../src/commands.ts");
+  await mkdir(join(f.ws.vault, "Work"));
+  await createProject(f.ws, "alpha", ["Work"]);
+  const term = await launch(t, f, [...chatFlags, "-C", f.ws.vault, "--project", "alpha"]);
+  f.behavior.answer = "scoped response";
+  await term.enter("scoped question");
+  await term.see(/scoped response/);
+  await term.enter("/rename scoped-title");
+  await term.see(/Renamed: scoped-title/);
+  await term.close();
+  const cmd = term
+    .bytes()
+    .split("\x1b[?1049l")
+    .at(-1)
+    ?.match(/ata -r [^\r\n]+/)?.[0];
+  assert.ok(cmd);
+  assert.ok(cmd.endsWith(`--vault ${f.ws.vault} --project alpha`));
+  const next = await launch(t, f, cmd.split(" ").slice(1));
+  await next.see(/scoped response/);
+  assert.ok(next.bytes().includes("ata - scoped-title"));
+  await next.close();
+  assert.equal(f.requests.length, 1);
+});
+test("Manage: title first, progress and a pending content query meet without another key", async (t) => {
+  const f = await provider(t);
+  const { converse } = await import("../src/chat.ts");
+  const { randomUUID } = await import("node:crypto");
+  const signal = AbortSignal.timeout(10000);
+  f.behavior.answer = "uniqueneedle";
+  const chat: import("../src/chat.ts").Chat = { turns: [] };
+  await converse(f.ws, chat, "earliest", { signal });
+  assert.ok(chat.file && chat.id);
+  const data = await readFile(chat.file, "utf8");
+  for (let i = 0; i < 300; i++) {
+    const id = randomUUID();
+    await writeFile(
+      join(f.ws.state, "conversations", `2026-12-31T12-00-00-000Z_${id}.jsonl`),
+      data
+        .replaceAll(chat.id, id)
+        .replaceAll("earliest", `recent ${i}`)
+        .replaceAll("uniqueneedle", "other answer"),
+      { mode: 0o600 },
+    );
+  }
+  const term = await launch(t, f, chatFlags);
+  await term.see(/Type your message/);
+  term.send("\x12uniqueneedle");
+  await term.see(/uniqueneedle[\s\S]*Loading messages/);
+  await term.see(/uniqueneedle[\s\S]*→ earliest/);
+  term.send("\r");
+  await term.see(/earliest[\s\S]*uniqueneedle[\s\S]*Type your message/);
+  await term.close();
+});
 const chatFlags = ["--model", "fixture/fixture", "--lang", "en"];
 test("Long transcript highlights every normalized match across soft and hard wraps", () => {
   const rows = ["  한글 Nee", "  dle and", "  한글", "  needle"];
