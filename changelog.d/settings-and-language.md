@@ -4,4 +4,4 @@
 
 ### Fixed
 
-- Korean diagnostics cover missing and changed sources during `/save`, account checks and model limits.
+- Korean diagnostics cover missing and changed sources during `/save`, account checks, model limits, result notices and template warnings.

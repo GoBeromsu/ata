@@ -139,8 +139,15 @@ async function forget(cache: string, file: string) {
   await unlink(cache);
 }
 type Target = { path: string; id: string; inode: number };
-// Empty intent files are project-scoped. A retry only runs after the
-// transcript is gone, and never trusts a path supplied by a command.
+// Persist identities, never executable paths. A retry intersects the confirmed
+// set with files that are still eligible under today's ownership checks.
+function identity(path: string) {
+  const info = lstatSync(path);
+  if (!info.isFile() || info.nlink !== 1) throw unsafe();
+  return hash(
+    JSON.stringify([basename(path), info.dev, info.ino, info.birthtimeMs, info.mtimeMs, info.size]),
+  );
+}
 function intent(ws: Workspace, path: string, digest: string) {
   return `${path}.cleanup-${currentScope(ws).project}-${digest}`;
 }
@@ -158,16 +165,22 @@ async function caches(folder: string) {
 }
 async function cleanUp(ws: Workspace, path: string, digest: string) {
   const marker = intent(ws, path, digest);
-  if (markerFile(marker) === undefined || (await statIfPresent(path))) throw unsafe();
+  if (await statIfPresent(path)) return false;
+  const info = await lstat(marker);
+  if (!info.isFile() || info.nlink !== 1) throw unsafe();
+  // Older empty markers give no authority over a draft that exists now.
+  if (!info.size) return false;
+  const confirmed = new Set((await readBounded(marker, 1024 * 1024)).toString("utf8").split("\n"));
+  const listed = (file: string) => confirmed.has(identity(file));
   const left = [];
   try {
-    for (const file of await drafts(ws, digest)) await unlink(file);
+    for (const file of await drafts(ws, digest)) if (listed(file)) await unlink(file);
   } catch (error) {
     if (!(error instanceof Error)) throw error;
     left.push("draft and queue");
   }
   try {
-    const indexes = await caches(dirname(path));
+    const indexes = (await caches(dirname(path))).filter(listed);
     if (left.length && indexes.length) left.push("index");
     else for (const file of indexes) await forget(file, path);
   } catch (error) {
@@ -175,7 +188,8 @@ async function cleanUp(ws: Workspace, path: string, digest: string) {
     left.push("index");
   }
   try {
-    for (const file of await expired(path)) if (markerFile(file) !== undefined) unlinkSync(file);
+    for (const file of await expired(path))
+      if (listed(file) && markerFile(file) !== undefined) unlinkSync(file);
   } catch (error) {
     if (!(error instanceof Error)) throw error;
     left.push("open marker");
@@ -183,7 +197,7 @@ async function cleanUp(ws: Workspace, path: string, digest: string) {
   if (!left.length) {
     try {
       await unlink(marker);
-      return;
+      return true;
     } catch (error) {
       if (!(error instanceof Error)) throw error;
       left.push("cleanup marker");
@@ -205,12 +219,12 @@ export async function retryDeletion(ws: Workspace, only?: Target) {
       digest = parts[3];
     if (only && (only.path !== path || hash(only.id) !== digest)) continue;
     if (await statIfPresent(path)) continue;
-    await exclusive(
+    const completed = await exclusive(
       `${path}.run`,
       () => exclusive(join(ws.state, "composer"), () => cleanUp(ws, path, digest)),
       false,
     );
-    count++;
+    if (completed) count++;
   }
   return count;
 }
@@ -218,11 +232,15 @@ export async function removeConversation(ws: Workspace, row: Target) {
   const digest = hash(row.id);
   const marker = intent(ws, row.path, digest);
   await exclusive(join(ws.state, "composer"), async () => {
-    await expired(row.path);
-    await drafts(ws, digest);
-    await caches(dirname(row.path));
+    const confirmed = [
+      ...(await expired(row.path)),
+      ...(await drafts(ws, digest)),
+      ...(await caches(dirname(row.path))),
+    ].map(identity);
+    const manifest = ["v1", ...confirmed].join("\n");
+    if (manifest.length > 1024 * 1024) throw unsafe();
     if ((await owned(ws, row.path)) !== row.inode) throw unsafe();
-    if (markerFile(marker) === undefined) writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+    await replaceOwned(marker, manifest);
     try {
       await unlink(row.path);
     } catch (error) {

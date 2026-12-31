@@ -176,13 +176,15 @@ export async function manage(
       if (action) return { message: t(`이름 변경: ${name}`, `Renamed: ${name}`) };
     }
     if (op === "delete") {
-      if (row.title === "…" || !row.title)
+      const hidden = row.title === "…" || !row.title;
+      if (hidden && row.damage !== "lines")
         throw new UserError(t("제목을 확인할 수 없습니다.", "Cannot verify the title."));
+      const title = hidden ? row.id : row.title;
       const response = await choose(
         {
           title: t(
-            `"${row.title}" 대화를 삭제할까요? 초안과 대기 메시지도 삭제하며 되돌릴 수 없습니다. 입력 기록과 저장한 노트는 남습니다.`,
-            `Delete "${row.title}"? Drafts and waiting messages will also be deleted. Cannot be undone. Prompt history and saved notes stay.`,
+            `"${title}" 대화를 삭제할까요? 초안과 대기 메시지도 삭제하며 되돌릴 수 없습니다. 입력 기록과 저장한 노트는 남습니다.`,
+            `Delete "${title}"? Drafts and waiting messages will also be deleted. Cannot be undone. Prompt history and saved notes stay.`,
           ),
           fixed: true,
           nestedChat: true,

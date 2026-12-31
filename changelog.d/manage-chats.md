@@ -4,5 +4,5 @@
 
 ### Fixed
 
-- The open list picks up new and changed conversations. Unreadable lines no longer hide a chat or get cut off when you continue. Empty files and newer formats open read-only.
-- A failed transcript deletion leaves drafts and waiting messages intact. If later cleanup fails, use `/delete retry` in the same project.
+- The open list picks up new and changed conversations. Unreadable lines no longer hide a chat or get cut off when you continue. Empty files and newer formats open read-only. `ata -c` skips empty files. If damage hides the title, confirm deletion by conversation ID.
+- A failed transcript deletion leaves drafts and waiting messages intact. If later cleanup fails, use `/delete retry` in the same project. It only cleans up files identified at deletion, never a later draft.

@@ -165,7 +165,7 @@ function view(answer: Answer, t: Translate): Page {
         ? t("근거를 찾지 못했습니다. 검색어를 조금 줄여 보세요.", s)
         : s.startsWith("Partial topic")
           ? t("일부 단어만 맞는 자료는 제외했습니다.", s)
-          : s,
+          : localized(s, t),
     );
   return {
     title: source?.title ?? job.query,
@@ -2196,7 +2196,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
   }
   async function openSession(s: AbortSignal, which: boolean | string = true) {
     const { sessions, restoreChat } = await import("../chat.ts");
-    const rows = await sessions(scope, s);
+    const listed = await sessions(scope, s);
+    const rows = which === false ? listed.filter((row) => row.damage !== "empty") : listed;
     if (!rows.length || (typeof which === "string" && !rows.some((row) => row.id.startsWith(which)))) {
       if (ws) return previous(ws, s, which);
       message = t("저장된 대화가 없습니다.", "No conversations yet.");

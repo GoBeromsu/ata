@@ -1027,7 +1027,10 @@ export function savedPage(
     title: receipt.created ? title : t("이미 보관한 원문입니다.", "Source already saved"),
     caption: receipt.path,
     text: `${receipt.title}\n\n\x60SHA-256 ${receipt.sha256}\x60`,
-    notes: [`/read ${receipt.path}`, ...(receipt.warnings ?? [])],
+    notes: [
+      `/read ${receipt.path}`,
+      ...(receipt.warnings ?? []).map((warning) => localized(warning, t)),
+    ],
   };
 }
 

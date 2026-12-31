@@ -3,8 +3,40 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { koreanError } from "../src/error-language.ts";
-import { localized } from "../src/terminal/views.ts";
+import { localized, savedPage } from "../src/terminal/views.ts";
 
+test("Result notices and saved note warnings have Korean text at the display boundary", async () => {
+  const ko = (k: string) => k;
+  for (const name of ["tasks.ts", "research.ts", "capture-template.ts"]) {
+    const source = await readFile(join("src", name), "utf8");
+    const calls = [
+      ...source.matchAll(/(?:notices\.push|warnings\.add)\(\s*(["`])([\s\S]*?)\1\s*,?\s*\)/g),
+    ];
+    assert.ok(calls.length, name);
+    for (const call of calls) {
+      const message = (call[2] ?? "")
+        .replace(/\$\{i === 0 [^}]+\}/, "Crossref")
+        .replace(/\$\{[^}]+\}/g, "2");
+      assert.match(localized(message, ko), /[가-힣]/, message);
+      assert.match(koreanError(message), /[가-힣]/, message);
+    }
+  }
+  const warnings = ["Source appended.", "Reflection appended.", "Unsupported placeholder left literal."];
+  const receipt = {
+    created: true,
+    path: "Example.md",
+    title: "Example",
+    sha256: "digest",
+    snapshot: "copy",
+    warnings,
+  };
+  assert.deepEqual(savedPage(receipt, (_, en) => en).notes?.slice(1), warnings);
+  const notes = savedPage(receipt, ko).notes?.slice(1);
+  assert.equal(notes?.length, 3);
+  for (const note of notes ?? []) assert.match(note, /[가-힣]/);
+  for (const provider of ["Wikipedia", "Crossref"])
+    assert.match(localized(`${provider} could not be reached.`, ko), new RegExp(`${provider}.*[가-힣]`));
+});
 // Exercise the actual lookup, not mere proximity to Hangul in source. Unknown
 // expressions fail closed. Runtime-only arguments below are checked at their owner.
 test("All UserError messages have Korean diagnostics, including account and model failures", async () => {

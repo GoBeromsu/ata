@@ -5,6 +5,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { type Chat, converse, restoreChat, withChatScope } from "../src/chat.ts";
+import { retryDeletion } from "../src/conversation-storage.ts";
+import { writer } from "../src/conversation-writer.ts";
 import { conversations, conversationText, editConversation } from "../src/conversations.ts";
 import { saveDraft } from "../src/terminal/drafts.ts";
 import { provider } from "./provider.ts";
@@ -18,6 +20,85 @@ async function tree(root: string) {
   return all;
 }
 
+for (const scenario of [
+  "live transcript",
+  "other project",
+  "later files",
+  "replacement",
+  "legacy marker",
+])
+  test(`Retry fence: ${scenario}`, async (t) => {
+    const f = await provider(t),
+      ws = f.ws,
+      c: Chat = { turns: [] },
+      signal = AbortSignal.timeout(10000);
+    await converse(ws, c, "confirmed", { signal });
+    assert.ok(c.file && c.id);
+    const [row] = await conversations(ws, signal);
+    assert.ok(row);
+    const bytes = await readFile(c.file);
+    assert.ok(await saveDraft(ws, c.id, { text: "confirmed draft", queued: ["confirmed queue"] }));
+    const folder = join(ws.state, "composer");
+    const [name] = await readdir(folder);
+    assert.ok(name);
+    const draft = join(folder, name);
+    const before = await tree(f.root);
+    const original = fs.unlink;
+    const fault = t.mock.method(fs, "unlink", async (path: Parameters<typeof original>[0]) => {
+      if (path === draft) throw new Error("draft locked");
+      return original(path);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(editConversation(ws, row, { action: "delete" }), /draft and queue/);
+    } finally {
+      fault.mock.restore();
+      syncBuiltinESMExports();
+    }
+    before.delete(c.file);
+    const pending = await tree(f.root);
+    const marks = [...pending.keys()].filter((p) => p.startsWith(`${c.file}.cleanup-`));
+    assert.equal(marks.length, 1);
+    const [mark] = marks;
+    assert.ok(mark);
+    before.set(mark, pending.get(mark) ?? "");
+    assert.deepEqual(pending, before);
+    if (scenario === "live transcript") await writeFile(c.file, bytes);
+    const scope =
+      scenario === "other project" ? withChatScope(ws, () => ({ project: "alpha", revision: "1" })) : ws;
+    if (scenario === "later files") {
+      assert.ok(await saveDraft(ws, c.id, { text: "after confirmation", queued: ["new queue"] }));
+      await writeFile(
+        join(ws.state, "conversations", ".session-summaries.index.tmp-new"),
+        "not in the original list",
+      );
+    }
+    if (scenario === "replacement") await writeFile(draft, "different contents under the same name");
+    if (scenario === "legacy marker") await writeFile(mark, "");
+    const expected = await tree(f.root);
+    const changed = await retryDeletion(scope);
+    if (scenario === "later files") {
+      assert.equal(changed, 1);
+      expected.delete(mark);
+      expected.delete(draft);
+    } else if (scenario === "replacement") {
+      assert.equal(changed, 1);
+      expected.delete(mark);
+    } else assert.equal(changed, 0);
+    assert.deepEqual(await tree(f.root), expected);
+  });
+test("Retry fence: damaged writer refuses an intervening append", async (t) => {
+  const f = await provider(t),
+    c: Chat = { turns: [] };
+  await converse(f.ws, c, "damaged", { signal: AbortSignal.timeout(10000) });
+  assert.ok(c.file);
+  await fs.appendFile(c.file, '{"type":');
+  const pending = writer(c.file, join(f.ws.state, "conversations"));
+  await fs.appendFile(c.file, '"message"}\n');
+  const before = await tree(f.root);
+  assert.throws(() => pending.appendSessionInfo("stale"), /Conversation changed/);
+  assert.deepEqual(await tree(f.root), before);
+});
 for (const kind of ["first", "header", "middle", "last", "torn", "shape", "future", "empty"])
   test(`Transcript recovery: ${kind}`, async (t) => {
     const f = await provider(t),

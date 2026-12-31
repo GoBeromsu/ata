@@ -1,6 +1,15 @@
 // allow: SIZE_OK — Bilingual table of terminal and CLI diagnostics, keyed by the exact public error.
 // Keep provider text, user input and the machine-readable error unchanged.
 const messages = new Map<string, string>([
+  ["Crossref could not be reached.", "Crossref에 연결할 수 없습니다."],
+  ["Wikipedia could not be reached.", "Wikipedia에 연결할 수 없습니다."],
+  [
+    "Partial topic matches omitted. Try a shorter topic.",
+    "일부만 일치하는 결과는 제외했습니다. 주제를 더 짧게 입력해 보세요.",
+  ],
+  ["Unsupported placeholder left literal.", "지원하지 않는 자리표시자는 그대로 두었습니다."],
+  ["Source appended.", "원문을 덧붙였습니다."],
+  ["Reflection appended.", "해석을 덧붙였습니다."],
   ["Rules changed during audit.", "점검 중 규칙이 변경됐습니다."],
   ["Access or note changed during audit.", "점검 중 접근 권한이나 노트가 변경됐습니다."],
   ["Access changed during audit.", "점검 중 접근 권한이 변경됐습니다."],
