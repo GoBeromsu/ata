@@ -44,6 +44,7 @@ import {
 import { failure, openKnowledge, openSearch, searchMode } from "../commands.ts";
 import {
   conversationOnly,
+  homePath,
   initialize,
   type Location,
   modelName,
@@ -52,7 +53,8 @@ import {
   type Workspace,
 } from "../config.ts";
 import { currentScope, replyText } from "../context.ts";
-import { presence } from "../conversations.ts";
+import { type Listings, presence } from "../conversations.ts";
+import { type Appearance, appearance, interfaceLanguage, language } from "../language.ts";
 import type { Access } from "../permissions.ts";
 import { capturePolicy } from "../policy.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "../profile.ts";
@@ -82,6 +84,7 @@ import { openInEditor, openLogin, overSsh, shelf, trackMouse } from "./library.t
 import { navigator, prompts, rejection } from "./prompts.ts";
 import { Outbox } from "./queue.ts";
 import { ChatTerminal } from "./selection.ts";
+import { tab } from "./tab.ts";
 import { anchorView } from "./transcript.ts";
 import {
   browserPage,
@@ -175,7 +178,13 @@ function view(answer: Answer, t: Translate): Page {
 }
 
 export async function terminal(options: Options, signal: AbortSignal) {
-  const ko = (options.lang ?? process.env.ATA_LANG ?? "en").toLowerCase().startsWith("ko");
+  const savedUI = await appearance(homePath(options));
+  let ko = (await interfaceLanguage(options.lang, savedUI)) === "ko";
+  let theme: Appearance["theme"] =
+    process.env.ATA_THEME === "light" || process.env.ATA_THEME === "dark"
+      ? process.env.ATA_THEME
+      : (savedUI.theme ?? "system");
+  let systemLight = false;
   const t: Translate = (k, e) => (ko ? k : e);
   let ws = await resolveWorkspace(options, process.cwd());
   let scope = ws ?? (await conversationOnly(options));
@@ -209,6 +218,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     return noteSearch;
   }
   const projectName = () => access.project?.project.name;
+  const titleBar = tab(t);
   const device = new ChatTerminal({ onExternalStdoutWrite() {} });
   const ui = new ChatScreen(device, true, state, {
     mouse: true,
@@ -226,7 +236,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     },
   });
   device.copyOnRelease = (enabled) => ui.setCopyOnSelect(enabled);
-  let color = palette(process.env.ATA_THEME === "light");
+  let color = palette(theme === "light");
   const listTheme: SelectListTheme = {
     selectedPrefix: (s) => color.accent(s),
     selectedText: (s) => color.ink.bold(s),
@@ -241,10 +251,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let history = prompts(scope, privateHistory);
   let exitWarning = "";
   const blockedLogin = new WeakSet<object>();
-  const privateInput = t(
-    "입력을 폐기했습니다. 키는 가려진 입력란에만 입력하세요. Esc 취소",
-    "Input discarded. Use the masked prompt for keys. Esc to cancel.",
-  );
+  const privateInput = () =>
+    t(
+      "입력을 폐기했습니다. 키는 가려진 입력란에만 입력하세요. Esc 취소",
+      "Input discarded. Use the masked prompt for keys. Esc to cancel.",
+    );
   let providerNames: readonly string[] = [];
   function makeEditor(side = false) {
     const available = catalog.filter(({ name }) => {
@@ -274,6 +285,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
           "find",
           "new",
           "sessions",
+          "settings",
+          "language",
+          "status",
+          "version",
           "rename",
           "delete",
           "prompts",
@@ -290,7 +305,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (privateLogin(editor.getExpandedText(), providerNames)) {
         blockedLogin.add(editor);
         editor.setText("");
-        message = privateInput;
+        message = privateInput();
         return;
       }
       if (room.editor === editor) deliberate.clear();
@@ -600,7 +615,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (room.stop) return fit("Ctrl+T /btw", "/btw");
     const recall = t("Ctrl+P 기록", "Ctrl+P prompts");
     if (room === side) return fit(`${recall}   Ctrl+T  ↩`, "Ctrl+T  ↩", "Esc");
-    if (options.local) return fit(`${recall}   /`, "/ commands", "/");
+    if (options.local) return fit(`${recall}   /`, t("/ 명령어", "/ commands"), "/");
     if (!scope.config.model)
       return fit(
         `${recall}   ${ws ? "/login   /model   /search" : "/login   /init"}`,
@@ -608,9 +623,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
         "/login",
         "/",
       );
-    const actions = reasoning ? "⇧Tab think   " : "";
+    const actions = reasoning ? t("⇧Tab 추론   ", "⇧Tab think   ") : "";
     return fit(
-      `${actions}Ctrl+T /btw   ${recall}   ^L model   ^R sessions   /`,
+      `${actions}Ctrl+T /btw   ${recall}   ${t("^L 모델   ^R 대화", "^L model   ^R sessions")}   /`,
       `Ctrl+T /btw   ${recall}   ^L  ^R`,
       "Ctrl+T /btw   ^P",
       "Ctrl+T /btw",
@@ -688,6 +703,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       room.editor.invalidate();
     },
     render(width) {
+      if (!exiting) titleBar.show(thread.chat, !!thread.stop || !!side?.stop);
       const x = margin(width),
         w = Math.max(6, width - 2 * x),
         p = color;
@@ -791,6 +807,27 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (room.expansion) rows.push(p.accent(room.expansion));
       const reminder = deliberate.hint(t);
       if (reminder && !exitWarning) rows.push(...wrapTextWithAnsi(p.accent(reminder), w));
+      if (
+        !status &&
+        !reminder &&
+        !page &&
+        !menu.length &&
+        !options.local &&
+        !scope.config.model &&
+        !room.editor.getText() &&
+        !room.chat.id
+      )
+        rows.push(
+          ...wrapTextWithAnsi(
+            p.quiet(
+              t(
+                "/login 입력 후 Enter로 계정을 연결하세요.",
+                "Type /login and press Enter to connect an account.",
+              ),
+            ),
+            w,
+          ),
+        );
       if (status)
         rows.push(
           ...wordWrap(redact(status), w, { hard: true })
@@ -889,6 +926,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (device.rows > 8)
         rows.push(
           hud(w, p, {
+            t,
             model: signedOut ? undefined : model,
             account: activeLabel,
             folder,
@@ -981,13 +1019,14 @@ export async function terminal(options: Options, signal: AbortSignal) {
       }
       if (!isEscape) disarm();
       if (matchesKey(data, Key.ctrl("z"))) {
+        titleBar.restore();
         if (!ui.suspend()) message = t("일시 중단을 지원하지 않습니다.", "Suspend unavailable.");
         return refresh();
       }
       if (!panel?.conversations && matchesKey(data, Key.ctrl("d"))) return leave();
       if (!panel && blockedLogin.has(room.editor)) {
         if (isEscape || interrupt || enter) blockedLogin.delete(room.editor);
-        message = privateInput;
+        message = privateInput();
         return refresh();
       }
       if (exitWarning && (panel || isEscape)) {
@@ -1310,7 +1349,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
       warning = t("초안을 복원하지 못했습니다.", "Could not restore a draft.");
     }
     reset(chat, editor, saved);
-    thread.notice = warning ?? thread.notice;
+    thread.notice =
+      warning ??
+      (saved?.text || chat.pending ? t("Enter로 보내세요.", "Press Enter to send.") : thread.notice);
   }
 
   async function switchHistory() {
@@ -1929,7 +1970,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const action = await choose(
         {
           title: t("연결한 모델 없음", "No connected models"),
-          choices: [{ value: "login", label: "/login", description: "Sign in to a provider" }],
+          choices: [
+            { value: "login", label: "/login", description: t("계정 연결", "Sign in to a provider") },
+          ],
         },
         s,
       );
@@ -2003,7 +2046,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     if (pick.value !== current) thinking = undefined;
     home();
     if (unsent) {
-      restoreText(room, unsent);
+      if (restoreText(room, unsent)) room.notice = t("Enter로 보내세요.", "Press Enter to send.");
       unsent = "";
     }
     if (unsaved) message = unsaved;
@@ -2064,12 +2107,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
     } else if (pending)
       message = t("질문을 보내려면 /resume", "Use /resume to retry the pending question.");
   }
-  async function manageChats(s: AbortSignal, action?: { cmd: string; arg: string }) {
+  async function manageChats(s: AbortSignal, action?: { cmd: string; arg: string }, initial?: Listings) {
     const { manage } = await import("./conversation-picker.ts");
     const result = await manage(
       {
         ws: scope,
         current: thread.chat,
+        initial,
         width: device.columns,
         choose,
         t,
@@ -2090,7 +2134,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
       message = t("저장된 대화가 없습니다.", "No conversations yet.");
       return;
     }
-    const id = typeof which === "string" ? which : which === false ? rows[0]?.id : await manageChats(s);
+    const id =
+      typeof which === "string"
+        ? which
+        : which === false
+          ? rows[0]?.id
+          : await manageChats(s, undefined, rows);
     if (!id) return;
     const chat = await restoreChat(scope, id, s);
     const previousProvider = scope.config.model?.split("/")[0];
@@ -2319,6 +2368,63 @@ export async function terminal(options: Options, signal: AbortSignal) {
       throw new UserError(`/${cmd} ${definition.argumentHint}`);
     }
     if (cmd === "help") return navigate(help(t));
+    if (cmd === "language") {
+      const next = language(
+        arg ||
+          (
+            await choose(
+              {
+                title: t("언어 · 한국어", "Language · English"),
+                fixed: true,
+                choices: [
+                  { value: "ko", label: "한국어", description: ko ? "✓" : "" },
+                  { value: "en", label: "English", description: ko ? "" : "✓" },
+                ],
+              },
+              s,
+            )
+          ).value,
+      );
+      ko = next === "ko";
+      // Transcript layout caches include localized details and use palette identity.
+      color = palette(theme === "system" ? systemLight : theme === "light");
+      for (const [i, c] of commands(t).entries()) {
+        const item = catalog[i];
+        if (item) Object.assign(item, c);
+      }
+      home();
+      await displayAccount(s);
+      message =
+        (await saveChoice(
+          () => updateSetting(scope.home, { appearance: { language: next } }),
+          sessionOnly("Language"),
+        )) ?? t("한국어로 변경했습니다.", "Language set to English.");
+      return;
+    }
+    if (cmd === "settings" || cmd === "status" || cmd === "version") {
+      const { settings } = await import("./settings.ts");
+      const result = await settings(
+        { ws: scope, effort: fitted(askedEffort()), account: activeLabel, theme, t, choose },
+        s,
+        cmd === "settings",
+      );
+      if (typeof result !== "string") return navigate(result);
+      if (result === "accounts") {
+        await manageAccounts("accounts", "", s);
+        return;
+      }
+      if (result.startsWith("theme ")) {
+        theme = result === "theme light" ? "light" : result === "theme dark" ? "dark" : "system";
+        color = palette(theme === "system" ? systemLight : theme === "light");
+        message =
+          (await saveChoice(
+            () => updateSetting(scope.home, { appearance: { theme } }),
+            sessionOnly("Theme"),
+          )) ?? t("테마를 변경했습니다.", "Theme changed.");
+        return;
+      }
+      return submit(`/${result}`, s);
+    }
     if (cmd === "compact") {
       if (options.local || (!thread.chat.turns.length && !thread.chat.restricted)) {
         message = t("요약할 대화가 없습니다.", "Nothing to summarize.");
@@ -2381,7 +2487,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
           providerNames = (await loginOptions(s)).map((o) => o.provider);
         }
         if (privateLogin(text, providerNames)) {
-          message = privateInput;
+          message = privateInput();
           return;
         }
         const [word = ""] = arg.split(/\s+/);
@@ -2641,7 +2747,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
     busy = new AbortController();
     const loadingPicker =
       /^\/login\b/i.test(text.trim()) ||
-      /^\/(?:rename|delete|thinking|model|sessions?|resume|project|prompts)$/i.test(text.trim()) ||
+      /^\/(?:settings|language|rename|delete|thinking|model|sessions?|resume|project|prompts)$/i.test(
+        text.trim(),
+      ) ||
       /^\/model\s+(?!off$)[^/]+$/i.test(text.trim()) ||
       restore !== undefined;
     early = loadingPicker || /^\/thinking\s/i.test(text.trim()) ? [] : undefined;
@@ -2651,7 +2759,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     // A command that stops for the person's answer is not held to the limit of one request.
     const waits =
       (typeof command !== "string" && command.waits) ||
-      /^\/(?:login|logout|accounts|model|project|save|edit|restore|drafts|prompts)\b/i.test(
+      /^\/(?:settings|language|delete|rename|sessions|login|logout|accounts|model|project|save|edit|restore|drafts|prompts)\b/i.test(
         text.trim(),
       ) ||
       (!!page?.select && /^\d{1,2}$/.test(text.trim()));
@@ -2758,11 +2866,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
   ui.setLayoutRoot(frame);
   ui.setFocus(composer);
   const restoreKeys = viewportKeys();
+  let startedScreen = false;
   const untrack = trackMouse((data) => device.write(data));
   signal.addEventListener("abort", exit, { once: true });
   ui.onTerminalColorSchemeChange((scheme) => {
-    if (process.env.ATA_THEME) return;
-    color = palette(scheme === "light");
+    systemLight = scheme === "light";
+    if (theme !== "system") return;
+    color = palette(systemLight);
     refresh();
   });
   try {
@@ -2798,13 +2908,16 @@ export async function terminal(options: Options, signal: AbortSignal) {
       }
     }
     ui.start();
+    startedScreen = true;
     process.stdin.prependListener("data", paste.observe);
     watchNotes();
     if (!process.env.ATA_THEME) {
       ui.setTerminalColorSchemeNotifications(true);
       const apply = ({ background: bg }: import("@earendil-works/pi-tui").TerminalColors) => {
         if (!bg || exiting) return;
-        color = palette(bg.r * 0.2126 + bg.g * 0.7152 + bg.b * 0.0722 >= 150);
+        systemLight = bg.r * 0.2126 + bg.g * 0.7152 + bg.b * 0.0722 >= 150;
+        if (theme !== "system") return;
+        color = palette(systemLight);
         refresh();
       };
       void ui
@@ -2819,7 +2932,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     signal.removeEventListener("abort", exit);
     process.stdin.off("data", paste.observe);
     restoreKeys();
-    ui.stop();
+    ui.stop({ preserveScreen: true });
+    titleBar.restore();
     untrack();
     thread.editor.browse.finish();
     side?.editor.browse.finish();
@@ -2836,6 +2950,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       history.finish(),
     ]);
     opened.close();
+    if (startedScreen) titleBar.leave(thread.chat);
     if (!stored)
       process.stderr.write(t("입력 기록을 저장하지 못했습니다.\n", "Prompt history not saved.\n"));
     if (!saved || privateHistory.size)

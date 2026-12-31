@@ -4,6 +4,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import Mustache from "mustache";
 import { parse, parseDocument } from "yaml";
 import { z } from "zod";
+import { type Appearance, saveAppearance } from "./language.ts";
 import {
   directory,
   exclusive,
@@ -220,8 +221,9 @@ export async function workspace(options: Location = {}, currentFolder?: string):
 
 export async function updateSetting(
   home: string,
-  change: { vault?: string; model?: string; effort?: Effort },
+  change: { vault?: string; model?: string; effort?: Effort } | { appearance: Appearance },
 ) {
+  if ("appearance" in change) return saveAppearance(home, change.appearance);
   await directory(home);
   const file = join(home, "config.yaml");
   await exclusive(file, async () => {

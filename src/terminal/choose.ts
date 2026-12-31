@@ -18,6 +18,7 @@ type Question = {
   choices?: Choice[];
   filter?: string;
   hint?: string;
+  details?: readonly string[];
   save?: boolean;
   fixed?: boolean;
   accounts?: boolean;
@@ -40,6 +41,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
       choices,
       filter,
       hint,
+      details,
       save,
       fixed,
       accounts,
@@ -69,17 +71,23 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
     let shown: string | undefined;
     let discarded = false;
     let current = 8;
+    let filtered = choices;
+    let previousQuery = "";
     function update() {
       if (!choices) return;
       const query = input.getValue().trim().normalize().toLowerCase();
       const results = conversations
-        ? choices.filter(
+        ? (filtered && query.startsWith(previousQuery) ? filtered : choices).filter(
             (c) =>
               c.label.toLowerCase().includes(query) ||
               c.body?.includes(query) ||
               c.value.startsWith(query),
           )
         : fuzzyFilter(choices, input.getValue(), (c) => `${c.label} ${c.description ?? ""} ${c.value}`);
+      if (conversations) {
+        filtered = results;
+        previousQuery = query;
+      }
       list = new SelectList(results, current, theme, {
         minPrimaryColumnWidth: 12,
         maxPrimaryColumnWidth: 60,
@@ -118,6 +126,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
             ? [p.quiet(t("일치하는 항목이 없습니다.", "No matches"))]
             : (list?.render(w) ?? [])),
           "",
+          ...(details ?? []).flatMap((line) => wrapTextWithAnsi(p.quiet(redact(line)), w)),
           p.quiet(clipped(info, w)),
           ...(tips ? [p.quiet(clipped(tips, w))] : []),
         ];
@@ -206,7 +215,7 @@ export async function signIn(
                   choices: options.map((row, i) => ({
                     value: String(i),
                     label: row.label,
-                    description: row.apiKey ? "API key" : "OAuth",
+                    description: row.apiKey ? t("API 키", "API key") : "OAuth",
                   })),
                 },
                 signal,

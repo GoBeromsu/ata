@@ -12,10 +12,8 @@ export function accountMenu(
   display: (list: Inventory) => void,
 ) {
   const label = (row: Account) => t(row.label.replace(/^Account /, "계정 "), row.label);
-  const changed = t(
-    "계정이 변경되었습니다. 목록을 다시 확인하세요.",
-    "Accounts changed. Review the current list.",
-  );
+  const changed = () =>
+    t("계정이 변경되었습니다. 목록을 다시 확인하세요.", "Accounts changed. Review the current list.");
   async function manage(mode: "login" | "accounts" | "logout", requested: string, signal: AbortSignal) {
     const rt = await runtime(signal);
     let provider = requested;
@@ -114,13 +112,13 @@ export function accountMenu(
         );
         if (value === "add") return add;
         const row = list.rows.find((r) => String(r.number) === value.split(":").at(-1));
-        if (!row) throw new UserError(changed);
+        if (!row) throw new UserError(changed());
         if (value.startsWith("rename:")) {
           const name = await choose(
             { title: t("계정 이름", "Account name"), visibleInput: true },
             signal,
           );
-          notice = (await row.rename(name.value)) ? "" : changed;
+          notice = (await row.rename(name.value)) ? "" : changed();
           list = await load();
           continue;
         }
@@ -173,7 +171,7 @@ export function accountMenu(
           };
         }
       }
-      notice = changed;
+      notice = changed();
       list = await load();
       target = undefined;
     }

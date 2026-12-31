@@ -93,9 +93,9 @@ export function cover(width: number, rows: number, p: Colors) {
   });
 }
 
-export function formatUsage(u: Usage) {
+export function formatUsage(u: Usage, t: Translate) {
   const cost = u.cost === undefined ? "—" : `$${u.cost.toFixed(5)}`;
-  return `↑ ${u.input}  ↓ ${u.output}   cache ${u.cacheRead} read · ${u.cacheWrite} write   ${cost}`;
+  return `↑ ${u.input}  ↓ ${u.output}   ${t(`캐시 읽기 ${u.cacheRead} · 쓰기 ${u.cacheWrite}`, `cache ${u.cacheRead} read · ${u.cacheWrite} write`)}   ${cost}`;
 }
 
 export function resultLines(
@@ -137,6 +137,7 @@ export function hud(
   w: number,
   p: Colors,
   opts: {
+    t?: Translate;
     model?: string;
     account?: string;
     folder: string;
@@ -149,7 +150,9 @@ export function hud(
   },
 ) {
   const { model, folder, local, thinking, percent, usage, activity, detail } = opts;
-  const name = model?.slice(model.indexOf("/") + 1) ?? (local ? "Local" : "No model");
+  const name =
+    model?.slice(model.indexOf("/") + 1) ??
+    (local ? (opts.t?.("로컬", "Local") ?? "Local") : (opts.t?.("모델 없음", "No model") ?? "No model"));
   const support = thinking && thinking !== "off" ? `  ·  ${thinking}` : "";
   const pct = percent !== undefined ? `  ·  ${percent.toFixed(1)}%` : "";
   const cost = usage?.cost && usage.cost >= 0.005 ? `  $${usage.cost.toFixed(2)}` : "";

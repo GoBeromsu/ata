@@ -199,7 +199,13 @@ export function composerInput(
   );
   const order = new Map(catalog.map(({ name }, i) => [name, i]));
   const provider = new CombinedAutocompleteProvider(
-    catalog.map((c) => ({ ...c, argumentHint: undefined })),
+    catalog.map((c) => ({
+      ...c,
+      get description() {
+        return c.description;
+      },
+      argumentHint: undefined,
+    })),
     state,
     null,
   );

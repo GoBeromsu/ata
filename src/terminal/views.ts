@@ -14,6 +14,7 @@ import type { Receipt, Source } from "../capture.ts";
 import { activePending, type Chat, needsRecovery } from "../chat.ts";
 import type { Difference, DraftDetail, draftList, Failure, openSearch } from "../commands.ts";
 import { maySendVersion } from "../context.ts";
+import { koreanError } from "../error-language.ts";
 import type { ChangePreview, HistoryEntry } from "../history.ts";
 import { interview } from "../profile.ts";
 import type { Project } from "../project.ts";
@@ -68,13 +69,17 @@ export function commands(t: Translate): SlashCommand[] {
     ["btw", "", "별도 대화", "Ask a side question"],
     ["new", "", "새 대화", "Start a new chat"],
     ["sessions", "", "대화 이어가기", "Resume a conversation"],
-    ["rename", "", "대화 이름 바꾸기", "Rename conversation"],
-    ["delete", "", "대화 삭제", "Delete conversation"],
     ["thinking", "", "추론 강도", "Choose reasoning effort"],
     ["open", "", "편집기에서 노트 열기", "Open a cited note in your editor"],
     ["ask", "question", "노트에서 답변 찾기", "Answer from notes"],
     ["search", "query", "노트에서 근거 찾기", "Search notes"],
     ["research", "topic or URL", "주제 조사 또는 웹 원문 읽기", "Research a topic or URL"],
+    ["settings", "", "설정 변경", "Change settings"],
+    ["status", "", "현재 설정 보기", "Show current settings"],
+    ["version", "", "버전과 업데이트 상태", "Version and update status"],
+    ["language", "", "언어 변경", "Change language"],
+    ["rename", "", "대화 이름 바꾸기", "Rename conversation"],
+    ["delete", "", "대화 삭제", "Delete conversation"],
     ["aside", "", "Aside에 직접 요청", "Ask Aside"],
     ["recent", "", "최근 노트", "Recent notes"],
     ["capture", "", "열어 둔 웹 원문 저장", "Save the open article"],
@@ -133,6 +138,10 @@ const groups = [
       "btw",
       "new",
       "sessions",
+      "settings",
+      "status",
+      "version",
+      "language",
       "rename",
       "delete",
       "prompts",
@@ -274,14 +283,27 @@ function sections(t: Translate) {
 }
 
 export function help(t: Translate): Page {
-  const shortcuts = t(
-    "Esc 뒤로 또는 중단 · Ctrl+O 상세 · PgUp/PgDn 스크롤",
-    "Ctrl+L model · Ctrl+R sessions · Ctrl+O details · Esc back or cancel",
-  );
+  const shortcuts = t("PgDn · 아래에 더 있음", "PgDn · more below");
   return {
     title: t("명령어", "Commands"),
     caption: shortcuts,
     text: [
+      t("Enter 보내기 · 답변 중에는 대기열에 추가", "Enter send · queue during a reply"),
+      ...[
+        ["Ctrl+J / Shift+Enter / Option+Enter", t("줄바꿈", "new line")],
+        ["Esc", t("중단 / 뒤로", "stop / back")],
+        ["PgUp / PgDn", t("스크롤", "scroll")],
+        ["Ctrl+Home / Ctrl+End", t("맨 위 / 아래", "top / bottom")],
+        ["↑ ↓ / Ctrl+P", t("입력 기록", "prompt history")],
+        ["Ctrl+F", t("대화에서 찾기", "find in chat")],
+        ["Ctrl+L / Shift+Tab", t("모델 / 추론 강도", "model / effort")],
+        ["Ctrl+R", t("대화 목록 · 목록에서 이름 변경", "chats · rename in list")],
+        ["Ctrl+D / Delete", t("목록에서 삭제 확인", "confirm deletion in list")],
+        ["Ctrl+T", t("별도 대화", "side chat")],
+        ["Ctrl+O", t("상세 정보", "details")],
+        ["Ctrl+D", t("초안 저장 후 종료", "save draft and quit")],
+      ].map(([key, label]) => `${key}  ·  ${label}`),
+      "",
       t(
         "Ctrl+P 또는 /prompts로 이전 입력을 검색하세요. Enter는 보내지 않고 불러옵니다. ↑↓로 탐색하고 /prompts clear로 이 폴더와 프로젝트의 기록을 지웁니다.",
         "Ctrl+P or /prompts finds earlier prompts. Enter recalls without sending. Use ↑↓ to browse or /prompts clear to clear this folder and project's history.",
@@ -471,7 +493,7 @@ export function show(page: Page, width: number, p: Colors, t: Translate) {
         job
           ? `${job.mode}  ·  ${job.model ?? t("로컬", "local")}  ·  ${job.ended ?? job.started}`
           : undefined,
-        job?.usage ? formatUsage(job.usage) : undefined,
+        job?.usage ? formatUsage(job.usage, t) : undefined,
         job?.usage
           ? t(
               `모델 ${job.usage.calls}회  ·  도구 ${job.usage.tools}회`,
@@ -761,7 +783,7 @@ export function conversation(
           `Requested ${turn.reply.model} · served model unverified`,
         );
       for (const line of wrapTextWithAnsi(
-        `${redact(label)}   ${formatUsage(usage)}   ${usage.calls} ${usage.calls === 1 ? "call" : "calls"} · ${usage.tools} ${usage.tools === 1 ? "tool" : "tools"}`,
+        `${redact(label)}   ${formatUsage(usage, t)}   ${t(`모델 ${usage.calls}회 · 도구 ${usage.tools}회`, `${usage.calls} ${usage.calls === 1 ? "call" : "calls"} · ${usage.tools} ${usage.tools === 1 ? "tool" : "tools"}`)}`,
         w - 3,
       ))
         rows.push(`   ${p.quiet(line)}`);
@@ -847,12 +869,27 @@ const korean: [RegExp, string][] = [
   [/^Save preview changed|^Review the original preview/, "미리보기가 바뀌었습니다. 다시 확인하세요."],
   [/^Semantic search sends/, "의미 검색은 노트 내용을 임베딩 서버로 보냅니다. --local 없이 실행하세요."],
   [/^Choose a search mode/, "검색 방식은 lexical, semantic, graph, hybrid 중 하나입니다."],
+  [/^Conversation open in another/, "다른 터미널에서 이 대화를 닫은 뒤 다시 시도하세요."],
+  [/^Open this conversation and review/, "이 대화를 열고 저장한 초안을 먼저 확인하세요."],
+  [/^Conversation changed/, "대화가 바뀌었습니다. /sessions에서 다시 여세요."],
+  [/^Unsafe conversation/, "안전한 대화 경로인지 확인할 수 없습니다."],
+  [/^Enter a title without/, "인증 정보를 제외한 제목을 입력하세요."],
+  [/^Permission denied/, "권한이 없습니다. 노트 폴더와 프로필 권한을 확인하세요."],
+  [/^Path not found/, "경로를 찾지 못했습니다. 폴더와 파일 이름을 확인하세요."],
+  [/^This item is busy/, "사용 중입니다. 진행 중인 작업이 끝나면 다시 시도하세요."],
+  [/^There is no space/, "기기에 저장 공간이 부족합니다."],
+  [/^Operation failed/, "작업이 실패했습니다. ata doctor로 설정과 권한을 확인하세요."],
+  [
+    /^Automatic installation requires/,
+    "macOS 또는 Linux에서 전역으로 설치한 ata만 자동 업데이트할 수 있습니다.",
+  ],
+  [/^Choose an available level/, "/thinking에서 지원하는 추론 강도를 선택하세요."],
   [/^This session changed/, "다른 터미널에서 이 대화가 바뀌었습니다. /sessions 로 다시 여세요."],
   [/^Change held/, "변경을 보류했습니다. 복구 저장소, 정책, Git 승인을 확인하세요."],
 ];
 export function localized(message: string, t: Translate) {
   const found = korean.find(([pattern]) => pattern.test(message));
-  return found ? t(found[1], message) : message;
+  return t(found?.[1] ?? koreanError(message), message);
 }
 
 const methodNames = {
@@ -1022,7 +1059,7 @@ export function savePage(preview: SavePreview, t: Translate): Page {
       },
     ],
     notes: [
-      `${t("모델", "Model")} ${preview.model ?? t("확인 불가", "unknown")}  ·  effort ${preview.effort}  ·  ${t("턴", "turn")} ${preview.turnId}`,
+      `${t("모델", "Model")} ${preview.model ?? t("확인 불가", "unknown")}  ·  ${t("추론 강도", "effort")} ${preview.effort}  ·  ${t("턴", "turn")} ${preview.turnId}`,
     ],
   };
 }

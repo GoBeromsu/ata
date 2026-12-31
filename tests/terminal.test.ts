@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  readlink,
+  rename,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { type TestContext, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -207,7 +217,14 @@ async function homeSnapshot(root: string) {
   const files = new Map<string, string>();
   for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
     const path = join(entry.parentPath, entry.name);
-    files.set(path, entry.isDirectory() ? "directory" : (await readFile(path)).toString("base64"));
+    files.set(
+      path,
+      entry.isSymbolicLink()
+        ? `link:${await readlink(path)}`
+        : entry.isDirectory()
+          ? "directory"
+          : (await readFile(path)).toString("base64"),
+    );
   }
   return files;
 }
@@ -245,6 +262,133 @@ test("Delete conversation keeps by default and removes only the selected file", 
   await term.see(/Type your message/);
   await term.close();
 });
+test("Language follows the Korean locale and persists an English selection", async (t) => {
+  const f = await fixture(t);
+  const env = { ...f.env, LC_ALL: "ko_KR.UTF-8" };
+  const term = await launch(t, { ...f, env }, []);
+  await term.see(/메시지를 입력하세요/);
+  await term.enter("/language en");
+  await term.see(/Type your message/);
+  await term.close();
+  const next = await launch(t, { ...f, env }, [], 120);
+  await next.see(/Type your message/);
+  await next.enter("/settings");
+  const screen = await next.see(/Automatic updates/);
+  for (const text of [
+    "Model",
+    "Reasoning",
+    "Language",
+    "Theme",
+    "Account",
+    "Version",
+    `Profile: ${f.ws.home}`,
+  ])
+    assert.ok(screen.includes(text), text);
+  next.send("\x1b");
+  await next.see(/Type your message/);
+  await next.close();
+});
+test("Delete conversation refuses a second terminal, then detaches the open conversation", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "sample answer";
+  const { converse, sessions } = await import("../src/chat.ts");
+  const signal = AbortSignal.timeout(20000);
+  await converse(f.ws, { turns: [] }, "selected title", { signal });
+  const selected = (await sessions(f.ws, signal))[0];
+  assert.ok(selected);
+  const a = await launch(t, f, [...chatFlags, "-c"]);
+  await a.see(/sample answer/);
+  const b = await launch(t, f, [...chatFlags, "-c"]);
+  await b.see(/sample answer/);
+  const remove = async () => {
+    await a.enter("/delete");
+    await a.see(/Delete "selected title"\?[\s\S]*→ Keep/);
+    a.send("\x1b[B");
+    await a.see(/→ Delete/);
+    a.send("\r");
+  };
+  const before = await homeSnapshot(f.root);
+  await remove();
+  await a.see(/open in another terminal/);
+  assert.deepEqual(await homeSnapshot(f.root), before);
+  await b.close();
+  const alone = await homeSnapshot(f.root);
+  await remove();
+  await a.see(/Conversation deleted/);
+  alone.delete(selected.path);
+  for (const path of alone.keys()) if (path.startsWith(`${selected.path}.open-`)) alone.delete(path);
+  assert.deepEqual(await homeSnapshot(f.root), alone);
+  await a.close();
+  assert.equal(f.requests.length, 1);
+});
+test("Language rejects unknown choices, respects one-run overrides and reports a read-only profile", async (t) => {
+  const f = await fixture(t);
+  const config = join(f.ws.home, "config.yaml");
+  const original = await readFile(config);
+  const term = await launch(t, f, ["--lang", "ko-KR"]);
+  await term.see(/메시지를 입력하세요/);
+  await term.enter("/language invalid");
+  await term.see(/지원 언어/);
+  await chmod(f.ws.home, 0o500);
+  f.cleanup.defer(() => chmod(f.ws.home, 0o700));
+  await term.enter("/language en");
+  await term.see(/Language applies to this session only/);
+  await term.close();
+  assert.deepEqual(await readFile(config), original);
+  assert.equal((await readdir(f.ws.home)).includes("appearance.json"), false);
+});
+test("Shell receives a continuation hint without the editor or an email in the title", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "sample answer";
+  const term = await launch(t, f, chatFlags);
+  await term.see(/Type your message/);
+  await term.enter("sensitive@example.test hello");
+  await term.see(/sample answer/);
+  await term.close();
+  const bytes = term.bytes();
+  const titles = bytes
+    .split("\x1b]2;")
+    .slice(1)
+    .map((value) => value.split("\x07")[0]);
+  assert.match(titles.join("\n"), /ata - .*hello/);
+  assert.doesNotMatch(titles.join("\n"), /@/);
+  assert.ok(bytes.includes("\x1b[23;2t"));
+  const shell = bytes.slice(bytes.lastIndexOf("\x1b[?1049l"));
+  assert.match(shell, /Continue: ata -c · Choose: ata -r/);
+  assert.doesNotMatch(shell, /│ ›|sample answer|@|╭|╰|Type your message|New line:|─{4}/);
+});
+for (const risk of ["directory link", "saved draft"] as const)
+  test(`Deletion refuses a ${risk} and preserves every file`, async (t) => {
+    const f = await provider(t);
+    f.behavior.answer = "unchanged";
+    const { converse } = await import("../src/chat.ts");
+    const seed = await converse(f.ws, { turns: [] }, "candidate", {
+      signal: AbortSignal.timeout(10000),
+    });
+    assert.ok(seed.sessionId);
+    const term = await launch(t, f, [...chatFlags, "-r"]);
+    await term.see(/→ candidate/);
+    term.send("\x04");
+    await term.see(/Delete "candidate"\?[\s\S]*→ Keep/);
+    if (risk === "directory link") {
+      const original = join(f.ws.state, "conversations");
+      const outside = join(f.root, "outside");
+      await rename(original, outside);
+      await symlink(outside, original, "dir");
+    } else {
+      const { saveDraft } = await import("../src/terminal/drafts.ts");
+      assert.ok(
+        await saveDraft(f.ws, seed.sessionId, { text: "private question", queued: ["queued question"] }),
+      );
+    }
+    const before = await homeSnapshot(f.root);
+    term.send("\x1b[B");
+    await term.see(/→ Delete/);
+    term.send("\r");
+    await term.see(risk === "directory link" ? /Unsafe conversation path/ : /review its saved draft/);
+    assert.deepEqual(await homeSnapshot(f.root), before);
+    await term.close();
+  });
 const chatFlags = ["--model", "fixture/fixture", "--lang", "en"];
 test("Long transcript highlights every normalized match across soft and hard wraps", () => {
   const rows = ["  한글 Nee", "  dle and", "  한글", "  needle"];

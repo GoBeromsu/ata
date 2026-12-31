@@ -124,6 +124,10 @@ Masked sign-in input never enters history. If a message looks like a secret, ata
 
 **Ctrl+R**로 현재 프로젝트의 제목과 본문을 검색합니다. 목록에서 **Ctrl+R**은 이름 변경(Enter 저장, Esc 취소), **Ctrl+D** 또는 **Delete**는 영구 삭제 확인입니다. `/rename 제목`과 `/delete`는 열린 대화에 적용됩니다. 기본 선택은 유지입니다. 저장한 초안과 대기열을 먼저 확인하고 다른 터미널에서 해당 대화를 닫으세요. 입력 기록과 저장한 노트는 남습니다.
 
+Use `/settings` to choose a model, reasoning effort, account, language, theme or automatic updates. System theme follows the terminal background (dark if unknown). `/status` and `/version` show the same settings and storage paths without contacting an update server. `/language ko` or `/language en` changes the interface immediately. Launch priority: `--lang`, `ATA_LANG`, the saved choice, then the system locale. Language and theme use `appearance.json` in the profile, not new `config.yaml` keys. Version 0.5.0 ignores this file; remove the newer `effort` field before downgrading.
+
+`/settings`에서 모델, 추론 강도, 계정, 언어, 테마와 자동 업데이트를 설정합니다. 시스템 테마는 터미널 배경을 따르며 감지할 수 없으면 어둡게 표시합니다. `/status`와 `/version`으로 서버 연결 없이 설정과 저장 경로를 봅니다. `/language 한국어` 또는 `/language en`은 즉시 적용됩니다. 시작할 때는 `--lang`, `ATA_LANG`, 저장한 언어, 시스템 언어 순입니다. 언어와 테마는 프로필의 `appearance.json`에 저장합니다. 0.5.0은 이 파일을 무시하며, 이전 버전으로 돌아가기 전 `config.yaml`의 `effort`는 제거해야 합니다.
+
 ## From a conversation to a note
 
 Type `/save` or `적어` as a standalone message to preview the latest completed answer or the current `/compose` draft. For an earlier turn, use **Ctrl+O** to find its ID and type `/save <turn-id>`. Check your words, the quoted passages and the agent's interpretation before choosing **Save**. Cancel is the default. A preview is not a fact check: matching a quote does not verify the model's conclusions.

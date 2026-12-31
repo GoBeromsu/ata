@@ -758,8 +758,11 @@ test("Typing: commands keep typos editable, replace on typing, reject ambiguity 
   await term.see(/Tab complete[\s\S]*│ › \/h +│/);
   term.send("\r");
   await term.see(/Ambiguous[\s\S]*│ › \/h +│/);
-  term.send("/version\r");
-  await term.see(/\/version → \/versions/);
+  term.send("/hist\r");
+  await term.see(/\/hist → \/history/);
+  await term.see(/Recent conversations[\s\S]*Type your message/);
+  await term.enter("/version");
+  await term.see(/Version: ata \d+\.\d+\.\d+/);
   await term.close();
 });
 
@@ -2288,6 +2291,8 @@ test("Switching projects opens a new chat, and an earlier chat reopens only in i
   f.behavior.answer = "알파 답변";
   await term.enter("알파 질문");
   await term.see(done(/알파 답변/));
+  const alpha = (await sessions(f.ws, AbortSignal.timeout(5000)))[0];
+  assert.ok(alpha);
   await term.enter("/project beta");
   const fresh = await term.see(done(/프로젝트 beta · 새 대화를 시작합니다[\s\S]*beta · vault/));
   assert.doesNotMatch(fresh, /알파/);
@@ -2302,10 +2307,12 @@ test("Switching projects opens a new chat, and an earlier chat reopens only in i
   assert.doesNotMatch(JSON.stringify(f.requests[1]), /알파/);
 
   term.send("\x12");
-  await term.see(/대화 이어가기[\s\S]*알파 질문/);
+  assert.doesNotMatch(await term.see(/대화 이어가기[\s\S]*베타 질문/), /알파/);
   term.send("알파");
-  await term.see(/→ 알파 질문/);
-  term.send("\r");
+  await term.see(/일치하는 항목이 없습니다/);
+  term.send("\x1b");
+  await term.see(done(/베타 답변/));
+  await term.enter(`/sessions ${alpha.id}`);
   assert.match(await term.see(done(said("다른 프로젝트의 대화입니다"))), /베타 답변/);
   await term.enter("/project alpha");
   await term.see(done(/프로젝트 alpha · 새 대화를 시작합니다/));
@@ -2376,9 +2383,9 @@ test("--project opens a Korean-named project at launch, and a project or folder 
     assert.match(gone.bytes(), refusal);
     assert.ok(!gone.bytes().includes("\x1b[?1049h"));
   };
-  await stopped(join(f.ws.state, "projects", stored), /Unknown project/);
+  await stopped(join(f.ws.state, "projects", stored), /없는 프로젝트입니다/);
   await createProject(f.ws, name, ["Work"]);
-  await stopped(join(f.ws.home, "config.yaml"), /Choose a folder/);
+  await stopped(join(f.ws.home, "config.yaml"), /프로젝트 선택 전에 폴더를 선택하세요/);
 });
 
 for (const cols of [44, 80])
@@ -2527,7 +2534,7 @@ test("The save preview names the served model, equal to the requested one or not
   await term.enter("합성 질문 A");
   await term.see(done(/같은 모델의 답변/));
   await term.enter("/save");
-  assert.match(await term.see(asking), /모델 fixture\s+·\s+effort/);
+  assert.match(await term.see(asking), /모델 fixture\s+·\s+추론 강도/);
   await term.accept("저장");
   await term.see(done(/대화를 새 노트로 저장했습니다/));
   const [name] = await readdir(join(f.ws.vault, "Sources"));
@@ -2542,7 +2549,7 @@ test("The save preview names the served model, equal to the requested one or not
   await term.see(done(/다른 모델의 답변/));
   await term.enter("/save");
   const differs = await term.see(asking);
-  assert.match(differs, /모델 other\s+·\s+effort/);
+  assert.match(differs, /모델 other\s+·\s+추론 강도/);
   assert.doesNotMatch(differs, /모델 fixture/);
   term.send("\r");
   await term.see(done(/저장하지 않았습니다/));
@@ -2720,7 +2727,9 @@ test("Without a capture policy nothing watches the folder, and /audit reports an
   const term = await launch(t, f, ["--lang", "en"]);
   await term.see(prompt);
   await term.enter("/help");
-  const guide = await term.see(done(/Commands[\s\S]*Conversation/, prompt));
+  await term.see(done(/Commands[\s\S]*more below[\s\S]*Ctrl\+L/, prompt));
+  term.send("\x1b[6~");
+  const guide = await term.see(done(/Conversation/, prompt));
   assert.match(guide, /Enter \/save or just 적어 to keep an answer/);
   assert.equal(await present(join(f.ws.state, "note-audit.json")), false);
   await term.enter("/audit");
@@ -3870,6 +3879,8 @@ for (const [form, pasted, question] of [
         f.behavior.answer = "Second copy";
         await term.enter("/resume");
         await term.see(/Resume session|Second copy/);
+        term.send("\x1b");
+        await term.see(/Type your message/);
       }
       await term.close();
       assert.equal(f.requests.length, 1);
@@ -4015,6 +4026,8 @@ for (const route of [
       const result = await term.see(/Resume session|Sent again|Not now|Keep this chat/);
       assert.match(result, /Resume session/);
       assert.equal(f.requests.length, count);
+      term.send("\x1b");
+      await term.see(/Type your message/);
     }
     await term.close();
     const signal = AbortSignal.timeout(LIMIT);
@@ -4322,6 +4335,8 @@ for (const retype of [false, true]) {
         ?.match(/Harbor question/g)?.length,
       1,
     );
+    term.send("\x1b");
+    await term.see(/Type your message/);
     await term.close();
   });
 }
@@ -4578,6 +4593,8 @@ test("Recovery: two busy failures survive restart and retire every failed ID on 
   await term.enter("/resume");
   await term.see(/Resume session/);
   assert.equal(f.requests.length, 2);
+  term.send("\x1b");
+  await term.see(/Type your message/);
   await term.close();
   assert.deepEqual((await restoreChat(f.ws, session.id, signal)).unanswered, []);
 });

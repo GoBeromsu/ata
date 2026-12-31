@@ -1,7 +1,7 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { Chat } from "../chat.ts";
 import type { Workspace } from "../config.ts";
-import { type Conversation, conversations, editConversation } from "../conversations.ts";
+import { type Conversation, conversations, editConversation, type Listings } from "../conversations.ts";
 import { UserError } from "../safety.ts";
 import type { Select } from "./choose.ts";
 import { clipped, type Translate } from "./design.ts";
@@ -9,6 +9,7 @@ import { clipped, type Translate } from "./design.ts";
 type View = {
   readonly ws: Workspace;
   readonly current: Chat;
+  readonly initial?: Listings;
   readonly width: number;
   readonly choose: Select;
   readonly t: Translate;
@@ -34,7 +35,7 @@ function age(date: Date, compact: boolean, t: Translate) {
 function choice(row: Conversation, view: View) {
   const { width, t } = view;
   const short = width < 70;
-  const meta = `${age(row.modified, short, t)} · ${short ? t(`${row.count}턴`, `${row.count}t`) : t(`${row.count}턴`, `${row.count} turns`)}`;
+  const meta = `${age(row.modified, short, t)} · ${short ? t(`${row.count}턴`, `${row.count}t`) : t(`${row.count}턴`, `${row.count} ${row.count === 1 ? "turn" : "turns"}`)}`;
   return {
     value: row.id,
     label: `${clipped(row.title, Math.min(58, width - 10) - visibleWidth(meta) - 2)}  ${meta}`,
@@ -47,8 +48,10 @@ export async function manage(
   action?: { readonly cmd: string; readonly arg: string },
 ) {
   const { ws, current, choose, t } = view;
+  let initial = view.initial;
   for (;;) {
-    const rows = await conversations(ws, signal);
+    const rows = await conversations(ws, signal, initial);
+    initial = undefined;
     if (!rows.length) throw new UserError(t("저장된 대화가 없습니다.", "No conversations yet."));
     const value = action
       ? `${action.cmd}:${current.id}`
@@ -59,8 +62,8 @@ export async function manage(
               conversations: true,
               choices: rows.map((row) => choice(row, view)),
               hint: t(
-                "^R 이름 변경 · ^D/Del 삭제 · Enter 열기",
-                "^R Rename · ^D/Del Delete · Enter Open",
+                "^R 이름 변경 · ^D/Del 삭제 · Enter · Esc 취소",
+                "^R Rename · ^D/Del Delete · Enter · Esc cancel",
               ),
             },
             signal,
@@ -69,7 +72,8 @@ export async function manage(
     if (!value.includes(":")) return { id: value };
     const [op, id] = value.split(":");
     const row = rows.find((r) => r.id === id);
-    if (!row) throw new UserError(t("먼저 대화를 여세요.", "Open a conversation first."));
+    if (!row || (action && row.path !== current.file))
+      throw new UserError(t("먼저 대화를 여세요.", "Open a conversation first."));
     if (op === "rename") {
       const title =
         action?.arg ||
@@ -84,7 +88,7 @@ export async function manage(
             signal,
           )
         ).value;
-      const name = await editConversation(ws, row, { title, current });
+      const name = await editConversation(ws, row, { action: "rename", title, current });
       if (action) return { message: t(`이름 변경: ${name}`, `Renamed: ${name}`) };
     }
     if (op === "delete") {
@@ -108,7 +112,7 @@ export async function manage(
       );
       if (response.value === "delete") {
         signal.throwIfAborted();
-        await editConversation(ws, row, { current });
+        await editConversation(ws, row, { action: "delete" });
         if (current.file === row.path) view.deleted();
         if (action || rows.length === 1)
           return { message: t("대화를 삭제했습니다.", "Conversation deleted.") };

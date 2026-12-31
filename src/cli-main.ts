@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, realpath } from "node:fs/promises";
 import { basename } from "node:path";
 import { addAbortSignal } from "node:stream";
 import chalk from "chalk";
@@ -18,6 +18,7 @@ import {
   skillCommands,
   withGit,
 } from "./cli-knowledge.ts";
+import { cliLabel, selectLanguage } from "./cli-label.ts";
 import { failure, openKnowledge, openSearch, searchMode, searchModes, withSkills } from "./commands.ts";
 import {
   conversationOnly,
@@ -29,31 +30,93 @@ import {
   type Workspace,
   workspace,
 } from "./config.ts";
+import { koreanError } from "./error-language.ts";
 import type { Grants } from "./mcp.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "./profile.ts";
-import { explain, readBounded, redact, UserError } from "./safety.ts";
+import { explain, readBounded, redact, statIfPresent, UserError } from "./safety.ts";
 import type { Usage } from "./senpi.ts";
 import type { Answer } from "./tasks.ts";
 import { buildIndex, citation, type Evidence, MAX_NOTE, passage, readNote } from "./vault.ts";
 import { version } from "./version.ts";
 
+// Help is constructed before the parser runs its action hook.
+const args = process.argv.slice(2);
+function helpFlag(name: string) {
+  const i = args.findLastIndex((arg) => arg === name || arg.startsWith(`${name}=`));
+  return i < 0 ? undefined : args[i] === name ? args[i + 1] : args[i]?.slice(name.length + 1);
+}
+if (
+  args.includes("--help") ||
+  args.includes("-h") ||
+  args[0] === "help" ||
+  (!args.length && !process.stdin.isTTY)
+) {
+  try {
+    await selectLanguage({ home: helpFlag("--home"), lang: helpFlag("--lang") });
+  } catch (error) {
+    process.stderr.write(`${explain(error)}\n`);
+    process.exitCode = 1;
+  }
+}
 const command = new Command()
   .name(basename(process.argv[1] ?? "") === "ataraxia" ? "ataraxia" : "ata")
   .version(version, "-V")
   .version(version, "-v, --version")
-  .description("Ataraxia · Talk, research and revisit your Markdown notes.")
-  .option("-p, --print [question]", "ask once from text or stdin")
-  .option("-c, --continue", "continue the latest conversation in this folder")
-  .option("-r, --resume [id]", "choose a conversation or resume one by ID")
-  .option("--home <dir>", "profile and task directory (ATA_HOME)")
-  .option("--vault <dir>", "Markdown folder for this command (ATA_VAULT)")
-  .option("--model <provider/id>", "use this Senpi model for one session")
-  .option("--local", "disable model synthesis for this command")
-  .option("--project <name>", "limit this command to a saved project")
-  .option("--no-project", "ignore the project paired with this folder")
-  .option("--skill <name>", "apply an approved skill to this answer, repeatable", collect)
-  .option("--json", "machine-readable output")
-  .option("--lang <locale>", "interface language, en (default) or ko")
+  .description(
+    cliLabel(
+      "Ataraxia · Markdown 노트와 대화하고 조사하고 다시 살펴보세요.",
+      "Ataraxia · Talk, research and revisit your Markdown notes.",
+    ),
+  )
+  .option(
+    "-p, --print [question]",
+    cliLabel("텍스트나 표준 입력으로 한 번 질문", "ask once from text or stdin"),
+  )
+  .option(
+    "-c, --continue",
+    cliLabel("이 폴더의 최근 대화 이어가기", "continue the latest conversation in this folder"),
+  )
+  .option(
+    "-r, --resume [id]",
+    cliLabel("대화 선택 또는 ID로 이어가기", "choose a conversation or resume one by ID"),
+  )
+  .option(
+    "--home <dir>",
+    cliLabel("프로필 및 작업 폴더 (ATA_HOME)", "profile and task directory (ATA_HOME)"),
+  )
+  .option(
+    "--vault <dir>",
+    cliLabel(
+      "이번 명령에 사용할 Markdown 폴더 (ATA_VAULT)",
+      "Markdown folder for this command (ATA_VAULT)",
+    ),
+  )
+  .option(
+    "--model <provider/id>",
+    cliLabel("이번 세션의 Senpi 모델 지정", "use this Senpi model for one session"),
+  )
+  .option(
+    "--local",
+    cliLabel("이번 명령에서 모델 사용 안 함", "disable model synthesis for this command"),
+  )
+  .option(
+    "--project <name>",
+    cliLabel("저장된 프로젝트로 범위 제한", "limit this command to a saved project"),
+  )
+  .option(
+    "--no-project",
+    cliLabel("이 폴더와 연결된 프로젝트 무시", "ignore the project paired with this folder"),
+  )
+  .option(
+    "--skill <name>",
+    cliLabel("승인한 스킬 적용, 반복 가능", "apply an approved skill to this answer, repeatable"),
+    collect,
+  )
+  .option("--json", cliLabel("기계가 읽을 수 있는 출력", "machine-readable output"))
+  .option(
+    "--lang <locale>",
+    cliLabel("화면 언어: 한국어(ko) 또는 영어(en)", "interface language, en or ko (default: system)"),
+  )
   .showSuggestionAfterError(false)
   .exitOverride()
   .configureOutput({ writeErr: () => {} });
@@ -69,8 +132,9 @@ type Flags = Location & {
   resume?: string | boolean;
 };
 const flags = () => command.opts<Flags>();
-const koreanUI = () => (flags().lang ?? process.env.ATA_LANG ?? "en").toLowerCase().startsWith("ko");
-command.hook("preAction", (_, action) => {
+const koreanUI = () => cliLabel("ko", "en") === "ko";
+command.hook("preAction", async (_, action) => {
+  await selectLanguage(flags());
   const { print, continue: again, resume } = flags();
   const count = [print, again, resume].filter((v) => v !== undefined).length;
   if (count > 1 || (count && action !== command))
@@ -178,22 +242,27 @@ function interactive() {
 }
 
 command
-  .commandsGroup("Workspace")
+  .commandsGroup(cliLabel("작업 공간", "Workspace"))
   .command("init <folder>")
-  .description("Save a default folder and editable profile")
+  .description(
+    cliLabel("기본 폴더와 편집 가능한 프로필 저장", "Save a default folder and editable profile"),
+  )
   .action(async (folder: string) => {
     const ws = await initialize({ ...flags(), vault: folder });
     print({ vault: ws.vault, home: ws.home, state: ws.state }, [
-      chalk.cyan("Ready"),
+      chalk.cyan(cliLabel("준비 완료", "Ready")),
       redact(ws.vault),
-      `Profile  ${redact(ws.home)}`,
-      "Open with ata. Personalize with ata interview.",
+      cliLabel(`프로필  ${redact(ws.home)}`, `Profile  ${redact(ws.home)}`),
+      cliLabel(
+        "ata로 여세요. ata interview로 답변을 맞춤 설정하세요.",
+        "Open with ata. Personalize with ata interview.",
+      ),
     ]);
   });
 
 command
   .command("doctor")
-  .description("Check the folder and profile locally")
+  .description(cliLabel("폴더와 프로필을 로컬에서 점검", "Check the folder and profile locally"))
   .action(async () => {
     const { ws } = await scoped();
     const { notes, skipped, limited } = await buildIndex(ws, deadline(ws));
@@ -221,12 +290,21 @@ command
   });
 
 command
-  .commandsGroup("Find and use evidence")
+  .commandsGroup(cliLabel("근거 검색과 활용", "Find and use evidence"))
   .command("search <query...>")
-  .description("Rank local passages with line numbers")
-  .option("-n, --limit <number>", "maximum notes, 1–12")
-  .option("--mode <mode>", `${searchModes.join(", ")}; hybrid by default`)
-  .option("--embedding", "let hybrid also use your configured local embedding server")
+  .description(cliLabel("관련 구절을 줄 번호와 함께 표시", "Rank local passages with line numbers"))
+  .option("-n, --limit <number>", cliLabel("노트 최대 개수, 1~12", "maximum notes, 1–12"))
+  .option(
+    "--mode <mode>",
+    cliLabel(`${searchModes.join(", ")}; 기본값 hybrid`, `${searchModes.join(", ")}; hybrid by default`),
+  )
+  .option(
+    "--embedding",
+    cliLabel(
+      "통합 검색에 설정된 로컬 임베딩 서버도 사용",
+      "let hybrid also use your configured local embedding server",
+    ),
+  )
   .action(async (words: string[], opts: { limit?: string; mode?: string; embedding?: boolean }) => {
     const mode = searchMode(opts.mode ?? "hybrid");
     const access = await scoped(true);
@@ -236,7 +314,7 @@ command
     const result = await search(words.join(" "), { mode, limit, signal: deadline(ws) });
     const { items, notes, skipped, limited, methods, project } = result;
     print(result, [
-      evidence(items) || "No matching evidence.",
+      evidence(items) || cliLabel("일치하는 근거가 없습니다.", "No matching evidence."),
       chalk.dim(
         `${notes} notes · ${skipped} skipped${limited ? " · incomplete" : ""} · ${methods.join(" + ")}${project ? ` · ${redact(project)}` : ""}`,
       ),
@@ -244,9 +322,9 @@ command
   });
 command
   .command("read <path>")
-  .description("Read a Markdown file by relative path")
-  .option("--line <line>", "start at this line")
-  .option("--count <number>", "up to 200 lines")
+  .description(cliLabel("상대 경로로 Markdown 파일 읽기", "Read a Markdown file by relative path"))
+  .option("--line <line>", cliLabel("시작 줄", "start at this line"))
+  .option("--count <number>", cliLabel("최대 200줄", "up to 200 lines"))
   .action(async (path: string, opts: { line?: string; count?: string }) => {
     const note = await readNote((await scoped(true)).ws, path);
     const result = passage(note, integer(opts.line, 1, note.lines.length), integer(opts.count, 60, 200));
@@ -254,10 +332,10 @@ command
   });
 
 for (const [mode, description] of [
-  ["ask", "Answer from the selected Markdown folder"],
-  ["compose", "Draft from matching passages"],
-  ["verify", "Check a claim against your notes"],
-  ["research", "Look up public sources without saving"],
+  ["ask", cliLabel("선택한 Markdown 폴더에서 답변 찾기", "Answer from the selected Markdown folder")],
+  ["compose", cliLabel("관련 구절로 초안 작성", "Draft from matching passages")],
+  ["verify", cliLabel("노트와 주장 대조", "Check a claim against your notes")],
+  ["research", cliLabel("저장 없이 공개 출처 검색", "Look up public sources without saving")],
 ] as const) {
   command
     .command(`${mode} <query...>`)
@@ -305,15 +383,28 @@ type CaptureFlags = SuppliedText &
     reflection?: string;
     fields?: string;
   };
-withGit(command.commandsGroup("Save and inspect sources").command("capture <title-or-url>"))
-  .description("Save a web article or supplied text")
-  .option("--text <text>", "original Markdown or plain text")
-  .option("--file <file>", "original UTF-8 file")
-  .option("--stdin", "read original UTF-8 bytes from standard input")
-  .option("--source <url>", "original URL for supplied text")
-  .option("--template <name>", "configured note template")
-  .option("--reflection <text>", "personal interpretation, separate from the source")
-  .option("--fields <json>", "additional metadata as a JSON object")
+withGit(
+  command
+    .commandsGroup(cliLabel("원문 저장과 확인", "Save and inspect sources"))
+    .command("capture <title-or-url>"),
+)
+  .description(cliLabel("웹 문서 또는 입력한 텍스트 저장", "Save a web article or supplied text"))
+  .option("--text <text>", cliLabel("Markdown 또는 일반 텍스트 원문", "original Markdown or plain text"))
+  .option("--file <file>", cliLabel("UTF-8 원본 파일", "original UTF-8 file"))
+  .option(
+    "--stdin",
+    cliLabel("표준 입력에서 UTF-8 원문 읽기", "read original UTF-8 bytes from standard input"),
+  )
+  .option("--source <url>", cliLabel("제공한 텍스트의 원본 URL", "original URL for supplied text"))
+  .option("--template <name>", cliLabel("설정한 노트 템플릿", "configured note template"))
+  .option(
+    "--reflection <text>",
+    cliLabel("원문과 구분하여 저장할 개인 해석", "personal interpretation, separate from the source"),
+  )
+  .option(
+    "--fields <json>",
+    cliLabel("추가 메타데이터(JSON 객체)", "additional metadata as a JSON object"),
+  )
   .action(async (title: string, opts: CaptureFlags) => {
     const { ws } = await scoped();
     const approval = await git(ws, opts);
@@ -341,7 +432,9 @@ withGit(command.commandsGroup("Save and inspect sources").command("capture <titl
       budget,
     );
     print(result, [
-      chalk.cyan(result.created ? "Saved" : "Already saved"),
+      chalk.cyan(
+        result.created ? cliLabel("저장됨", "Saved") : cliLabel("이미 저장됨", "Already saved"),
+      ),
       redact(result.path),
       chalk.dim(result.snapshot),
     ]);
@@ -349,16 +442,16 @@ withGit(command.commandsGroup("Save and inspect sources").command("capture <titl
 
 command
   .command("provenance <path>")
-  .description("Verify saved originals and their URLs")
+  .description(cliLabel("저장된 원문과 URL 검증", "Verify saved originals and their URLs"))
   .action(async (path: string) => {
     const { ws } = await scoped();
     const info = await provenance(ws, path, deadline(ws));
     print(info, [
       info.title,
-      info.source ?? "Local source",
+      info.source ?? cliLabel("로컬 원문", "Local source"),
       ...(info.history?.map(
         (v) => `${v.valid ? "✓" : "!"} ${v.captured}  ${redact(v.path)}\n  ${v.sha256}`,
-      ) ?? [`File SHA-256  ${info.sha256}`]),
+      ) ?? [cliLabel(`파일 SHA-256  ${info.sha256}`, `File SHA-256  ${info.sha256}`)]),
     ]);
     if (info.history?.some((v) => !v.valid)) process.exitCode = 1;
   });
@@ -375,22 +468,30 @@ registerKnowledge({
 });
 
 command
-  .commandsGroup("Past work")
+  .commandsGroup(cliLabel("지난 작업", "Past work"))
   .command("sessions")
-  .description("List conversations for ata -r")
-  .option("-n, --limit <n>", "entries, up to 100")
+  .description(cliLabel("ata -r로 열 수 있는 대화 목록", "List conversations for ata -r"))
+  .option("-n, --limit <n>", cliLabel("표시 개수, 최대 100개", "entries, up to 100"))
   .action(async (opts: { limit?: string }) => {
-    const { sessions } = await import("./chat.ts");
-    const scope = (await resolveWorkspace(flags(), process.cwd())) ?? (await conversationOnly(flags()));
-    const rows = (await sessions(scope, signal))
+    const { conversations } = await import("./conversations.ts");
+    const home = homePath(flags());
+    const options = { ...flags(), home: (await statIfPresent(home)) ? await realpath(home) : home };
+    const scope = (await resolveWorkspace(options, process.cwd())) ?? (await conversationOnly(options));
+    const { ws } = await limited(scope, true);
+    const rows = (await conversations(ws, signal))
       .slice(0, integer(opts.limit, 20, 100))
-      .map(({ id, name, modified }) => ({ id, title: redact(name ?? "Untitled"), modified }));
-    print(rows, rows.length ? rows.map((r) => `${r.id}  ${r.title}`) : "No conversations yet.");
+      .map(({ id, title, modified }) => ({ id, title, modified }));
+    print(
+      rows,
+      rows.length
+        ? rows.map((r) => `${r.id}  ${r.title}`)
+        : cliLabel("저장된 대화가 없습니다.", "No conversations yet."),
+    );
   });
 command
   .command("history")
-  .description("Inspect recent work and provider metrics")
-  .option("-n, --limit <n>", "entries, up to 100")
+  .description(cliLabel("최근 작업과 제공자 사용량 보기", "Inspect recent work and provider metrics"))
+  .option("-n, --limit <n>", cliLabel("표시 개수, 최대 100개", "entries, up to 100"))
   .action(async (opts: { limit?: string }) => {
     const { history } = await import("./tasks.ts");
     const rows = await history(await selected(), integer(opts.limit, 20, 100), signal);
@@ -400,12 +501,12 @@ command
         ? rows.map(
             (row) => `${row.id}  ${row.status} · ${row.mode} · ${redact(row.query)} ${usage(row.usage)}`,
           )
-        : "No work recorded yet.",
+        : cliLabel("기록한 작업이 없습니다.", "No work recorded yet."),
     );
   });
 command
   .command("resume [id]")
-  .description("Retry an interruption (may cost tokens)")
+  .description(cliLabel("중단된 작업 재시도(토큰 사용 가능)", "Retry an interruption (may cost tokens)"))
   .action(async (id?: string) => {
     const { resume } = await import("./tasks.ts");
     const ws = await selected();
@@ -413,10 +514,13 @@ command
   });
 
 command
-  .commandsGroup("Models and preferences")
+  .commandsGroup(cliLabel("모델과 환경설정", "Models and preferences"))
   .command("login [provider]")
-  .description("Sign in through Senpi")
-  .option("--api-key", "prompt for a masked API key instead of OAuth")
+  .description(cliLabel("Senpi로 로그인", "Sign in through Senpi"))
+  .option(
+    "--api-key",
+    cliLabel("OAuth 대신 가려진 API 키 입력", "prompt for a masked API key instead of OAuth"),
+  )
   .action(async (provider: string | undefined, opts: { apiKey?: boolean }) => {
     interactive();
     const { model } = (await conversationOnly({ home: flags().home })).config;
@@ -461,7 +565,7 @@ command
       ko,
     );
     const next = model?.startsWith(`${result.provider}/`)
-      ? `Model · ${model}`
+      ? cliLabel(`모델 · ${model}`, `Model · ${model}`)
       : ko
         ? "ata models 와 ata model 로 모델을 선택하세요."
         : "Choose a model with ata models and ata model.";
@@ -486,7 +590,7 @@ command
   });
 command
   .command("account [provider]")
-  .description("List saved accounts without connecting")
+  .description(cliLabel("연결 없이 저장된 계정 표시", "List saved accounts without connecting"))
   .action(async (provider?: string) => {
     const { listAccounts } = await import("./cli-accounts.ts");
     const result = await listAccounts(
@@ -498,7 +602,7 @@ command
   });
 command
   .command("logout [provider]")
-  .description("Confirm sign-out of one saved account")
+  .description(cliLabel("저장한 계정 하나의 로그아웃 확인", "Confirm sign-out of one saved account"))
   .action(async (provider?: string) => {
     interactive();
     const { signOut } = await import("./cli-accounts.ts");
@@ -511,7 +615,9 @@ command
   });
 command
   .command("models [provider]")
-  .description("List available Senpi provider/model IDs")
+  .description(
+    cliLabel("사용 가능한 Senpi 제공자/모델 ID 목록", "List available Senpi provider/model IDs"),
+  )
   .action(async (provider?: string) => {
     const { models } = await import("./senpi.ts");
     const list = await models(provider, signal);
@@ -519,29 +625,32 @@ command
       list,
       list.length
         ? list.map(redact)
-        : "No matching models. Use ata login or configure Senpi models.json.",
+        : cliLabel(
+            "일치하는 모델이 없습니다. ata login 또는 Senpi models.json을 확인하세요.",
+            "No matching models. Use ata login or configure Senpi models.json.",
+          ),
     );
   });
 command
   .command("model [id]")
-  .description("Show, select or turn off a saved model")
+  .description(cliLabel("저장된 모델 표시·선택·해제", "Show, select or turn off a saved model"))
   .action(async (id?: string) => {
     if (id) await updateSetting(homePath(flags()), { model: id === "off" ? undefined : id });
     const scope = async () =>
       (await resolveWorkspace(flags(), process.cwd())) ?? (await conversationOnly(flags()));
     const model = id ?? (flags().local ? "off" : ((await scope()).config.model ?? "off"));
-    print({ model }, `Model · ${model}`);
+    print({ model }, cliLabel(`모델 · ${model}`, `Model · ${model}`));
   });
 
 command
   .command("interview")
-  .description("Personalize answers")
+  .description(cliLabel("답변 맞춤 설정", "Personalize answers"))
   .action(async () => {
     interactive();
     const ws = await selected();
     const { input, confirm } = await import("@inquirer/prompts");
     const answers: string[] = [];
-    const ko = (flags().lang ?? process.env.ATA_LANG ?? "en").toLowerCase().startsWith("ko");
+    const ko = koreanUI();
     for (const q of interview)
       answers.push(
         await input(
@@ -549,7 +658,8 @@ command
           { signal },
         ),
       );
-    if (!answers.some((a) => a.trim())) return print({ changed: false }, "No changes.");
+    if (!answers.some((a) => a.trim()))
+      return print({ changed: false }, cliLabel("변경 사항이 없습니다.", "No changes."));
     const addition = interviewText(answers);
     process.stdout.write(`\n${addition}\n\n`);
     const save = await confirm(
@@ -560,11 +670,24 @@ command
       { signal },
     );
     if (save) await revise(ws, "USER.md", addition);
-    print({ changed: save }, save ? "Saved. Undo with ata preferences --undo." : "No changes.");
+    print(
+      { changed: save },
+      save
+        ? cliLabel(
+            "저장했습니다. ata preferences --undo로 되돌리세요.",
+            "Saved. Undo with ata preferences --undo.",
+          )
+        : cliLabel("변경 사항이 없습니다.", "No changes."),
+    );
   });
 command
   .command("preferences")
-  .description("Show or undo an approved USER.md addition")
+  .description(
+    cliLabel(
+      "승인한 USER.md 추가 내용 표시 또는 실행 취소",
+      "Show or undo an approved USER.md addition",
+    ),
+  )
   .option("--undo")
   .action(async (opts: { undo?: boolean }) => {
     const ws = await selected();
@@ -573,26 +696,39 @@ command
   });
 command
   .command("memory [action] [value...]")
-  .description("Review, propose, approve or undo memory")
+  .description(cliLabel("기억 검토·제안·승인·실행 취소", "Review, propose, approve or undo memory"))
   .action(async (action = "show", parts: string[] = []) => {
     const ws = await selected();
     const value = parts.join(" ");
     if (action === "propose") {
       const id = await propose(ws, value);
-      return print({ id }, `Pending · ${id}\nReview with ata memory list.`);
+      return print(
+        { id },
+        cliLabel(
+          `검토 대기 · ${id}\nata memory list로 검토하세요.`,
+          `Pending · ${id}\nReview with ata memory list.`,
+        ),
+      );
     }
     if (action === "list") {
       const rows = await pending(ws);
       return print(
         rows,
-        rows.length ? rows.map((p) => `${p.id}  ${redact(p.text ?? "")}`) : "No pending proposals.",
+        rows.length
+          ? rows.map((p) => `${p.id}  ${redact(p.text ?? "")}`)
+          : cliLabel("검토할 제안이 없습니다.", "No pending proposals."),
       );
     }
     if (action === "approve" || action === "reject") {
       await decide(ws, value, action === "approve");
       return print(
         { action, id: value },
-        action === "approve" ? "Approved. Undo with ata memory undo." : "Rejected.",
+        action === "approve"
+          ? cliLabel(
+              "승인했습니다. ata memory undo로 되돌리세요.",
+              "Approved. Undo with ata memory undo.",
+            )
+          : cliLabel("거절했습니다.", "Rejected."),
       );
     }
     if (!["show", "undo"].includes(action))
@@ -603,13 +739,30 @@ command
   });
 
 command
-  .commandsGroup("Tools")
+  .commandsGroup(cliLabel("도구", "Tools"))
   .command("mcp")
-  .description("Serve read-only search and read on MCP stdio")
-  .option("--allow-research", "allow explicit public lookups")
-  .option("--allow-capture <draft.json>", "allow capture of one pre-approved draft")
-  .option("--host <name>", "limit this server to a host from ata host grant")
-  .option("--allow-embedding", "let semantic and hybrid use your local embedding server")
+  .description(
+    cliLabel(
+      "MCP 표준 입출력으로 읽기 전용 검색과 열람 제공",
+      "Serve read-only search and read on MCP stdio",
+    ),
+  )
+  .option("--allow-research", cliLabel("명시적인 공개 자료 검색 허용", "allow explicit public lookups"))
+  .option(
+    "--allow-capture <draft.json>",
+    cliLabel("미리 승인한 초안 하나의 저장 허용", "allow capture of one pre-approved draft"),
+  )
+  .option(
+    "--host <name>",
+    cliLabel("ata host grant로 승인한 호스트로 제한", "limit this server to a host from ata host grant"),
+  )
+  .option(
+    "--allow-embedding",
+    cliLabel(
+      "의미·통합 검색에 로컬 임베딩 서버 허용",
+      "let semantic and hybrid use your local embedding server",
+    ),
+  )
   .action(async (opts: Omit<Grants, "project">) => {
     const { project, local } = flags();
     if (local && opts.allowEmbedding) throw new UserError("Choose --local or --allow-embedding.");
@@ -623,11 +776,20 @@ command
 
 command
   .command("update")
-  .description("Check or install a stable release")
-  .option("--check", "check for a stable release without installing")
-  .option("--status", "show the local automatic update preference")
-  .option("--enable", "opt into automatic stable updates on terminal launch")
-  .option("--disable", "disable automatic updates")
+  .description(cliLabel("안정 버전 확인 또는 설치", "Check or install a stable release"))
+  .option(
+    "--check",
+    cliLabel("설치하지 않고 안정 버전 확인", "check for a stable release without installing"),
+  )
+  .option("--status", cliLabel("자동 업데이트 설정 표시", "show the local automatic update preference"))
+  .option(
+    "--enable",
+    cliLabel(
+      "터미널 시작 시 안정 버전 자동 업데이트 허용",
+      "opt into automatic stable updates on terminal launch",
+    ),
+  )
+  .option("--disable", cliLabel("자동 업데이트 끄기", "disable automatic updates"))
   .action(async (opts: Record<string, boolean>) => {
     const { update } = await import("./update.ts");
     const modes = (["enable", "disable", "check", "status"] as const).filter((k) => opts[k]);
@@ -664,10 +826,23 @@ async function openTerminal(folder?: string) {
   }
 }
 command
-  .argument("[input...]", "Markdown folder, or text after -p")
+  .argument(
+    "[input...]",
+    cliLabel("Markdown 폴더 또는 -p 뒤의 질문", "Markdown folder, or text after -p"),
+  )
   .addHelpText(
     "after",
-    `
+    cliLabel(
+      `
+예시
+  ata .                        현재 폴더 열기
+  ata -p "왜 멈췄나요?"         셸에서 한 번 질문
+  ata -r                       대화 선택
+  ata edit Note.md --file new.md          편집 미리보기, --confirm으로 적용
+  ata search "항구" --project alpha       프로젝트 검색
+
+Ataraxia에서 /로 명령을 보고 Ctrl+D로 종료합니다.`,
+      `
 Examples
   ata .                        Open the current folder
   ata -p "Why did we pause?"   Ask once from the shell
@@ -676,6 +851,7 @@ Examples
   ata search "harbor" --project alpha     Search one project
 
 Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
+    ),
   )
   .action(async (parts: string[]) => {
     const f = flags();
@@ -696,7 +872,7 @@ Inside Ataraxia, press / for commands or Ctrl+D to exit.`,
         const { converse } = await import("./chat.ts");
         const { replyText } = await import("./senpi.ts");
         const { reason } = await import("./reply-flow.ts");
-        const korean = (f.lang ?? process.env.ATA_LANG ?? "en").startsWith("ko");
+        const korean = koreanUI();
         const chat: Chat = { turns: [] };
         const { ws, project } = await limited(scope, true);
         let announced = 0;
@@ -765,8 +941,15 @@ try {
       error instanceof CommanderError
         ? { error: "Invalid arguments. Run ata --help for usage." }
         : failure(error);
-    const hint = result.draftId ? `\nReview it with ata drafts show ${result.draftId}` : "";
-    process.stderr.write(`${flags().json ? json(result) : chalk.red(result.error + hint)}\n`);
+    const hint = result.draftId
+      ? cliLabel(
+          `\nata drafts show ${result.draftId} 명령으로 검토하세요.`,
+          `\nReview it with ata drafts show ${result.draftId}`,
+        )
+      : "";
+    process.stderr.write(
+      `${flags().json ? json(result) : chalk.red(cliLabel(koreanError(result.error), result.error) + hint)}\n`,
+    );
     process.exitCode = signal.aborted ? 130 : 1;
   }
 } finally {

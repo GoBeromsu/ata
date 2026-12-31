@@ -9,9 +9,14 @@ import { clean, exclusive, hash, redact, statIfPresent, UserError } from "./safe
 
 // Each terminal owns one marker. Create while holding .run and keep until drafts are saved.
 export function presence() {
-  let active: string | undefined;
+  let active: { readonly path: string; readonly inode: number } | undefined;
   function close() {
-    if (active && realpathSync(active).normalize() === active.normalize()) unlinkSync(active);
+    if (
+      active &&
+      realpathSync(active.path).normalize() === active.path.normalize() &&
+      lstatSync(active.path).ino === active.inode
+    )
+      unlinkSync(active.path);
     active = undefined;
   }
   return {
@@ -20,7 +25,7 @@ export function presence() {
       const file = chat.file;
       if (!file) return;
       const marker = `${file}.open-${process.pid}`;
-      if (active === marker) return;
+      if (active?.path === marker) return;
       if (
         dirname(file) !== join(ws.state, "conversations") ||
         realpathSync(file).normalize() !== file.normalize() ||
@@ -29,7 +34,7 @@ export function presence() {
         throw new UserError("Unsafe conversation path.");
       writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
       close();
-      active = marker;
+      active = { path: marker, inode: lstatSync(marker).ino };
     },
   };
 }
@@ -82,12 +87,20 @@ async function owned(ws: Workspace, file: string) {
   return info.ino;
 }
 
-export async function conversations(ws: Workspace, signal: AbortSignal) {
-  const rows = await sessions(ws, signal);
+export type Listings = Awaited<ReturnType<typeof sessions>>;
+export async function conversations(ws: Workspace, signal: AbortSignal, initial?: Listings) {
+  const rows = initial ?? (await sessions(ws, signal));
+  const ids = new Set<string>();
+  const repeated = new Set<string>();
+  for (const row of rows) {
+    if (ids.has(row.id)) repeated.add(row.id);
+    ids.add(row.id);
+  }
   const result: Conversation[] = [];
   for (const row of rows) {
     signal.throwIfAborted();
     try {
+      if (repeated.has(row.id) || row.id.includes(":")) continue;
       const inode = await owned(ws, row.path);
       const chat = await readConversation(ws, row, signal);
       if (!chat.project && "chatScope" in ws) continue;
@@ -120,11 +133,15 @@ export async function conversations(ws: Workspace, signal: AbortSignal) {
 export async function editConversation(
   ws: Workspace,
   row: Conversation,
-  edit: { readonly title?: string; readonly current: Chat },
+  edit:
+    | { readonly action: "rename"; readonly title: string; readonly current: Chat }
+    | { readonly action: "delete" },
 ) {
-  const title = conversationTitle(edit.title ?? "");
-  if (edit.title !== undefined && (!title || redact(title) !== title))
+  const title = edit.action === "rename" ? conversationTitle(edit.title) : "";
+  if (edit.action === "rename" && (!title || redact(title) !== title))
     throw new UserError("Enter a title without credentials.");
+  // Even the lock must not be created through a substituted parent directory.
+  await owned(ws, row.path);
   return exclusive(
     `${row.path}.run`,
     async () => {
@@ -140,7 +157,7 @@ export async function editConversation(
         )
       )
         throw new UserError("Conversation changed. Reopen /sessions.");
-      if (edit.title === undefined) {
+      if (edit.action === "delete") {
         await remove(ws, row);
         return "";
       }
