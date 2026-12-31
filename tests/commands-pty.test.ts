@@ -5124,7 +5124,7 @@ for (const scenario of ["slow", "escape", "failure"]) {
     f.behavior.answer = "Finished here.";
     await term.enter("Find retrieval");
     if (scenario !== "failure") {
-      await term.see(/Searching notes\s+[0-4]s/);
+      await term.see(/The first search in this chat builds the index\.[\s\S]*Searching notes\s+[0-4]s/);
       if (scenario === "escape") term.send("\x1b");
       else await term.see(/Searching notes\s+[6-9]s/);
     }

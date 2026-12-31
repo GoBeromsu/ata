@@ -18,11 +18,25 @@ export function preview(raw: string) {
 export function paragraphBreak(text: string, delta: string) {
   if (!text || /\n\n$/u.test(text) || delta.startsWith("\n\n")) return "";
   const tail = text.match(/\S+$/u)?.[0] ?? "";
-  if (!preview(text).endsWith(tail) || /[:=]$/u.test(text)) return "";
+  const visible = preview(text);
   const joined = text + delta;
-  if (!preview(joined).startsWith(preview(text))) return "";
+  if (!preview(joined).startsWith(visible)) return "";
+  // preview holds even a harmless URL until the next whitespace. A URL
+  // with an unfinished user:password@ field must still stay together.
+  const link = tail.match(/^https?:\/\/([^/?#\s]+)(.*)$/iu);
+  if (link) {
+    const [, authority, path] = link;
+    if ((!path && authority?.includes(":")) || redact(tail + delta) !== tail + delta) return "";
+  } else if (!visible.endsWith(tail)) return "";
+  if (
+    /(?:authorization|api[-_]?key|(?:access_|refresh_)?token|password|secret)["']?\s*[:=]\s*["']?(?:bearer\s+)?$/iu.test(
+      text,
+    )
+  )
+    return "";
   const word = tail.toLowerCase();
   if (
+    word &&
     [
       "sk-",
       "ghp_",
@@ -45,10 +59,11 @@ export function paragraphBreak(text: string, delta: string) {
       "bearer",
       "access_token",
       "refresh_token",
-    ].some(
-      (label) =>
-        label.startsWith(word) && (word.length > 1 || label.startsWith(word + delta[0]?.toLowerCase())),
-    )
+    ].some((label) => {
+      if (!label.startsWith(word)) return false;
+      if (word === label) return label === "bearer" || /^[\s:="'/]/u.test(delta);
+      return label.startsWith(word + delta[0]?.toLowerCase());
+    })
   )
     return "";
   return text.endsWith("\n") || delta.startsWith("\n") ? "\n" : "\n\n";

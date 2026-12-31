@@ -63,6 +63,41 @@ test("Tool permissions: access lost during usage settlement prevents final persi
 const screen = (chat: Chat) =>
   conversation(chat, "", "", true, 120, palette(false, 0), (_, en) => en).join("\n");
 
+for (const before of [
+  "Let me check your notes:",
+  "https://x.invalid/page",
+  "노트를 찾아볼게요:",
+  "Let me look. ",
+  "I looked at the password",
+]) {
+  test(`Search paragraphs: ${before} starts a new paragraph after the tool`, async (t) => {
+    const f = await provider(t);
+    const chat: Chat = { turns: [] };
+    f.behavior.mode = "search";
+    f.behavior.beforeTool = before;
+    f.behavior.answer = "Search complete.";
+    const expected = `${before}\n\nSearch complete.`;
+    let live = "";
+    const done = await converse(f.ws, chat, "find retrieval", {
+      ...hooks(),
+      onText: (delta) => {
+        live += delta;
+      },
+    });
+    assert.equal(live, expected);
+    assert.equal(replyText(done.reply), expected);
+    assert.ok(chat.id);
+    const reopened = await restoreChat(f.ws, chat.id, hooks().signal);
+    const display = screen(reopened);
+    const rows = display.split("\n");
+    const first = rows.findIndex((row) => row.includes(before.trim()));
+    assert.ok(first >= 0, display);
+    assert.equal(rows[first + 1]?.trim(), "", display);
+    assert.ok(rows[first + 2]?.includes("Search complete."), display);
+    assert.equal((await previewSaveTurn(f.ws, { chat: reopened })).interpretation, expected);
+  });
+}
+
 test("Tool follow-up: show me more of that note can search again", async (t) => {
   const f = await provider(t),
     c: Chat = { turns: [] };
@@ -134,6 +169,8 @@ for (const [prefix, value] of [
   ["Key: sk-", "abcdEFGH0123456789abcdEFGH0123456789"],
   ["password: ", "hunter2secret99"],
   ["password: hunter", "2secret99"],
+  ["https://agent:private", "value@x.invalid/page"],
+  ["token:", "hidden-value"],
   ["Key: sk-abcdef", "98765432101234567890"],
   ["api_key=", "othersecret99"],
 ] as const) {

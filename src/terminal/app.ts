@@ -939,6 +939,17 @@ export async function terminal(options: Options, signal: AbortSignal) {
         );
       }
       const active = !!room.stop || !!busy;
+      if (room.cancelSearch) {
+        rows.push(
+          ...wrapTextWithAnsi(
+            t(
+              "이 대화의 첫 검색 때 색인을 만듭니다.",
+              "The first search in this chat builds the index.",
+            ),
+            w,
+          ).map((line) => p.quiet(line)),
+        );
+      }
       const elapsed =
         (performance.now() - (busy ? started : (room.searchStarted ?? room.started ?? started))) / 1000;
       const spin =
