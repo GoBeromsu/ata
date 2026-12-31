@@ -52,11 +52,6 @@ export class ScopeChanged extends UserError {
     this.project = project;
   }
 }
-export class SourceEdited extends UserError {
-  constructor() {
-    super("A source changed. Use /resume to ask again without the old text.");
-  }
-}
 export class PassingError extends UserError {
   readonly cause: Cause;
   readonly delay?: number;

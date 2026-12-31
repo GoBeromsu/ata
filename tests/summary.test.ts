@@ -63,7 +63,7 @@ test("Manual summary cannot send to a changed account, even when the original is
   assert.equal(f.requests.length, 1);
 });
 
-test("A source edited during summarization cannot survive through the summary or excerpts", async (t) => {
+test("Editing a source during summarization does not invalidate the spoken history", async (t) => {
   const options: { replyGate?: Promise<void> } = {};
   const f = await provider(t, options);
   const chat: Chat = { turns: [] };
@@ -88,8 +88,9 @@ test("A source edited during summarization cannot survive through the summary or
   }
   await done;
   assert.equal(f.requests.length, 4);
-  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_/);
-  assert.equal(chat.summary, undefined);
+  assert.match(JSON.stringify(f.requests.at(-1)), /PRIVATE_DIGEST/);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE/);
+  assert.equal(chat.summary?.text, "PRIVATE_DIGEST");
 });
 
 const send = () => ({ signal: AbortSignal.timeout(12000) });
@@ -141,7 +142,7 @@ test("Long chat sends all 60 markers before 80%, then remembers the first fact u
   assert.equal(f.requests.length, 64);
 });
 
-test("A withdrawn source excludes both the summary and every answer based on it", async (t) => {
+test("A withdrawn source excludes a covering summary but not later speech", async (t) => {
   const f = await provider(t);
   let exclude: string[] = [];
   const ws = withScope(f.ws, () => ({ project: { exclude } }));
@@ -160,7 +161,9 @@ test("A withdrawn source excludes both the summary and every answer based on it"
   f.behavior.answer = "fresh";
   f.behavior.onStart = () => {};
   await converse(ws, chat, "next", send());
-  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_|CLASSIFIED/);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_SUMMARY|CLASSIFIED|PRIVATE_PASSAGE/);
+  assert.match(JSON.stringify(f.requests.slice(5)), /PRIVATE_REPLY/);
+  assert.doesNotMatch(JSON.stringify(f.requests.slice(5)), /PRIVATE_SUMMARY|CLASSIFIED|PRIVATE_PASSAGE/);
 });
 
 for (const mode of ["expired", "oversized", "stall", "abort"]) {

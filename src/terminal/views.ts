@@ -13,7 +13,6 @@ import { type AuditItem, type AuditReport, formatFindings } from "../audit.ts";
 import type { Receipt, Source } from "../capture.ts";
 import { activePending, type Chat, needsRecovery } from "../chat.ts";
 import type { Difference, DraftDetail, draftList, Failure, openSearch } from "../commands.ts";
-import { maySendVersion } from "../context.ts";
 import { koreanError } from "../error-language.ts";
 import type { ChangePreview, HistoryEntry } from "../history.ts";
 import { interview } from "../profile.ts";
@@ -35,7 +34,6 @@ import {
   spaces,
   type Translate,
 } from "./design.ts";
-import { contextLoss, versionNotice } from "./history-notices.ts";
 import { plainSources, sourceBlock, transformedSources } from "./selection.ts";
 import { hardBreaks, layouts, ranges } from "./transcript.ts";
 
@@ -249,8 +247,8 @@ function sections(t: Translate) {
       "Wheel: three rows. Drag more than one cell to copy the source. Clicks and double-clicks do not copy. For native selection, drag with Fn in Terminal.app, Option in iTerm2, Option in VS Code after enabling terminal.integrated.macOptionClickForcesSelection, or usually Shift elsewhere.",
     ),
     t(
-      "빈 입력란에서 Ctrl+F 또는 /find 로 대화 검색, Enter 이전, ↑ 다음, Esc 맨 아래. Ctrl+O로 긴 글을 펼칩니다. 수정·이동·삭제된 노트에 근거한 대화는 접근 권한이 있으면 화면에 남지만 모델에 보내지 않습니다. 별도 대화에 노트 기반 답변은 공유하지 않습니다.",
-      "Ctrl+F on empty input or /find searches this chat. Enter older, ↑ newer, Esc bottom. Ctrl+O expands long messages. Answers based on edited, moved or deleted notes stay visible while access allows, but are not sent. Side chats do not receive note-based answers.",
+      "빈 입력란에서 Ctrl+F 또는 /find 로 대화 검색, Enter 이전, ↑ 다음, Esc 맨 아래. Ctrl+O로 긴 글을 펼칩니다. 일반 대화는 인용 없이도 이어집니다. 노트가 필요할 때만 검색합니다. 출처를 확인하려면 /ask를 쓰세요.",
+      "Ctrl+F on empty input or /find searches this chat. Enter older, ↑ newer, Esc bottom. Ctrl+O expands long messages. Chat needs no citations. Notes are searched only when needed. Use /ask for checked sources.",
     ),
     t(
       "답변 중 Enter로 최대 20개까지 대기합니다. ↑로 마지막 메시지 수정, Alt+↑↓로 선택, Enter 수정, Del 삭제, Ctrl+↑↓ 순서 변경, Ctrl+N 다음 메시지 바로 전송. Ctrl+Shift+↑/↓로 질문 사이를 이동합니다.",
@@ -628,9 +626,7 @@ export function conversation(
       : chat.turns[summary.count - 1]);
   function divider() {
     if (!summary) return;
-    const ids = new Set(
-      chat.turns.filter((turn) => !turn.version || maySendVersion(turn.version)).slice(0, summary.count),
-    );
+    const ids = new Set(chat.turns.slice(0, summary.count));
     const numbers = ordered.flatMap((turn, i) => ("reply" in turn && ids.has(turn) ? [i + 1] : []));
     const n = ranges(numbers);
     rows.push(p.line("─".repeat(w)));
@@ -650,22 +646,26 @@ export function conversation(
       "",
     );
   }
-  let previousEdit: string | undefined;
-  const explained = chat.turns.some((turn) => turn.omissions?.stale);
-  let previousLoss: string[] = [];
+  let previousLoss = "";
   for (const turn of ordered) {
     finish();
     const id = "reply" in turn ? turn.turnId : turn.id;
     activeTurn = id;
     if (id) starts.set(id, rows.length);
     boundaries = [];
-    const edited = "reply" in turn ? versionNotice(turn.version, t, explained) : undefined;
-    const showEdit = edited !== previousEdit ? edited : undefined;
-    previousEdit = edited;
-    const loss = "reply" in turn ? contextLoss(turn.omissions, t) : [];
-    const added = loss.filter((reason) => !previousLoss.includes(reason));
+    const omitted = "reply" in turn ? turn.omissions : undefined;
+    const loss = omitted?.compressed.length
+      ? t(
+          "모델에는 이전 대화의 일부를 발췌해서 보냅니다.",
+          "The model receives extracts of some earlier turns.",
+        )
+      : omitted?.omitted
+        ? t("일부 대화가 문맥 한도를 넘었습니다.", "Some earlier turns do not fit in context.")
+        : omitted?.shortSummary
+          ? t("요약의 일부만 보냅니다.", "The model receives only part of the summary.")
+          : "";
+    const notice = loss === previousLoss ? "" : loss;
     previousLoss = loss;
-    const notice = [showEdit, ...added].join("\n");
     const cached = "reply" in turn && rendered.get(turn);
     if (
       cached &&
@@ -690,42 +690,30 @@ export function conversation(
       if (turn.fragment) answer(turn.fragment);
       for (const row of boundaries) breaks.add(row);
       if (turn.id === activeId) continue;
-      const hint =
-        turn.review === "citation"
-          ? t(
-              "인용을 확인할 수 없어 거부됨 · /resume 으로 재시도",
-              "Rejected: unverified citation. /resume to retry.",
-            )
-          : turn.cancelled && turn.unchecked && !turn.fragment
-            ? t(
-                "중단됨. 출처 확인 전이라 아직 표시할 수 없습니다. /resume 으로 다시 시도하세요.",
-                "Stopped before source checks finished. Nothing could be shown yet. /resume to retry.",
-              )
-            : turn.cancelled
+      const hint = turn.cancelled
+        ? t(
+            "중단됨. 다른 질문을 하거나 /resume 으로 다시 시도하세요.",
+            "Stopped. Ask something else, or /resume to try again.",
+          )
+        : turn.failureCode === "model_not_found"
+          ? t("/model 에서 다른 모델을 선택하세요.", "Choose another model with /model.")
+          : needsRecovery(turn)
+            ? t("전송 보류 · /resume", "Not sent · /resume")
+            : turn.fragment
               ? t(
-                  "중단됨. 다른 질문을 하거나 /resume 으로 다시 시도하세요.",
-                  "Stopped. Ask something else, or /resume to try again.",
+                  `연결이 끊겼습니다${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume 으로 다시 시도하세요.`,
+                  `Interrupted${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume to try again.`,
                 )
-              : turn.failureCode === "model_not_found"
-                ? t("/model 에서 다른 모델을 선택하세요.", "Choose another model with /model.")
-                : needsRecovery(turn)
-                  ? t("전송 보류 · /resume", "Not sent · /resume")
-                  : turn.fragment
-                    ? t(
-                        `연결이 끊겼습니다${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume 으로 다시 시도하세요.`,
-                        `Interrupted${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume to try again.`,
-                      )
-                    : t("응답 없음 · /resume 으로 재시도", "No reply · /resume to try again");
+              : t("응답 없음 · /resume 으로 재시도", "No reply · /resume to try again");
       for (const line of wrapTextWithAnsi(hint, w - 3)) rows.push(`   ${p.quiet(line)}`);
       rows.push("");
       continue;
     }
     const body = turn.reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
     answer(fold(body));
-    if (showEdit) for (const line of wrapTextWithAnsi(showEdit, w - 3)) rows.push(`   ${p.warm(line)}`);
     const cited = new Set([...body.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
     for (const [i, ref] of turn.sources.entries()) {
-      if (!expanded && !cited.has(i + 1)) continue;
+      if (!cited.has(i + 1)) continue;
       rows.push(`   ${p.accent(`[${i + 1}]`)} ${p.quiet(clipped(redact(ref.title), w - 10))}`);
       if (expanded)
         for (const line of wrapTextWithAnsi(redact(citation({ ...ref, text: "" })), w - 6))
@@ -736,9 +724,8 @@ export function conversation(
         `   ${p.warm(t("일부 노트만 검색했습니다.", "Search covered only part of this folder."))}`,
       );
     const o = turn.omissions;
-    for (const message of added)
-      rows.push(...wrapTextWithAnsi(message, w).map((line) => p.warm(line)), "");
-    if (o && (o.failed || o.invalid || (added.length && o.compressed.length))) {
+    if (notice) rows.push(...wrapTextWithAnsi(notice, w).map((line) => p.warm(line)), "");
+    if (o && (o.failed || o.invalid || (notice && o.compressed.length))) {
       const notice = o.failure
         ? failureText(o.failure, t)
         : o.failed
@@ -766,10 +753,10 @@ export function conversation(
           );
       }
     }
-    if (expanded && o && (o.compressed.length || o.omitted || o.restricted || o.excerpts)) {
+    if (expanded && o && (o.compressed.length || o.omitted || o.restricted)) {
       const label = t(
-        `문맥 · 압축 ${o.compressed.length} · 생략 ${o.omitted} · 권한 제외 ${o.restricted} · 발췌 제외 ${o.excerpts}`,
-        `Context · compressed ${o.compressed.length} · omitted ${o.omitted} · restricted ${o.restricted} · excerpts removed ${o.excerpts}`,
+        `문맥 · 압축 ${o.compressed.length} · 생략 ${o.omitted} · 권한 제외 ${o.restricted}`,
+        `Context · compressed ${o.compressed.length} · omitted ${o.omitted} · restricted ${o.restricted}`,
       );
       for (const line of wrapTextWithAnsi(label, w - 3)) rows.push(`   ${p.warm(line)}`);
     }
@@ -806,7 +793,15 @@ export function conversation(
     if (turn === boundary) divider();
   }
   if (chat.restricted)
-    rows.push(`   ${p.warm(t(`권한 제외 ${chat.restricted}`, `Restricted turns: ${chat.restricted}`))}`);
+    rows.push(
+      ...wrapTextWithAnsi(
+        t(
+          `접근 권한으로 대화 ${chat.restricted}개를 제외했습니다.`,
+          `Restricted turns: ${chat.restricted}. Access rules prevent sharing them.`,
+        ),
+        w,
+      ).map((line) => p.warm(line)),
+    );
   if (!activeId && (draft || (!pending.length && chat.pending))) {
     user(draft || chat.pending || "");
     if (live) answer(live);
@@ -1023,6 +1018,8 @@ export function savePage(preview: SavePreview, t: Translate): Page {
     fingerprint(c.digest),
   ];
   const warnings = [];
+  if (preview.plain)
+    warnings.push(t("확인한 출처가 없는 답변입니다.", "Answer without a checked source."));
   if (!ready)
     warnings.push(
       t(

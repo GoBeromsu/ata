@@ -131,7 +131,7 @@ test("Rule overflow sends nothing and both unanswered IDs remain independently s
   assert.ok(!screen(restored).includes(second.id));
 });
 
-test("Revocation filters excerpts, uncited derivatives and restored history before replay", async (t) => {
+test("Revocation hides only the direct reader, including on restore", async (t) => {
   const f = await provider(t);
   let exclude: string[] = [];
   const ws = withScope(f.ws, () => ({ project: { exclude } }));
@@ -142,25 +142,31 @@ test("Revocation filters excerpts, uncited derivatives and restored history befo
   assert.ok(chat.id);
   f.behavior.answer = "SENSITIVE_DERIVED";
   await converse(ws, chat, "follow-up", options());
-  assert.match(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE/);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE/);
   f.behavior.answer = "safe";
   const background = chat.turns;
   await converse(ws, { turns: [] }, "aside", { ...options(), background });
-  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /SENSITIVE|PRIVATE_PASSAGE/);
+  assert.match(JSON.stringify(f.requests.at(-1)), /SENSITIVE_RESULT.*SENSITIVE_DERIVED/);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE/);
   exclude = ["Evidence.md"];
   const live = await converse(ws, chat, "next", options());
-  assert.equal(live.omissions?.restricted, 2);
-  assert.doesNotMatch(screen(chat), /SENSITIVE|Learning/);
+  assert.equal(live.omissions?.restricted, 1);
+  assert.doesNotMatch(screen(chat), /SENSITIVE_RESULT|SENSITIVE_QUERY|Learning/);
+  assert.match(screen(chat), /SENSITIVE_DERIVED/);
   const restored = await restoreChat(ws, chat.id, options().signal);
   assert.deepEqual(
     restored.turns.map((turn) => turn.query),
-    ["next"],
+    ["follow-up", "next"],
   );
   await converse(ws, restored, "last", options());
-  assert.doesNotMatch(JSON.stringify(f.requests.slice(-2)), /SENSITIVE|PRIVATE_PASSAGE|Evidence\.md/);
+  assert.doesNotMatch(
+    JSON.stringify(f.requests.slice(-2)),
+    /SENSITIVE_RESULT|SENSITIVE_QUERY|PRIVATE_PASSAGE|Evidence\.md/,
+  );
+  for (const packet of f.requests.slice(-2)) assert.match(JSON.stringify(packet), /SENSITIVE_DERIVED/);
 });
 
-test("A changed note removes the live excerpt, and switching projects requires a new chat", async (t) => {
+test("A changed note keeps the answer, and switching projects requires a new chat", async (t) => {
   const f = await provider(t);
   let project = "alpha";
   const ws = withChatScope(f.ws, () => ({ project, revision: "1" }));
@@ -172,8 +178,9 @@ test("A changed note removes the live excerpt, and switching projects requires a
   await writeFile(join(ws.vault, "Evidence.md"), "replaced");
   f.behavior.answer = "answer";
   const next = await converse(ws, chat, "next", options());
-  assert.equal(next.omissions?.excerpts, 1);
-  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /SENSITIVE|PRIVATE_PASSAGE/);
+  assert.equal(next.omissions?.restricted, 0);
+  assert.match(JSON.stringify(f.requests.at(-1)), /SENSITIVE/);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE/);
   project = "beta";
   await assert.rejects(converse(ws, chat, "switch", options()), /\/new/);
   await assert.rejects(restoreChat(ws, chat.id, options().signal), /\/new/);

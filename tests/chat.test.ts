@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type Chat, context, converse, restoreChat, sessions } from "../src/chat.ts";
+import { type Chat, converse, restoreChat, sessions } from "../src/chat.ts";
 import { withChatScope } from "../src/context.ts";
 import { withScope } from "../src/scope.ts";
 import { replyText } from "../src/senpi.ts";
@@ -89,7 +89,7 @@ test("Reply retry recovers automatically after a 429 on the same question", asyn
 });
 
 for (const state of ["open", "reopened"])
-  test(`Revoked history hides interrupted derivatives but allows a clean explicit resume (${state})`, async (t) => {
+  test(`Revocation preserves an independent fragment and a clean explicit resume (${state})`, async (t) => {
     const f = await provider(t);
     let exclude: string[] = [];
     const ws = withScope(f.ws, () => ({ project: { exclude } }));
@@ -115,7 +115,7 @@ for (const state of ["open", "reopened"])
     const count = f.requests.length;
     exclude = ["Evidence.md"];
     const saved = await restoreChat(ws, chat.id, turn().signal);
-    assert.equal(saved.unanswered?.[0]?.fragment, undefined);
+    assert.equal(saved.unanswered?.[0]?.fragment, "Sensitive derivative\n");
     const target = state === "open" ? chat : saved;
     let visible: string | undefined;
     f.behavior.onStart = () => {
@@ -124,15 +124,13 @@ for (const state of ["open", "reopened"])
     f.behavior.mode = "answer";
     f.behavior.answer = "Fresh reply";
     const fresh = await converse(ws, target, row.query, { ...turn(), resumeId: row.id });
-    assert.equal(visible, undefined);
+    assert.equal(visible, "Sensitive derivative\n");
     assert.equal(fresh.turnId, row.id);
     assert.equal(f.requests.length, count + 1);
     const sent = JSON.stringify(f.requests.at(-1));
     assert.match(sent, /Interrupted/);
-    assert.doesNotMatch(
-      sent,
-      /Sensitive derivative|PRIVATE_PASSAGE|Derived|From the notes|Find retrieval/,
-    );
+    assert.doesNotMatch(sent, /Sensitive derivative|PRIVATE_PASSAGE|From the notes|Find retrieval/);
+    assert.match(sent, /Derived/);
   });
 
 test("Queue policy: changed access rules block even an unrelated pending send", async (t) => {
@@ -165,10 +163,9 @@ test("Queue policy: edit during retry excludes stale evidence but sends the ques
   });
   await Promise.all(writes);
   assert.equal(f.requests.length, 4);
-  assert.doesNotMatch(
-    JSON.stringify(f.requests.at(-1)),
-    /PRIVATE_PASSAGE|Retrieved evidence|Find retrieval/,
-  );
+  const sent = JSON.stringify(f.requests.at(-1));
+  assert.doesNotMatch(sent, /PRIVATE_PASSAGE/);
+  assert.match(sent, /Find retrieval.*Retrieved evidence/);
 });
 
 test("Queue policy: retry stops on changed access rules even without notes", async (t) => {
@@ -202,7 +199,7 @@ test("Queue policy: zero retry delay still counts down one second", async (t) =>
   assert.equal(clock.now(), 3000);
 });
 
-test("Queue policy: stopping just after citation checks keeps checked text as a fragment", async (t) => {
+test("Queue policy: stopping a searched reply keeps displayed text as a fragment", async (t) => {
   const f = await provider(t);
   const chat: Chat = { turns: [] };
   const stop = new AbortController();
@@ -401,7 +398,7 @@ test("A side question sees a stable transcript, has no tools and never joins the
   const side: Chat = { turns: [] };
   f.behavior.answer = "MAIN_ANSWER";
   await converse(f.ws, main, "MAIN_INPUT", turn());
-  const background = context(main.turns);
+  const background = main.turns.slice();
   const parent = { id: main.id, binding: main.binding };
   const started = Promise.withResolvers<void>();
   f.behavior.onStart = started.resolve;
@@ -431,52 +428,44 @@ test("A side question sees a stable transcript, has no tools and never joins the
   assert.equal((await restoreChat(f.ws, main.id, turn().signal)).pending, undefined);
 });
 
-test("Failed row: two rejected source checks do not consume account recovery", async (t) => {
+test("Unknown chat numbers complete without entering account recovery", async (t) => {
   const f = await provider(t);
   const chat: Chat = { turns: [] };
   f.behavior.answer = "Wrong [7]";
   for (let i = 0; i < 2; i++) {
     f.behavior.mode = "search";
-    await assert.rejects(
-      converse(f.ws, chat, "retrieval", { ...turn(), resumeId: chat.unanswered?.[0]?.id }),
-      /unknown citations/,
-    );
+    const completed = await converse(f.ws, chat, "retrieval", turn());
+    assert.equal(replyText(completed.reply), "Wrong [7]");
+    assert.equal(chat.unanswered?.length, 0);
   }
-  const id = chat.unanswered?.[0]?.id;
-  assert.ok(id && chat.id);
+  assert.ok(chat.id);
   const saved = await restoreChat(f.ws, chat.id, turn().signal);
   f.behavior.answer = "Corrected";
-  const result = await converse(f.ws, saved, "retrieval", { ...turn(), resumeId: id });
-  assert.equal(result.turnId, id);
+  assert.equal(saved.turns.length, 2);
+  await converse(f.ws, saved, "retrieval", turn());
+  assert.equal(f.requests.length, 5);
 });
 
-test("An unsupported evidence citation fails closed and preserves source access", async (t) => {
+test("An unknown chat number streams as text without linking an unrelated source", async (t) => {
   const f = await provider(t);
   f.behavior.mode = "search";
   f.behavior.answer = "Unfounded [95]";
-  let found = "";
   let stream = "";
   const chat: Chat = { turns: [] };
-  await assert.rejects(
-    converse(f.ws, chat, "retrieval", {
-      ...turn(),
-      onText: (s) => {
-        stream += s;
-      },
-      onSources: (rows) => {
-        found = rows[0]?.path ?? "";
-      },
-    }),
-    /unknown citations/,
-  );
-  assert.equal(stream, "");
-  assert.equal(found, "Evidence.md");
+  await converse(f.ws, chat, "retrieval", {
+    ...turn(),
+    onText: (s) => {
+      stream += s;
+    },
+  });
+  assert.equal(stream, "Unfounded [95]");
   assert.ok(chat.file);
-  assert.doesNotMatch(await readFile(chat.file, "utf8"), /Unfounded|PRIVATE_PASSAGE/);
-  assert.equal(chat.turns.length, 0);
+  assert.doesNotMatch(await readFile(chat.file, "utf8"), /PRIVATE_PASSAGE/);
+  assert.equal(chat.turns.length, 1);
+  assert.deepEqual(chat.turns[0]?.sources, []);
 });
 
-test("Only the cited passage carries into the next live turn. Private threads and saved sessions never receive it", async (t) => {
+test("Main and side chat share the answer but never replay its passages", async (t) => {
   const f = await provider(t);
   const chat: Chat = { turns: [] };
   f.behavior.mode = "search-read";
@@ -491,11 +480,11 @@ test("Only the cited passage carries into the next live turn. Private threads an
   assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE|Nearby paragraph/);
   f.behavior.answer = "They used spaced intervals [1].";
   const answer = await converse(f.ws, chat, "How did they space it?", turn());
-  assert.equal(answer.sources[0]?.path, "Evidence.md");
+  assert.deepEqual(answer.sources, []);
   assert.equal(answer.usage?.tools, 0);
   const sent = JSON.stringify(f.requests.at(-1));
-  assert.match(sent, /PRIVATE_PASSAGE/);
-  assert.doesNotMatch(sent, /Nearby paragraph|Off the record/);
+  assert.match(sent, /The first interval was short \[1\]/);
+  assert.doesNotMatch(sent, /PRIVATE_PASSAGE|Nearby paragraph|Off the record/);
   f.behavior.answer = "See you!";
   const goodbye = await converse(f.ws, chat, "Bye", turn());
   assert.deepEqual(goodbye.sources, []);

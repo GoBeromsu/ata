@@ -480,14 +480,10 @@ test("Queue policy: a note edit during the current answer does not strand the ne
     gate.resolve();
   }
   await term.see(/Following question[\s\S]*Independent answer/);
-  const edited = await term.see(
-    /Retrieved evidence[\s\S]*earlier version of Evidence.md[\s\S]*Stale output/,
-  );
-  assert.equal(edited.match(/earlier version/g)?.length, 1);
-  assert.doesNotMatch(
-    JSON.stringify(f.requests.at(-1)),
-    /PRIVATE_PASSAGE|Retrieved evidence|Stale output/,
-  );
+  const edited = await term.see(/Retrieved evidence[\s\S]*Stale output/);
+  assert.doesNotMatch(edited, /earlier version/);
+  assert.match(JSON.stringify(f.requests.at(-1)), /Retrieved evidence.*Stale output/);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE/);
   assert.equal(f.requests.length, 4);
   await term.close();
 });
@@ -549,28 +545,28 @@ test("Failed row: a rule change during a reply restores the original turn", asyn
   await term.close();
 });
 
-test("Failed row: rejected citations remain marked after reopening", async (t) => {
+test("Chat: unknown numbers remain plain text after reopening", async (t) => {
   const f = await provider(t);
   f.behavior.answer = "Unsupported [7]";
   const term = await launch(t, f, chatFlags, 120);
   await term.enter("Cite");
-  await term.see(/No source was retrieved/);
+  await term.see(/Unsupported \[7\][\s\S]*Type your message/);
   await term.close();
   const next = await launch(t, f, ["-c"], 120);
   const grid = await next.see(/Cite[\s\S]*Type your message/);
-  assert.match(grid, /Rejected.*citation/);
+  assert.match(grid, /Unsupported \[7\]/);
+  assert.doesNotMatch(grid, /Rejected|\/open 7/);
   assert.doesNotMatch(grid, /Interrupted/);
   await next.close();
 });
 
-test("Failed row: stopping during source checks acknowledges visible text", () => {
+test("Failed row: stopping during a reply acknowledges visible text", () => {
   const row = {
     query: "Find",
     at: 1,
     id: "turn",
     attempt: 1,
     cancelled: true,
-    unchecked: true,
     fragment: "Let me look.",
   };
   const grid = conversation(
@@ -639,7 +635,7 @@ test("Queue policy: a long wait gives local time and date across midnight", asyn
   await term.close();
 });
 
-test("Queue policy: Ctrl+N after an edit omits the old answer and still sends", async (t) => {
+test("Queue policy: Ctrl+N after an edit keeps the old answer and still sends", async (t) => {
   const f = await provider(t);
   f.behavior.mode = "search";
   const term = await launch(t, f, chatFlags, 120, 35);
@@ -656,10 +652,8 @@ test("Queue policy: Ctrl+N after an edit omits the old answer and still sends", 
   term.send("\x0e");
   await term.see(/Fresh result[\s\S]*Type your message/);
   assert.match(JSON.stringify(f.requests.at(-1)), /Send now/);
-  assert.doesNotMatch(
-    JSON.stringify(f.requests.at(-1)),
-    /Find retrieval|PRIVATE_PASSAGE|Retrieved evidence/,
-  );
+  assert.match(JSON.stringify(f.requests.at(-1)), /Find retrieval.*Retrieved evidence/);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE/);
   await term.close();
 });
 
@@ -684,7 +678,7 @@ test("Queue policy: changing live rules before steering keeps all waiting text",
   await term.close();
 });
 
-test("Queue policy: an old excluded answer does not block a new queue after reopen", async (t) => {
+test("Queue policy: edited notes leave speech intact in a new queue after reopen", async (t) => {
   const options: { replyGate?: Promise<void> } = {};
   const f = await provider(t, options);
   f.behavior.mode = "search";
@@ -708,10 +702,10 @@ test("Queue policy: an old excluded answer does not block a new queue after reop
   }
   await next.see(/Clean reply[\s\S]*Next question[\s\S]*Clean reply/);
   assert.equal(f.requests.length, 4);
-  assert.doesNotMatch(
-    JSON.stringify(f.requests.slice(2)),
-    /Find retrieval|PRIVATE_PASSAGE|Retrieved evidence/,
-  );
+  for (const packet of f.requests.slice(2)) {
+    assert.match(JSON.stringify(packet), /Find retrieval.*Retrieved evidence/);
+    assert.doesNotMatch(JSON.stringify(packet), /PRIVATE_PASSAGE/);
+  }
   await next.close();
 });
 
@@ -727,7 +721,7 @@ test("Queue policy: twenty wait and the next stays editable", async (t) => {
   await term.close();
 });
 
-test("Queue policy: unchecked note answers show progress and explain a stop", async (t) => {
+test("Queue policy: searched answers stream and keep their visible text on stop", async (t) => {
   const f = await provider(t);
   f.behavior.mode = "search";
   f.behavior.onStart = () => {
@@ -736,10 +730,10 @@ test("Queue policy: unchecked note answers show progress and explain a stop", as
   f.behavior.pieces = ["Unchecked note result [1]\n"];
   const term = await launch(t, f, chatFlags, 120);
   await term.enter("Find retrieval");
-  await term.see(/Checking sources/);
+  await term.see(/Unchecked note result \[1\]/);
   term.send("\x1b");
-  await term.see(/Stopped[\s\S]*nothing could be shown yet/i);
-  assert.doesNotMatch(term.bytes(), /Unchecked note result/);
+  await term.see(/Unchecked note result[\s\S]*Stopped/);
+  assert.doesNotMatch(term.bytes(), /PRIVATE_PASSAGE|Checking sources/);
   await term.close();
 });
 

@@ -9,6 +9,6 @@
 
 ### Fixed
 
-- Stopped and interrupted replies keep their position and visible text while sources remain current. Note answers appear only after source checks. Esc puts waiting messages back in the input.
-- Editing a note no longer blocks the queue or `/resume`. Retries omit outdated or inaccessible history. Retrying an unchanged failed draft after reopening answers the original question and continues the queue on success.
+- Chat streams replies even after a note search. It no longer attaches passages from a previous search to the next question. Esc puts waiting messages back in the input.
+- Editing a note no longer blocks the queue or `/resume`. Retrying an unchanged failed draft after reopening answers the original question and continues the queue on success.
 - Ordinary counts such as `token: 4k` no longer look like credentials. One-time codes and grouped credential numbers stay private.

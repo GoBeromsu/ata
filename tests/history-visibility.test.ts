@@ -11,11 +11,9 @@ import { provider } from "./provider.ts";
 const hooks = () => ({ signal: AbortSignal.timeout(12000) });
 const screen = (c: Chat) =>
   conversation(c, "", "", false, 120, palette(false, 0), (_, en) => en).join("\n");
-// The alternate run changes the one policy function in an isolated test process.
-const share = process.env.ATA_TEST_VERSION_OUTCOME === "yes";
 
 for (const change of ["edit", "rename", "move", "delete"]) {
-  test(`Version outcome: ${change} retains the transcript and applies policy to live text and summaries`, async (t) => {
+  test(`Chat: ${change} does not change speech or summaries; exclusion hides direct reads`, async (t) => {
     const f = await provider(t);
     let excluded = false;
     const ws = withScope(f.ws, () => ({ project: { exclude: excluded ? ["Research"] : [] } }));
@@ -41,43 +39,39 @@ for (const change of ["edit", "rename", "move", "delete"]) {
       },
     });
     assert.equal(streamed, "NEW_ANSWER");
-    assert.equal(turn.earlier === true, false);
+    assert.deepEqual(turn.origin?.paths, []);
     const packet = JSON.stringify(f.requests.at(-1));
-    assert.equal(packet.includes("OLD_NOTE"), share);
+    assert.match(packet, /OLD_NOTE/);
     assert.doesNotMatch(packet, /PRIVATE_PASSAGE/);
     const reopened = await restoreChat(ws, c.id, hooks().signal);
     for (const visible of [c, reopened]) {
       assert.equal(visible.turns.length, 8);
       const view = screen(visible);
-      assert.match(
-        view,
-        change === "edit"
-          ? /earlier version of Research\/Evidence.md/
-          : /Research\/Evidence.md was moved or deleted/,
-      );
-      assert.equal(view.includes("model does not see"), !share);
-      assert.equal(view.match(/model does not see/g)?.length ?? 0, Number(!share));
-      assert.doesNotMatch(view, /Restricted/);
+      assert.match(view, /OLD_NOTE/);
+      assert.doesNotMatch(view, /earlier version|moved or deleted|model does not see|Restricted/);
     }
     const start = f.requests.length;
     f.behavior.answer = "MEMO";
     await compactChat(ws, reopened, hooks().signal);
-    assert.equal(f.requests.length, start + Number(share));
+    assert.equal(f.requests.length, start + 1);
     const again = await restoreChat(ws, c.id, hooks().signal);
-    assert.equal(again.summary?.text, share ? "MEMO" : undefined);
+    assert.equal(again.summary?.text, "MEMO");
     f.behavior.answer = "other";
     for (let i = 0; i < 2; i++) {
       await converse(ws, again, `check ${i}`, hooks());
-      assert.equal(JSON.stringify(f.requests.at(-1)).includes("MEMO"), share);
+      assert.match(JSON.stringify(f.requests.at(-1)), /MEMO/);
     }
-    assert.equal(f.requests.length, start + Number(share) + 2);
+    assert.equal(f.requests.length, start + 3);
     excluded = true;
     await converse(ws, again, "not shared", hooks());
     for (const room of [again, await restoreChat(ws, c.id, hooks().signal)]) {
-      assert.doesNotMatch(screen(room), /OLD_NOTE|DERIVED|Evidence\.md/);
+      assert.doesNotMatch(screen(room), /OLD_NOTE|Evidence\.md/);
+      assert.match(screen(room), /DERIVED/);
+      assert.equal(screen(room).match(/Restricted turns:/g)?.length, 1);
       assert.equal(room.summary, undefined);
     }
-    assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /OLD_NOTE|DERIVED|MEMO|PRIVATE_PASSAGE/);
+    assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /OLD_NOTE|MEMO|PRIVATE_PASSAGE/);
+    assert.match(JSON.stringify(f.requests.at(-1)), /DERIVED/);
     excluded = false;
     await converse(ws, again, "restored", hooks());
     assert.match(screen(again), /OLD_NOTE/);
@@ -85,7 +79,7 @@ for (const change of ["edit", "rename", "move", "delete"]) {
   });
 }
 
-test("Version visibility: both changed notes are named once", async (t) => {
+test("Editing two notes does not inject version warnings or their text", async (t) => {
   const f = await provider(t);
   const c: Chat = { turns: [] };
   const path = join(f.ws.vault, "Second.md");
@@ -96,12 +90,12 @@ test("Version visibility: both changed notes are named once", async (t) => {
   await writeFile(join(f.ws.vault, "Evidence.md"), "changed");
   f.behavior.answer = "answer";
   await converse(f.ws, c, "next", hooks());
-  assert.match(screen(c), /Evidence.md/);
-  assert.match(screen(c), /Second.md/);
-  assert.equal(screen(c).match(/earlier version/g)?.length, 1);
+  assert.doesNotMatch(screen(c), /earlier version|model does not see/);
+  assert.match(JSON.stringify(f.requests.at(-1)), /Retrieved evidence/);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE|retrieval another fact/);
 });
 
-test("Version visibility: side chat explains withheld note answers once", async (t) => {
+test("Side chat receives note answers but never the tool results", async (t) => {
   const f = await provider(t);
   const main: Chat = { turns: [] },
     side: Chat = { turns: [] };
@@ -110,9 +104,10 @@ test("Version visibility: side chat explains withheld note answers once", async 
   f.behavior.answer = "unknown";
   for (const q of ["why", "and"]) {
     await converse(f.ws, side, q, { ...hooks(), background: main.turns, parent: main });
-    assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE|Retrieved evidence/);
+    assert.match(JSON.stringify(f.requests.at(-1)), /Retrieved evidence/);
+    assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE/);
   }
-  assert.equal(screen(side).match(/Answers from notes are not shared with a side chat/g)?.length, 1);
+  assert.doesNotMatch(screen(side), /not shared/);
 });
 
 for (const manual of [true, false])

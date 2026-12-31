@@ -244,8 +244,6 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal, options: O
     notes: stamps.size,
     skipped: failed,
     limited: incomplete > 0,
-    // indexStore checked this version on both sides of the text read.
-    version: (path: string) => stamps.get(path),
     retrieve,
     retrieveAsync,
     search(query: string, limit = ws.config.limits.results) {

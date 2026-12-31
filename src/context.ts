@@ -1,6 +1,6 @@
 import type { Workspace } from "./config.ts";
 import { hash, UserError } from "./safety.ts";
-import { allowed, noteStamp } from "./scope.ts";
+import { allowed } from "./scope.ts";
 import type { Exchange, Reply } from "./senpi.ts";
 import { type SummaryFailure, type SummaryJob, summarize, summaryCopy, verified } from "./summary.ts";
 import type { Evidence } from "./vault.ts";
@@ -28,7 +28,7 @@ export function currentScope(ws: Bound) {
 export type Origin = {
   readonly project: string;
   readonly revision: string;
-  readonly notes: readonly { path: string; stamp: string }[];
+  readonly paths: readonly string[];
 };
 export type History = Exchange & {
   turnId?: string;
@@ -36,18 +36,13 @@ export type History = Exchange & {
   origin?: Origin;
 };
 export type Omissions = {
-  stale?: number;
-  sideNotes?: boolean;
   shortSummary?: boolean;
-  untracked?: boolean;
   failed?: boolean;
   failure?: SummaryFailure;
-  deferred?: boolean;
   invalid?: boolean;
   compressed: string[];
   omitted: number;
   restricted: number;
-  excerpts: number;
 };
 
 // Estimate the request, not the model's maximum possible completion.
@@ -106,7 +101,6 @@ export async function selectHistory(
   const covered = turns.slice(0, summary?.count ?? 0);
   const recent = turns.slice(covered.length);
   const shorten = over && (request.side || memory.failure || waiting);
-  if (waiting && !omissions.failed) omissions.deferred = true;
   // Keep the checkpoint intact. Shorten only the copy going into this
   // request, leaving room for the current question and recent messages.
   const text = summary
@@ -116,7 +110,7 @@ export async function selectHistory(
   omissions.shortSummary = !!summary && summary.text !== text;
   const selected = shorten
     ? budget(
-        recent.filter((turn) => canSendHistory(ws, turn)),
+        recent.filter((turn) => authorized(ws, turn)),
         Math.max(0, room - extra),
         omissions,
       )
@@ -133,91 +127,31 @@ export async function selectHistory(
   };
 }
 
-type Tracked = Pick<History, "origin" | "sources">;
+type Source = Omit<Evidence, "text">;
+function paths(items: readonly Source[]) {
+  return [...new Set(items.flatMap((item) => [item.path, ...(item.route ?? [])]))];
+}
 
-// A missing file cannot tell us its new name. Its last known path still
-// has to pass every current rule before we can even display the old text.
-export function historyAccess(ws: Workspace, turn: Tracked) {
+// Older records mixed inherited notes with direct reads. Only the saved
+// sources belong to this answer. Never infer reads from earlier answers.
+export function authorized(ws: Workspace, { origin, sources }: Pick<History, "origin" | "sources">) {
   const scope = currentScope(ws);
-  const origin = turn.origin;
-  if (!origin || origin.project !== scope.project || origin.revision !== scope.revision) return;
-  if (
-    !Array.isArray(origin.notes) ||
-    !(turn.sources ?? []).every((ref) => origin.notes.some((n) => n.path === ref.path))
-  )
-    return;
-  const changes: string[] = [];
-  const missing: string[] = [];
-  for (const n of origin.notes) {
-    if (!n.stamp || !allowed(ws, n.path)) return;
-    const stamp = noteStamp(ws, n.path);
-    if (!stamp) missing.push(n.path);
-    else if (stamp !== n.stamp) changes.push(n.path);
-  }
-  return { edited: changes[0] ?? missing[0], changes, missing };
+  if (!origin || origin.project !== scope.project || origin.revision !== scope.revision) return false;
+  const direct = origin.paths ?? paths(sources ?? []);
+  return (
+    Array.isArray(direct) &&
+    direct.every((path) => typeof path === "string" && allowed(ws, path)) &&
+    paths(sources ?? []).every((path) => direct.includes(path))
+  );
 }
 
-// The policy for still-readable history. Never consulted for revoked access.
-export function maySendVersion(access: { readonly edited?: string }) {
-  return access.edited === undefined;
-}
-
-export function canSendHistory(ws: Workspace, turn: Tracked, side = false) {
-  if (side && turn.origin?.notes?.length) return false;
-  const access = historyAccess(ws, turn);
-  return !!access && maySendVersion(access);
-}
-
-// Raw evidence, fragments and /save always require an exact version,
-// regardless of the policy for reusing completed conversation text.
-export function authorized(ws: Workspace, turn: Tracked, side = false) {
-  const access = historyAccess(ws, turn);
-  return !!access && !access.edited && !(side && turn.origin?.notes.length);
-}
-
-// Private to live evidence: never expose filesystem stamps in tool output.
-const versions = new WeakMap<Evidence, Map<string, string>>();
-export function bindEvidence(item: Evidence, version: (path: string) => string | undefined) {
-  const reads = new Map<string, string>();
-  for (const path of [item.path, ...(item.route ?? [])]) {
-    const stamp = version(path);
-    if (!stamp) throw new UserError("Evidence access changed. Start /new.");
-    reads.set(path, stamp);
-  }
-  versions.set(item, reads);
-}
-
-export function provenance(ws: Workspace, history: History[], items: Evidence[]): Origin {
+export function directReads(ws: Workspace, items: readonly Source[]): Origin {
   const { project, revision } = currentScope(ws);
-  const notes = new Map<string, string>();
-  for (const turn of history)
-    for (const n of turn.origin?.notes ?? []) if (!notes.has(n.path)) notes.set(n.path, n.stamp);
-  for (const item of items)
-    for (const path of [item.path, ...(item.route ?? [])]) {
-      const stamp = noteStamp(ws, path);
-      if (!stamp) throw new UserError("Evidence access changed. Start /new.");
-      if (!notes.has(path)) notes.set(path, versions.get(item)?.get(path) ?? stamp);
-    }
-  return { project, revision, notes: Array.from(notes, ([path, stamp]) => ({ path, stamp })) };
+  return { project, revision, paths: paths(items) };
 }
 
 export function replyText(reply: Reply) {
   return reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
-}
-
-export function context(turns: History[], available: Evidence[] = []): History[] {
-  return turns.map((turn) => {
-    if (!turn.sources?.length) return turn;
-    const text = replyText(turn.reply).replace(/\[(\d+)\]/g, (_, n) => {
-      const ref = turn.sources?.[Number(n) - 1];
-      if (!ref) return "";
-      const current = available.findIndex(
-        (item) => item.digest === ref.digest && item.line === ref.line && item.path === ref.path,
-      );
-      return current >= 0 ? `[${current + 1}]` : `〈${ref.title}〉`;
-    });
-    return { ...turn, reply: { ...turn.reply, content: [{ type: "text", text }] } };
-  });
 }
 
 // Input estimate only. Budget two tokens per composed Hangul syllable rather

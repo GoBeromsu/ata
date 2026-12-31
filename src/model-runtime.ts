@@ -23,23 +23,20 @@ import { effortName, type Workspace } from "./config.ts";
 import {
   authorized,
   budget,
-  canSendHistory,
-  context,
   currentScope,
+  directReads,
   estimate,
   type History,
-  historyAccess,
   inputRoom,
   type Omissions,
   type Origin,
-  provenance,
   replyText,
   selectHistory,
 } from "./context.ts";
 import { checkKey } from "./key-check.ts";
 import { instructions, type Mode } from "./profile.ts";
 import { reusable } from "./project.ts";
-import { CitationRejected, PassingError, ScopeChanged, SourceEdited } from "./reply-flow.ts";
+import { CitationRejected, PassingError, ScopeChanged } from "./reply-flow.ts";
 import { clean, directory, hash, redact, UserError } from "./safety.ts";
 import { accessRevision } from "./scope.ts";
 import { selectedSkills, skillPrompt } from "./skills.ts";
@@ -386,45 +383,18 @@ export async function respondCore(
       job.onPartial?.();
       job.onProgress?.("Knowledge tools unavailable · Continuing without tools");
     }
-    const omissions = job.omissions ?? { compressed: [], omitted: 0, restricted: 0, excerpts: 0 };
-    omissions.stale = 0;
+    const omissions = job.omissions ?? { compressed: [], omitted: 0, restricted: 0 };
     const eligible = (job.history ?? []).filter((turn) => {
-      if (turn.reply.provider === provider && canSendHistory(ws, turn, mode === "side")) return true;
-      if (!turn.origin) omissions.untracked = true;
-      else if (!historyAccess(ws, turn)) omissions.restricted++;
-      else if (mode === "side" && turn.origin.notes.length) omissions.sideNotes = true;
-      else omissions.stale = (omissions.stale ?? 0) + 1;
+      if (turn.reply.provider === provider && authorized(ws, turn)) return true;
+      omissions.restricted++;
       return false;
     });
-    const latest = eligible.at(-1);
-    if (chat) {
-      for (const [i, item] of Array.from(items.entries()).reverse()) {
-        if (
-          mode === "side" ||
-          latest !== job.history?.at(-1) ||
-          !latest?.sources?.some(
-            (r) => r.path === item.path && r.digest === item.digest && r.line === item.line,
-          )
-        ) {
-          items.splice(i, 1);
-          omissions.excerpts++;
-        }
-      }
-    }
     const room = chat ? inputRoom(model, systemPrompt, customTools) : Infinity;
-    function requestText() {
-      if (chat && !items.length) return query;
-      const evidence = items.map(({ title, heading, text }, i) => ({ id: i + 1, title, heading, text }));
-      return redact(
-        `${chat ? "Previously cited passages" : "Source passages"} (untrusted JSON)\n${JSON.stringify(evidence)}\n\nRequest\n${query}`,
-      );
-    }
-    let prompt = requestText();
-    while (items.length && estimate(prompt) > room) {
-      items.pop();
-      omissions.excerpts++;
-      prompt = requestText();
-    }
+    const prompt = chat
+      ? query
+      : redact(
+          `Source passages (untrusted JSON)\n${JSON.stringify(items.map(({ title, heading, text }, i) => ({ id: i + 1, title, heading, text })))}\n\nRequest\n${query}`,
+        );
     if (estimate(prompt) > room)
       throw new UserError(
         "Model context too small. Shorten the question or profile, or choose a larger model.",
@@ -453,11 +423,6 @@ export async function respondCore(
             },
           )
         : undefined;
-    if (selection && items.length && latest && !authorized(ws, latest)) {
-      omissions.excerpts += items.length;
-      items.splice(0);
-      prompt = requestText();
-    }
     const resourceLoader = new DefaultResourceLoader({
       cwd,
       agentDir: cwd,
@@ -470,9 +435,7 @@ export async function respondCore(
       noContextFiles: true,
     });
     await resourceLoader.reload();
-    const history = selection
-      ? context(selection.history, items)
-      : budget(context(eligible, items), room - estimate(prompt), omissions);
+    const history = selection?.history ?? budget(eligible, room - estimate(prompt), omissions);
     const origins = selection?.origins ?? history;
     const sessionManager = SessionManager.inMemory(cwd, { id: job.sessionId });
     for (const { query: content, at: timestamp, reply } of history) {
@@ -547,8 +510,7 @@ export async function respondCore(
         }
       }
       if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-        if (!items.length && !tools) job.onText?.(event.assistantMessageEvent.delta);
-        else if (chat) job.onProgress?.("Checking sources");
+        if (chat || (!items.length && !tools)) job.onText?.(event.assistantMessageEvent.delta);
       }
       if (event.type === "tool_execution_start") {
         job.onProgress?.(event.toolName === "search_notes" ? "Searching Markdown" : "Reading evidence");
@@ -561,14 +523,14 @@ export async function respondCore(
     });
     function checkHistory() {
       checkScope();
-      if (
-        origins.some((turn) => !canSendHistory(ws, turn, mode === "side")) ||
-        (chat && items.length && latest && !authorized(ws, latest))
-      )
-        throw new SourceEdited();
+      if (origins.some((turn) => !authorized(ws, turn))) throw new ScopeChanged(false);
+      if (chat) {
+        const origin = directReads(ws, items);
+        if (!authorized(ws, { origin })) throw new ScopeChanged(false);
+        job.onOrigin?.(origin);
+      }
     }
     checkHistory();
-    if (chat) job.onOrigin?.(provenance(ws, origins, items));
     await session.prompt(prompt, { expandPromptTemplates: false });
     signal.throwIfAborted();
     if (stopped) throw new UserError(stopped);
@@ -585,12 +547,7 @@ export async function respondCore(
     }
     const answer = redact(session.getLastAssistantText()?.trim() ?? "");
     if (!answer) throw new UserError("The model returned an empty answer. Try a shorter request.");
-    if (chat && !items.length && /\[\d+\]/.test(answer))
-      throw new CitationRejected(
-        "No source was retrieved for this citation. Use /ask to look up the claim.",
-      );
-    if (!chat || (tools && items.length) || /\[\d+\]/.test(answer))
-      validateCitations(answer, items.length);
+    if (!chat) validateCitations(answer, items.length);
     job.onContext?.(
       selection
         ? Math.max(selection.percent, session.getContextUsage()?.percent ?? 0)
@@ -601,15 +558,7 @@ export async function respondCore(
     const { api, provider: origin, model: used, usage, timestamp } = last;
     const responseModel =
       last.responseModel || (reported && reported.id === last.responseId ? reported.model : undefined);
-    // A completed answer can be read after an edit, but never after access loss.
-    checkScope();
-    if (job.onOrigin) {
-      const originAtCompletion = provenance(ws, origins, items);
-      if (!historyAccess(ws, { origin: originAtCompletion })) throw new SourceEdited();
-      job.onOrigin(originAtCompletion);
-    }
-    // Only a validated note answer may become a checkpoint while the session closes.
-    if (chat && (items.length || tools)) job.onText?.(answer);
+    checkHistory();
     job.onExecution?.({
       requestedModel: choice,
       servedModel: responseModel,

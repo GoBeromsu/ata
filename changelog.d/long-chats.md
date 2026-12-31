@@ -5,5 +5,5 @@
 
 ### Fixed
 
-- Editing, moving, renaming or deleting a note no longer hides the conversation when its last path is still allowed. The chat explains which earlier answers and excerpts the model does not receive, including in side chats.
+- Chat remembers the conversation independently of note edits, moves and deletions. Side chats include answers about notes. Excluding a path withholds the answers that directly read it, not later turns.
 - Failed updates keep the last valid summary. Automatic retries wait five turns; `/compact` can retry sooner.

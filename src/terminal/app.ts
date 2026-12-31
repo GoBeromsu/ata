@@ -58,7 +58,7 @@ import { type Appearance, appearance, interfaceLanguage, language } from "../lan
 import type { Access } from "../permissions.ts";
 import { capturePolicy } from "../policy.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "../profile.ts";
-import { PassingError, type Retry, reason, ScopeChanged, SourceEdited } from "../reply-flow.ts";
+import { PassingError, type Retry, reason, ScopeChanged } from "../reply-flow.ts";
 import { exclusive, explain, RejectedQuestion, redact, statIfPresent, UserError } from "../safety.ts";
 import { accessRevision, allowed } from "../scope.ts";
 import type { Effort, efforts } from "../senpi.ts";
@@ -571,7 +571,6 @@ export async function terminal(options: Options, signal: AbortSignal) {
       "Public sources": t("공개 자료를 찾고 있습니다", "Looking up public sources"),
       "Searching Markdown": t("노트를 찾고 있습니다", "Searching notes"),
       "Reading evidence": t("근거를 읽고 있습니다", "Reading sources"),
-      "Checking sources": t("답변 작성 및 출처 확인 중", "Checking sources · writing answer"),
       Summarizing: t("이전 대화 요약 중", "Summarizing earlier turns"),
       "Retrying provider · 1/1": t("한 번 더 연결하고 있습니다", "Reconnecting once"),
     };
@@ -591,7 +590,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const turn = room.chat.turns.findLast((row) => row.sources.length);
     if (!turn) return;
     const answer = turn.reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("");
-    return { sources: turn.sources, first: answer.match(/\[(\d+)\]/)?.[1] };
+    const first = Array.from(answer.matchAll(/\[(\d+)\]/g)).find(
+      (m) => turn.sources[Number(m[1]) - 1],
+    )?.[1];
+    return { sources: turn.sources, first };
   }
 
   function hint() {
@@ -890,15 +892,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
           ? `${spin}  ${activity()}${elapsed > 5 ? `  ${Math.floor(elapsed)}s` : ""}   Esc`
           : undefined;
       const activityHints = progress
-        ? [
-            progress,
-            `${activity()} · Esc`,
-            ...(room.progress === "Checking sources"
-              ? [t("출처 확인 · Esc", "Checking sources · Esc"), t("출처 확인", "Checking sources")]
-              : []),
-            `${spin}  Esc`,
-            "Esc",
-          ]
+        ? [progress, `${activity()} · Esc`, `${spin}  Esc`, "Esc"]
         : menu.length
           ? [t("Tab 완성   Esc 닫기", "Tab complete   Esc close"), "Tab  Esc", "Esc"]
           : room === side
@@ -1800,10 +1794,6 @@ export async function terminal(options: Options, signal: AbortSignal) {
               target.progress = label;
               refresh();
             },
-            onSources: (items) => {
-              if (room === target)
-                navigate({ title: question, items, caption: t("원문 발췌", "Source excerpts") });
-            },
           }),
         );
         target.sideRefusals?.delete(question);
@@ -1812,14 +1802,6 @@ export async function terminal(options: Options, signal: AbortSignal) {
       })
       .catch((error) => {
         if (exiting) return;
-        if (error instanceof SourceEdited) {
-          target.notice = t(
-            "출처가 바뀌었습니다. /resume 으로 이전 내용을 빼고 다시 물어보세요.",
-            error.message,
-          );
-          continueQueue = true;
-          return;
-        }
         if (error instanceof DraftRequired || error instanceof AuthenticationFailed)
           return recover(target, error, { ...send, failedId });
         if (error instanceof RejectedQuestion) {
@@ -1834,12 +1816,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
           ? t("중단했습니다.", "Stopped")
           : timeout
             ? t("제한 시간에 도달했습니다.", "Time limit reached")
-            : explain(error).startsWith("The model returned missing")
-              ? t(
-                  "인용 번호를 확인할 수 없어 원문만 표시합니다.",
-                  "Unverified citation. Showing sources only.",
-                )
-              : explain(error);
+            : explain(error);
         if (error instanceof PassingError) {
           const cause =
             reason(error.cause, t) + (error.cause === "timeout" ? ` (${error.elapsed}s)` : "");

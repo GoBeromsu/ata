@@ -1,6 +1,6 @@
 # Ataraxia
 
-Chat with a research agent in your terminal. Ask about your notes, follow a citation back to the original Markdown, and keep writing in your own editor.
+Chat in your terminal. Ask ordinary questions directly, or ask about your Markdown notes when you need them. Citations are optional in chat.
 
 ![A Korean conversation with a local model about a sample study. Both answers cite the original note.](docs/images/chat.png)
 
@@ -68,9 +68,9 @@ Outside chat, use `ata account [provider]`, `ata account --json` (numbers instea
 
 ### Long conversations
 
-If a note is edited, moved, renamed or deleted, ata keeps the affected answers on screen but does not send them to the model. Current access rules still apply to the last known path. A side conversation does not receive answers based on notes. The transcript explains when earlier turns are shortened or left out, even when a saved summary is also in use.
+Chat remembers what you and the assistant said, not the notes a tool returned. Editing, moving, renaming or deleting a note does not change that conversation. A side chat receives the same conversation, including answers about notes, without the tool results. While a path is excluded, ata leaves out answers that read it directly, not subsequent answers.
 
-노트를 수정하거나 이동·삭제하거나 이름을 바꿔도 관련 답변은 화면에 남습니다. 모델에는 보내지 않으며, 마지막 경로의 현재 접근 권한을 따릅니다. 별도 대화에는 노트를 바탕으로 한 답변을 보내지 않습니다. 요약과 함께 발췌하거나 생략한 대화가 있으면 해당 질문에 안내합니다.
+일반 대화에서는 인용이 필수가 아닙니다. 노트가 필요할 때만 검색하며, 이전 검색 결과를 다음 질문에 붙이지 않습니다. 노트를 수정·이동·삭제하거나 이름을 바꿔도 대화와 요약은 그대로입니다. 별도 대화에도 노트에 관한 답변을 공유합니다. 경로를 제외한 동안에는 해당 노트를 직접 읽은 답변만 빼고 이후 답변은 유지합니다.
 
 Drag across more than one cell to copy the original text, including code indentation. A click or double-click does not copy. A confirmed copy shows the character count. / 한 칸을 넘어 드래그하면 코드 들여쓰기를 포함한 원문을 복사합니다. 클릭이나 더블클릭으로는 복사하지 않으며, 복사가 확인되면 글자 수를 표시합니다.
 
@@ -80,11 +80,11 @@ Drag to copy part of the conversation through the same clipboard path as `/copy`
 
 When the next main-chat request is estimated to exceed 80% of the model window, ata asks the same model and account to summarize older eligible turns. `/compact` asks now. Both keep a recent tail of up to 40% of the window, subject to space for the question. If nothing is older, `/compact` makes no summary request. **Esc** cancels. Summary calls use tokens. `/summary` opens the saved summary without sending anything. The divider identifies the covered turns. A summary is background, not a source or a quotation. Side chats never compact the main chat.
 
-If an update fails, ata explains why, keeps the last valid summary and shortens only later turns as needed. Automatic updates wait five more turns; `/compact` retries immediately. A completed summary survives a failed answer. When a note changes, earlier answers remain readable while access allows, but the model no longer sees them. A changed or excluded source invalidates a summary based on it. Originals stay on disk; ata 0.5.0 ignores the extra summary entries and uses its own history limit.
+If an update fails, ata explains why, keeps the last valid summary and shortens only later turns as needed. Automatic updates wait five more turns; `/compact` retries immediately. A completed summary survives a failed answer. A summary covering an excluded answer is not reused. Originals stay on disk; ata 0.5.0 ignores the extra summary entries and uses its own history limit.
 
 **긴 대화** · 빈 입력란에서 **Ctrl+F** 또는 `/find 검색어`로 대화를 찾습니다. **Enter**는 이전 결과, **↑**나 **Shift+Enter**는 다음 결과, **Esc**는 맨 아래로 이동합니다. 휠은 세 줄씩 이동합니다. 드래그하면 `/copy`와 같은 방식으로 선택한 글을 복사합니다. 터미널 자체 선택은 Terminal.app에서 **Fn**, iTerm2에서 **Option**, VS Code에서 `terminal.integrated.macOptionClickForcesSelection`을 켠 뒤 **Option**, 그 외에는 보통 **Shift**를 누르고 드래그하세요. **Ctrl+O**로 12줄을 넘는 메시지를 펼칩니다.
 
-다음 요청이 문맥의 80%를 넘을 것으로 예상되면 같은 계정과 모델로 이전 대화를 요약합니다. `/compact`도 문맥의 최대 40%에 해당하는 최근 대화를 그대로 두고, 더 오래된 대화가 없으면 요청하지 않습니다. **Esc**로 중단하고 `/summary`로 저장된 요약을 확인하세요. 요약에도 토큰이 듭니다. 실패하면 원인을 알리고 유효한 기존 요약을 유지하며, 다섯 차례 대화 후 또는 `/compact`로 다시 시도합니다. 수정된 노트의 이전 버전에 근거한 답변은 접근 권한이 있는 동안 화면에 남지만 이후 요청과 요약에는 쓰지 않습니다.
+다음 요청이 문맥의 80%를 넘을 것으로 예상되면 같은 계정과 모델로 이전 대화를 요약합니다. `/compact`도 문맥의 최대 40%에 해당하는 최근 대화를 그대로 두고, 더 오래된 대화가 없으면 요청하지 않습니다. **Esc**로 중단하고 `/summary`로 저장된 요약을 확인하세요. 요약에도 토큰이 듭니다. 실패하면 원인을 알리고 유효한 기존 요약을 유지하며, 다섯 차례 대화 후 또는 `/compact`로 다시 시도합니다.
 
 ### Editing and recovery
 
@@ -110,9 +110,9 @@ During a reply, **Enter** queues up to 20 messages, oldest first. In the queue, 
 
 After a failure or restart the queue pauses. **Enter** on the unchanged failed question retries that turn, even after reopening the chat. A successful retry continues the queue. With empty input, **Enter** sends the next message and continues in order. Editing a note does not stop the queue; a change to the project, access rules or account does.
 
-Stopped and interrupted replies stay beside their questions, including after reopening a main chat. `/resume` retries an unanswered question (`/resume turn <id>` selects a specific one). The fragment stays until replacement text arrives unless its sources changed or became inaccessible. A retry omits outdated or excluded turns. Fragments supply no citations, are not saved to notes or included in model history, and `/copy` still uses the last completed answer.
+Stopped and interrupted replies stay beside their questions, including after reopening a main chat. `/resume` retries an unanswered question (`/resume turn <id>` selects a specific one). Fragments are not saved to notes, and `/copy` still uses the last completed answer.
 
-Answers based on notes are held until ata checks the citations and access. If you stop during **Checking sources**, only checked text can be kept. The stopped line tells you if nothing could be shown yet.
+Chat replies stream even after a search. A valid source number links to that answer's result. Unknown numbers are plain text. `/ask`, `/compose`, `/verify` and `/research` still check sources. `/save` marks a chat answer with no valid reference as **Answer without a checked source**. Existing `SOUL.md` files are not rewritten; an older profile may still ask for supporting sources.
 
 Before showing reply text, chat and `ata -p` retry temporary network errors, timeouts, rate limits and server errors up to three times. Each attempt has its own time limit and account check. **Continue this chat** covers automatic retries of this question only, with the same credential. The waits are 2, 4 and 8 seconds unless the server specifies a delay (minimum one second). Above 60 seconds, ata shows the local retry time instead of retrying. During the countdown **Esc** cancels and **Enter** with empty input retries now. `ata -p` prints one stderr line per retry. Sign-in refusals, rejected models and malformed requests are not retried automatically.
 

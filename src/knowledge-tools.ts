@@ -1,7 +1,6 @@
 import type { ToolDefinition } from "@code-yeongyu/senpi";
 import { Type } from "typebox";
 import type { Workspace } from "./config.ts";
-import { bindEvidence } from "./context.ts";
 import type { Mode } from "./profile.ts";
 import { clean, redact, UserError } from "./safety.ts";
 import { buildIndex, type Evidence, passage, readNote } from "./vault.ts";
@@ -30,7 +29,7 @@ function searchTool(
     label: "Search notes",
     executionMode: "sequential",
     description:
-      "Find relevant passages in the user's Markdown notes. Use short keywords in the language of the notes, only when local evidence is needed. Cite results by number.",
+      "Search the user's Markdown notes when asked about them or when the answer needs them. Use short keywords in the language of the notes.",
     parameters: searchSchema,
     async execute(_id, { query }, signal) {
       const key = clean(query).trim().toLowerCase();
@@ -48,7 +47,6 @@ function searchTool(
       const incomplete = found.incomplete > 0 || !!index.skipped;
       if (incomplete) job.onPartial?.();
       for (const item of found.items) {
-        bindEvidence(item, index.version);
         let n = items.findIndex((e) => e.path === item.path && e.line === item.line);
         if (n < 0) {
           if (items.length >= 12) break;

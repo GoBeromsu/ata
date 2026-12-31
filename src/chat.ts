@@ -14,25 +14,14 @@ import {
   restartedKey,
 } from "./auth.ts";
 import type { Workspace } from "./config.ts";
-import {
-  authorized,
-  canSendHistory,
-  currentScope,
-  historyAccess,
-  maySendVersion,
-  type Omissions,
-  type Origin,
-  selectHistory,
-} from "./context.ts";
+import { authorized, currentScope, type Omissions, type Origin, selectHistory } from "./context.ts";
 import {
   answerQuestion,
   type Cause,
-  CitationRejected,
   PassingError,
   preview,
   type RetryHooks,
   ScopeChanged,
-  SourceEdited,
 } from "./reply-flow.ts";
 import {
   clean,
@@ -43,7 +32,7 @@ import {
   statIfPresent,
   UserError,
 } from "./safety.ts";
-import { accessRevision, noteStamp } from "./scope.ts";
+import { accessRevision } from "./scope.ts";
 import { type Effort, type Exchange, type Execution, replyText, runtime, type Usage } from "./senpi.ts";
 import {
   combined,
@@ -55,10 +44,9 @@ import {
 } from "./summary.ts";
 import type { Evidence } from "./vault.ts";
 
-export { context, withChatScope } from "./context.ts";
+export { withChatScope } from "./context.ts";
 
 type Details = {
-  earlier?: boolean;
   execution?: Execution;
   omissions?: Omissions;
   origin?: Origin;
@@ -72,8 +60,7 @@ type Details = {
   reasoning?: boolean;
   thinking?: Effort;
 };
-export type Turn = Exchange &
-  Details & { readonly sessionId?: string; version?: ReturnType<typeof historyAccess> };
+export type Turn = Exchange & Details & { readonly sessionId?: string };
 export type PendingTurn = {
   usage?: Usage;
   id: string;
@@ -90,8 +77,7 @@ export type PendingTurn = {
   supersedes?: string[];
   failureCode?: AdmissionFailureCode | "model_not_found";
   cancelled?: boolean;
-  unchecked?: boolean;
-  review?: "citation" | "access";
+  review?: "access";
   fragment?: string;
   origin?: Origin;
   cause?: Cause;
@@ -111,7 +97,6 @@ export type Chat = {
   model?: string;
   pending?: string;
   unanswered?: PendingTurn[];
-  excerpts?: Evidence[];
   project?: string;
   restricted?: number;
   access?: string;
@@ -131,7 +116,6 @@ type Hooks = RetryHooks & {
   thinking?: Effort;
   onText?: (delta: string) => void;
   onProgress?: (stage: string) => void;
-  onSources?: (items: Evidence[]) => void;
   background?: (Exchange & Pick<Turn, "binding" | "sessionId" | "origin">)[];
 };
 
@@ -223,16 +207,17 @@ export function refreshHistory(ws: Workspace, chat: Chat) {
   for (let i = 0; i < total; i++) {
     const turn = prior?.get(i) ?? chat.turns[cursor++];
     if (!turn) continue;
-    const state = historyAccess(ws, turn);
-    turn.version = state?.edited ? state : undefined;
-    if (state || (!turn.origin && !chat.project && !turn.sources.length && !("chatScope" in ws)))
+    if (
+      authorized(ws, turn) ||
+      (!turn.origin && !chat.project && !turn.sources.length && !("chatScope" in ws))
+    )
       visible.push(turn);
     else held.set(i, turn);
   }
   chat.restricted = (chat.restricted ?? 0) - (prior?.size ?? 0) + held.size;
   hidden.set(chat, held);
   chat.turns = visible;
-  if (chat.summary && !canSendHistory(ws, chat.summary)) {
+  if (chat.summary && !verified(ws, visible, chat.summary)) {
     chat.summaryInvalid = true;
     chat.summary = undefined;
   }
@@ -300,7 +285,7 @@ export async function compactChat(ws: Workspace, chat: Chat, signal: AbortSignal
       if (!model) return false;
       refreshHistory(ws, chat);
       const turns = chat.turns.filter(
-        (turn) => turn.reply.provider === provider && canSendHistory(ws, turn),
+        (turn) => turn.reply.provider === provider && authorized(ws, turn),
       );
       if (!turns.length) return false;
       const memory = sessionMemory(chat, sm);
@@ -309,7 +294,7 @@ export async function compactChat(ws: Workspace, chat: Chat, signal: AbortSignal
           manual: true,
           prompt: "",
           prefix: 0,
-          omissions: { compressed: [], omitted: 0, restricted: 0, excerpts: 0 },
+          omissions: { compressed: [], omitted: 0, restricted: 0 },
         });
         check();
       } finally {
@@ -408,7 +393,6 @@ export async function readConversation(
         row.supersedes = data.supersedes;
         row.failureCode = data.failureCode;
         row.cancelled = data.cancelled;
-        row.unchecked = data.unchecked;
         row.review = data.review;
         row.revision = data.revision;
         row.cause = data.cause;
@@ -573,10 +557,8 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
     }
     if (row) hooks.onPending?.(row.id);
     chat.project = project;
-    const same = chat.model === model;
     const previous = chat.turns.at(-1);
-    const items =
-      !side && same && previous && authorized(ws, previous) ? [...(chat.excerpts ?? [])] : [];
+    const items: Evidence[] = [];
     for (const p of chat.unanswered ?? []) {
       if (p.origin && !authorized(ws, p)) {
         p.fragment = undefined;
@@ -589,7 +571,6 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       compressed: [],
       omitted: 0,
       restricted: chat.restricted ?? 0,
-      excerpts: (chat.excerpts?.length ?? 0) - items.length,
     };
     const meta: Details = { sources: [], turnId: row?.id, omissions };
     const memory = sessionMemory(chat, sm);
@@ -663,27 +644,24 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
               record();
             }
           },
-          onProgress(stage) {
-            if (row && stage === "Checking sources") row.unchecked = true;
-            hooks.onProgress?.(stage);
-          },
+          onProgress: hooks.onProgress,
           onText(delta) {
-            if (!row || signal.aborted || !meta.origin || !canSendHistory(ws, meta, side)) return;
+            if (!row || signal.aborted || !meta.origin || !authorized(ws, meta)) return;
             raw += delta;
             const safe = preview(raw);
             if (!safe || safe === shown) return;
             const append = !!shown && safe.startsWith(shown);
             const text = append ? safe.slice(shown.length) : safe;
             if (sm) {
+              const continuing = append && row.origin?.paths?.length === meta.origin.paths.length;
               sm.appendCustomEntry("ata-fragment", {
                 id: row.id,
-                text,
-                origin: append ? undefined : meta.origin,
+                text: continuing ? text : safe,
+                origin: continuing ? undefined : meta.origin,
               });
               chat.leaf = sm.getLeafId();
             }
             row.fragment = safe;
-            row.unchecked = undefined;
             row.origin = meta.origin;
             row.cancelled = false;
             shown = safe;
@@ -707,18 +685,8 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       );
       signal.throwIfAborted();
       const cited = new Set([...replyText(reply).matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
-      if (cited.size) meta.sources = items.map(({ text: _, ...ref }) => ref);
-      const state = historyAccess(ws, meta);
-      if (!state) throw new SourceEdited();
-      if (state.edited) {
-        if (!maySendVersion(state)) meta.earlier = true;
-        refreshHistory(ws, chat);
-        if (memory.summary && !canSendHistory(ws, memory.summary)) {
-          memory.summary = undefined;
-          omissions.invalid = true;
-        }
-      }
-      chat.excerpts = items.filter((_, i) => cited.has(i + 1)).slice(0, 5);
+      if (items.some((_, i) => cited.has(i + 1))) meta.sources = items.map(({ text: _, ...ref }) => ref);
+      if (!authorized(ws, meta)) throw new ScopeChanged(false);
       if (sm) {
         if (omissions.invalid) memory.save?.();
         chat.compactUsage = undefined;
@@ -737,7 +705,6 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         reply,
         ...meta,
         sessionId,
-        version: state.edited ? state : undefined,
       };
       chat.binding = meta.binding;
       chat.turns.push(turn);
@@ -783,24 +750,15 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
           row.failureCode = error instanceof AdmissionFailure ? error.code : "model_not_found";
         record();
       }
-      if (row && (error instanceof CitationRejected || error instanceof ScopeChanged)) {
-        row.review = error instanceof CitationRejected ? "citation" : "access";
+      if (row && error instanceof ScopeChanged) {
+        row.review = "access";
         row.cancelled = false;
         record();
       }
-      if (error instanceof SourceEdited || error instanceof ScopeChanged) {
+      if (error instanceof ScopeChanged) {
         if (row) row.fragment = undefined;
         throw error;
       }
-      const visible = items.filter(
-        (item) => noteStamp(ws, item.path) && item.route?.every((path) => noteStamp(ws, path)) !== false,
-      );
-      if (
-        visible.length &&
-        currentScope(ws).project === project &&
-        currentScope(ws).revision === revision
-      )
-        hooks.onSources?.(visible);
       throw error;
     }
   };

@@ -1,7 +1,7 @@
 import { generateSummaryWithUsage, type ModelRuntime } from "@code-yeongyu/senpi";
 import { z } from "zod";
 import type { Workspace } from "./config.ts";
-import { canSendHistory, type History, provenance, replyText } from "./context.ts";
+import { authorized, type History, replyText } from "./context.ts";
 import type { Reply, Usage } from "./model-runtime.ts";
 import { hash, redact, UserError } from "./safety.ts";
 
@@ -13,11 +13,6 @@ const checkpoint = z.object({
   lastId: z.string().optional(),
   fingerprint: z.string(),
   text: z.string().trim().min(1).max(maxSummary),
-  origin: z.object({
-    project: z.string(),
-    revision: z.string(),
-    notes: z.array(z.object({ path: z.string(), stamp: z.string() })),
-  }),
 });
 export type Summary = z.infer<typeof checkpoint>;
 export const delaySchema = z.object({ model: z.string(), until: z.number().int().nonnegative() });
@@ -28,7 +23,7 @@ const reasons = {
   length: ["출력 한도 초과", "output limit"],
   empty: ["빈 응답", "empty response"],
   refused: ["서비스에서 거부됨", "provider refused the request"],
-  changed: ["출처 변경", "source changed"],
+  changed: ["접근 권한 변경", "access changed"],
   unavailable: ["서비스 오류", "provider unavailable"],
   space: ["문맥 공간 부족", "not enough context space"],
 } as const;
@@ -61,11 +56,7 @@ export function summaryCopy(text: string, room: number, projected: (text: string
   return low ? `${points.slice(0, low).join("")}…` : "";
 }
 const fingerprint = (turns: History[]) =>
-  hash(
-    JSON.stringify(
-      turns.map((turn) => [turn.turnId, turn.at, turn.query, replyText(turn.reply), turn.origin]),
-    ),
-  );
+  hash(JSON.stringify(turns.map((turn) => [turn.turnId, turn.at, turn.query, replyText(turn.reply)])));
 function sanitize(text: string) {
   return redact(text)
     .replace(/\[\d+\]/g, "")
@@ -76,9 +67,8 @@ export function verified(ws: Workspace, turns: History[], data: unknown) {
   const parsed = checkpoint.safeParse(data);
   if (!parsed.success) return;
   const value = parsed.data;
-  if (value.count > turns.length || sanitize(value.text) !== value.text || !canSendHistory(ws, value))
-    return;
-  const prefix = turns.filter((turn) => canSendHistory(ws, turn)).slice(0, value.count);
+  if (value.count > turns.length || sanitize(value.text) !== value.text) return;
+  const prefix = turns.filter((turn) => authorized(ws, turn)).slice(0, value.count);
   if (
     prefix.length === value.count &&
     prefix.at(-1)?.turnId === value.lastId &&
@@ -121,9 +111,8 @@ export async function summarize(job: SummaryJob, turns: History[], previous?: Su
   const check = () => {
     signal.throwIfAborted();
     job.check();
-    if (!turns.every((turn) => canSendHistory(ws, turn))) throw new UserError("Source changed.");
+    if (!turns.every((turn) => authorized(ws, turn))) throw new UserError("Access changed.");
   };
-  const origin = provenance(ws, turns, []);
   const remaining = turns.slice(previous?.count ?? 0);
   const observed: { reply?: Reply } = {};
   let text = previous?.text;
@@ -219,7 +208,7 @@ export async function summarize(job: SummaryJob, turns: History[], previous?: Su
           ? "rate"
           : /401|403|unauthorized/i.test(detail)
             ? "refused"
-            : /source changed/i.test(detail)
+            : /access changed/i.test(detail)
               ? "changed"
               : /empty|no text/i.test(detail)
                 ? "empty"
@@ -234,6 +223,5 @@ export async function summarize(job: SummaryJob, turns: History[], previous?: Su
       lastId: turns.at(-1)?.turnId,
       model: job.choice,
       fingerprint: fingerprint(turns),
-      origin,
     });
 }
