@@ -63,6 +63,7 @@ export async function provider(
     cut: () => {},
     pieces: [] as string[],
     beforeTool: "",
+    searches: 1,
     source: 1,
     stream: (_content: string): void => {
       throw new Error("No partial response");
@@ -126,16 +127,17 @@ export async function provider(
     const delta = tool
       ? {
           role: "assistant",
-          tool_calls: [
-            {
-              index: 0,
-              id,
-              type: "function",
-              function: search
-                ? { name: "search_notes", arguments: JSON.stringify({ query: "retrieval" }) }
-                : { name: "read_passage", arguments: JSON.stringify({ source: behavior.source }) },
-            },
-          ],
+          tool_calls: Array.from({ length: search ? behavior.searches : 1 }, (_, index) => ({
+            index,
+            id: index ? `${id}_${index}` : id,
+            type: "function",
+            function: search
+              ? {
+                  name: "search_notes",
+                  arguments: JSON.stringify({ query: index ? `retrieval ${index}` : "retrieval" }),
+                }
+              : { name: "read_passage", arguments: JSON.stringify({ source: behavior.source }) },
+          })),
         }
       : { role: "assistant", content: behavior.answer };
     const response = { id, object: "chat.completion.chunk", created: 1, model: behavior.servedModel };

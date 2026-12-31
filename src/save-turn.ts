@@ -80,6 +80,7 @@ async function original(ws: Workspace, input: SaveSelection, context: SaveContex
       interpretation: replyText(turn.reply),
       execution: turn.execution,
       sources: turn.sources,
+      sourceStarts: turn.sourceStarts,
       partial: !!turn.partial,
       session: stored.id,
     };
@@ -206,7 +207,7 @@ async function review(ws: Workspace, input: SaveSelection, context: SaveContext)
   const sources = await fresh(data.ws, data.sources);
   const ids =
     "chat" in input
-      ? sourceNumbers(interpretation)
+      ? sourceNumbers(interpretation, "sourceStarts" in data ? data.sourceStarts : undefined)
       : new Set([...interpretation.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
   const plain = "chat" in input && (!sources.length || !ids.size);
   const { quotes, references, valid } = plain

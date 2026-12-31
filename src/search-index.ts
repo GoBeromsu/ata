@@ -49,79 +49,110 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal, options: O
       failed++;
     }
   }
-  async function* batches() {
+  async function* batches(signal?: AbortSignal) {
     const batch: { path: string; stamp: string }[] = [];
+    const removed = new Set(stamps.keys());
     for await (const { path, stamp } of inventory(ws, signal)) {
       total++;
       if (!stamp || path.startsWith(`${ws.config.knowledge?.directory ?? ""}/`)) {
         excluded++;
         continue;
       }
+      removed.delete(path);
+      if (stamps.get(path) === stamp) {
+        reused++;
+        continue;
+      }
+      if (stamps.has(path)) drop(path);
       batch.push({ path, stamp });
       if (batch.length === 8)
         yield* await Promise.all(batch.splice(0).map((item) => read(item.path, item.stamp)));
     }
     yield* await Promise.all(batch.map((item) => read(item.path, item.stamp)));
+    for (const path of removed) drop(path);
   }
-  for await (const loaded of batches()) {
-    if (!loaded) continue;
-    signal?.throwIfAborted();
-    const { path, stamp, entry } = loaded;
-    const { title, source, digest, tags, parts } = entry.data;
-    if (requireNote(ws, path) !== stamp) {
-      failed++;
-      continue;
-    }
-    if (vectors && entry.reused) {
-      for (const part of parts) part.vector = normalizeVector(part.vector ?? [], vectors.dimensions);
-    } else if (vectors && "batch" in vectors) {
-      const authorize = () => {
-        if (requireNote(ws, path) !== stamp) throw new UserError("Embedding input changed.");
-      };
-      for (let i = 0; i < parts.length; i += 32) {
-        const batch = parts.slice(i, i + 32);
-        const values = await vectors.batch(
-          batch.map((part) => part.text),
-          signal,
-          authorize,
-        );
-        authorize();
-        batch.forEach((part, j) => {
-          part.vector = values[j];
-        });
+  let dirty = true;
+  function drop(path: string) {
+    lexical.remove(path);
+    first.delete(path);
+    links.delete(path);
+    stamps.delete(path);
+    dirty = true;
+  }
+  async function update(signal?: AbortSignal) {
+    total = excluded = failed = reused = incomplete = 0;
+    for await (const loaded of batches(signal)) {
+      if (!loaded) continue;
+      signal?.throwIfAborted();
+      const { path, stamp, entry } = loaded;
+      const { title, source, digest, tags, parts } = entry.data;
+      if (requireNote(ws, path) !== stamp) {
+        failed++;
+        continue;
       }
-    } else if (vectors) {
+      if (vectors && entry.reused) {
+        for (const part of parts) part.vector = normalizeVector(part.vector ?? [], vectors.dimensions);
+      } else if (vectors && "batch" in vectors) {
+        const authorize = () => {
+          if (requireNote(ws, path) !== stamp) throw new UserError("Embedding input changed.");
+        };
+        for (let i = 0; i < parts.length; i += 32) {
+          const batch = parts.slice(i, i + 32);
+          const values = await vectors.batch(
+            batch.map((part) => part.text),
+            signal,
+            authorize,
+          );
+          authorize();
+          batch.forEach((part, j) => {
+            part.vector = values[j];
+          });
+        }
+      } else if (vectors) {
+        for (const part of parts) {
+          signal?.throwIfAborted();
+          if (!part.vector) part.vector = vectors.encode(part.text);
+        }
+      }
+      if (entry.reused) reused++;
+      else if (vectors) {
+        try {
+          await entry.save?.();
+        } catch (error) {
+          if (!(error instanceof Error && "code" in error)) throw error;
+          incomplete++;
+        }
+      }
+      dirty = true;
+      stamps.set(path, stamp);
+      links.set(path, entry.data.links);
       for (const part of parts) {
-        signal?.throwIfAborted();
-        if (!part.vector) part.vector = vectors.encode(part.text);
+        const id = lexical.rows.length;
+        const row = { id, path, title, source, digest, tags, ...part };
+        if (!first.has(path)) first.set(path, row);
+        lexical.add(row);
+        if (id % 128 === 127) {
+          await yieldEventLoop();
+          signal?.throwIfAborted();
+        }
       }
     }
-    if (entry.reused) reused++;
-    else if (vectors) {
-      try {
-        await entry.save?.();
-      } catch (error) {
-        if (!(error instanceof Error && "code" in error)) throw error;
-        incomplete++;
-      }
-    }
-    stamps.set(path, stamp);
-    links.set(path, entry.data.links);
-    for (const part of parts) {
-      const id = lexical.rows.length;
-      const row = { id, path, title, source, digest, tags, ...part };
-      if (!first.has(path)) first.set(path, row);
-      lexical.add(row);
-      if (id % 128 === 127) {
-        await yieldEventLoop();
-        signal?.throwIfAborted();
-      }
-    }
+    if (vectors && "batch" in vectors) await vectors.check();
+    signal?.throwIfAborted();
   }
-  if (vectors && "batch" in vectors) await vectors.check();
-  signal?.throwIfAborted();
-  const traverse = graph(links);
-  const coverage = { total, indexed: stamps.size, excluded, failed, incomplete, reused };
+  await update(signal);
+  let traverse = graph(links);
+  dirty = false;
+  const coverage = () => ({ total, indexed: stamps.size, excluded, failed, incomplete, reused });
+  async function refresh(signal?: AbortSignal) {
+    if (vectors || rules?.digest !== (await loadRules(ws))?.digest) return false;
+    rules?.check();
+    previous = undefined;
+    await update(signal);
+    if (dirty) traverse = graph(links);
+    dirty = false;
+    return true;
+  }
   function validate(mode: SearchMode, limit: number) {
     rules?.check();
     if (
@@ -157,7 +188,7 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal, options: O
       previous.limit === limit &&
       previous.paths.every(visible)
     ) {
-      return { items: previous.hits.map(excerpt), methods: [...previous.methods], ...coverage };
+      return { items: previous.hits.map(excerpt), methods: [...previous.methods], ...coverage() };
     }
     const terms = searchTerms(query, "notes");
     const take = (hits: Hit[]) => {
@@ -211,7 +242,7 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal, options: O
     return {
       items: hits.slice(0, limit).map(excerpt),
       methods,
-      ...coverage,
+      ...coverage(),
       incomplete: incomplete + stale,
     };
   }
@@ -240,10 +271,17 @@ export async function buildIndex(ws: Workspace, signal?: AbortSignal, options: O
     return rank(query, mode, limit);
   }
   return {
-    ...coverage,
-    notes: stamps.size,
-    skipped: failed,
-    limited: incomplete > 0,
+    ...coverage(),
+    refresh,
+    get notes() {
+      return stamps.size;
+    },
+    get skipped() {
+      return failed;
+    },
+    get limited() {
+      return incomplete > 0;
+    },
     retrieve,
     retrieveAsync,
     search(query: string, limit = ws.config.limits.results) {

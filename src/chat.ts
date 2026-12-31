@@ -48,6 +48,8 @@ import type { Evidence } from "./vault.ts";
 export { withChatScope } from "./context.ts";
 
 type Details = {
+  sourceStarts?: number[];
+  searchIssue?: import("./knowledge-tools.ts").SearchIssue;
   execution?: Execution;
   omissions?: Omissions;
   origin?: Origin;
@@ -112,6 +114,7 @@ export type Chat = {
   binding?: Binding;
 };
 type Hooks = RetryHooks & {
+  onSearch?: import("./knowledge-tools.ts").SearchEvents["onSearch"];
   onPending?: (id: string) => void;
   queued?: boolean | string;
   recovery?: boolean;
@@ -260,6 +263,7 @@ async function followRenames(sm: Writer, chat: Chat) {
 // Never put hidden content on Chat: views, /copy and side chats all use
 // its public turns. Recheck those private rows when access is restored.
 const hidden = new WeakMap<Chat, Map<number, Turn>>();
+const withheld = new WeakMap<Chat, PendingTurn[]>();
 export function refreshHistory(ws: Workspace, chat: Chat) {
   const prior = hidden.get(chat);
   const total = chat.turns.length + (prior?.size ?? 0);
@@ -279,6 +283,25 @@ export function refreshHistory(ws: Workspace, chat: Chat) {
   chat.restricted = (chat.restricted ?? 0) - (prior?.size ?? 0) + held.size;
   hidden.set(chat, held);
   chat.turns = visible;
+  const old = withheld.get(chat) ?? [];
+  const blocked: PendingTurn[] = [];
+  if (chat.unanswered || old.length) {
+    const rows = [...(chat.unanswered ?? []), ...old];
+    chat.unanswered = rows.filter((row) => {
+      if ((!row.stopped && !row.fragment) || authorized(ws, row)) return true;
+      if (!row.stopped) {
+        row.fragment = undefined;
+        row.origin = undefined;
+        return true;
+      }
+      blocked.push(row);
+      return false;
+    });
+    if (old.length) chat.unanswered.sort((a, b) => a.at - b.at);
+    chat.restricted += blocked.length - old.length;
+    withheld.set(chat, blocked);
+    syncPending(chat);
+  }
   if (chat.summary && !verified(ws, conversationRows(chat), chat.summary)) {
     chat.summaryInvalid = true;
     chat.summary = undefined;
@@ -503,13 +526,6 @@ export async function readConversation(
     chat.summary = verified(ws, conversationRows(chat), saved);
     chat.summaryInvalid = !chat.summary;
   }
-  for (const row of unanswered) {
-    if ((row.fragment || row.stopped) && !authorized(ws, row)) {
-      row.fragment = undefined;
-      row.origin = undefined;
-      chat.restricted = (chat.restricted ?? 0) + 1;
-    }
-  }
   if (chat.project && chat.project !== currentScope(ws).project)
     throw new UserError("Different project. Start /new.");
   syncPending(chat);
@@ -629,12 +645,6 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
     chat.project = project;
     const previous = chat.turns.at(-1);
     const items: Evidence[] = [];
-    for (const p of chat.unanswered ?? []) {
-      if (p.origin && !authorized(ws, p)) {
-        p.fragment = undefined;
-        p.origin = undefined;
-      }
-    }
     refreshHistory(ws, chat);
     chat.model = model;
     const omissions: Omissions = {
@@ -676,6 +686,11 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
           omissions,
           onOrigin(origin) {
             meta.origin = origin;
+            if (items.length) {
+              meta.sourceStarts ??= [];
+              while (meta.sourceStarts.length < items.length)
+                meta.sourceStarts.push(redact(raw).trimStart().length);
+            }
           },
           onExecution(execution) {
             meta.execution = execution;
@@ -722,6 +737,10 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
             }
           },
           onProgress: hooks.onProgress,
+          onSearch: hooks.onSearch,
+          onSearchIssue(issue) {
+            meta.searchIssue ??= issue;
+          },
           onText(delta) {
             if (!row || signal.aborted || !meta.origin || !authorized(ws, meta)) return;
             raw += delta;
@@ -761,7 +780,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         hooks,
       );
       signal.throwIfAborted();
-      const cited = sourceNumbers(replyText(reply));
+      const cited = sourceNumbers(replyText(reply), meta.sourceStarts);
       if (items.some((_, i) => cited.has(i + 1))) meta.sources = items.map(({ text: _, ...ref }) => ref);
       if (!authorized(ws, meta)) throw new ScopeChanged(false);
       if (side)

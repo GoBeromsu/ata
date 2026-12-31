@@ -32,11 +32,19 @@ function* prose(tokens: Tokens): Generator<Tokens[number]> {
   }
 }
 
-export function sourceNumbers(text: string) {
+export function sourceNumbers(text: string, starts?: readonly number[]) {
   const ids = new Set<number>();
   if (text.includes("["))
-    for (const body of prose(lexMarkdownTokens(text))) {
-      for (const match of body.raw.matchAll(number)) ids.add(Number(match[1]));
+    for (const body of prose(lexMarkdownTokens(text, { collectSources: !!starts }))) {
+      for (const match of body.raw.matchAll(number)) {
+        const id = Number(match[1]);
+        const start = starts?.[id - 1];
+        if (start) {
+          const raw = tokenSource(body)?.raw;
+          if (!raw || (rangeAt(raw.ranges, match.index)?.start ?? -1) < start) continue;
+        }
+        ids.add(id);
+      }
     }
   return ids;
 }

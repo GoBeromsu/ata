@@ -4888,6 +4888,73 @@ for (const where of ["main", "side", "login"]) {
   });
 }
 
+test("Search session: separate questions refresh the same index", async (t) => {
+  const f = await provider(t);
+  const preload = join(f.root, "build-count.mjs");
+  await writeFile(
+    preload,
+    `import {registerHooks} from 'node:module';
+ registerHooks({load(url,ctx,next){
+   const result=next(url,ctx);
+   if(!url.endsWith('/src/search-index.ts'))return result;
+   const text=Buffer.from(result.source).toString();
+   const source=text.replace('const rules = await loadRules(ws);','if(globalThis.built)throw Error("unexpected rebuild");globalThis.built=true;const rules = await loadRules(ws);');
+   if(source===text)throw Error('missing counter');
+   return {...result,source};
+ }});`,
+  );
+  const term = await launch(t, f, chatArgs, { node: ["--import", preload] });
+  await term.see(empty);
+  for (const [i, marker] of ["PRIVATE_PASSAGE", "UPDATED_RESULT", "LAST_RESULT"].entries()) {
+    if (i) await writeFile(join(f.ws.vault, "Evidence.md"), `retrieval ${marker}`);
+    f.behavior.mode = "search";
+    f.behavior.answer = `Answer ${i}`;
+    await term.enter(`Search ${i}`);
+    await term.see(new RegExp(`Answer ${i}.*Type your message`, "s"));
+    assert.ok(JSON.stringify(f.requests.at(-1)?.messages.at(-1)).includes(marker));
+  }
+  assert.equal(f.requests.length, 6);
+  await term.close();
+});
+for (const scenario of ["slow", "escape", "failure"]) {
+  test(`Search session: ${scenario} index leaves the answer running`, async (t) => {
+    const f = await provider(t);
+    const preload = join(f.root, "index-latency.mjs");
+    await writeFile(
+      preload,
+      `import {registerHooks} from 'node:module';
+    registerHooks({load(url,ctx,next){
+      const result=next(url,ctx);
+      if(!url.endsWith('/src/search-index.ts'))return result;
+      const text=Buffer.from(result.source).toString();
+      const source=text.replace('const rules = await loadRules(ws);',${JSON.stringify(scenario === "failure" ? 'throw new Error("EACCES: permission denied, read /PRIVATE_PATH");' : "await new Promise(done=>setTimeout(done,10500));const rules = await loadRules(ws);")});
+      if(text===source)throw Error('missing index injection');
+      return {...result,source};
+    }});`,
+    );
+    const term = await launch(t, f, chatArgs, { node: ["--import", preload], cols: 50 });
+    await term.see(empty);
+    f.behavior.mode = "search";
+    f.behavior.answer = "Finished here.";
+    await term.enter("Find retrieval");
+    if (scenario !== "failure") {
+      await term.see(/Searching notes\s+[0-4]s/);
+      if (scenario === "escape") term.send("\x1b");
+      else await term.see(/Searching notes\s+[6-9]s/);
+    }
+    const grid = await term.see(/Finished here[\s\S]*Type your message/);
+    assert.equal(f.requests.length, 2);
+    if (scenario === "slow") assert.match(JSON.stringify(f.requests[1]), /PRIVATE_PASSAGE/);
+    else {
+      assert.doesNotMatch(JSON.stringify(f.requests[1]) + grid, /PRIVATE_PATH|PRIVATE_PASSAGE/);
+      assert.equal(
+        grid.match(scenario === "escape" ? /Search stopped/g : /Permission denied/g)?.length,
+        1,
+      );
+    }
+    await term.close();
+  });
+}
 test("Stopped history: Ctrl+C reaches the side snapshot and later main requests", async (t) => {
   const f = await provider(t);
   f.behavior.mode = "partial";

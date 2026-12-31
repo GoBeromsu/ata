@@ -1174,7 +1174,10 @@ for (const route of ["steer", "restart", "failure"])
     term.send(route === "steer" ? "\x0e" : "\r");
     await term.see(/Before interruption[\s\S]*(Stopped|Interrupted)[\s\S]*Next answer/);
     assert.equal(f.requests.length, 2);
-    assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /Before interruption/);
+    const sent = JSON.stringify(f.requests.at(-1));
+    if (route === "restart")
+      assert.match(sent, /Start.*Before interruption.*stopped by user.*Next message/);
+    else assert.doesNotMatch(sent, /Before interruption/);
     await term.close();
   });
 

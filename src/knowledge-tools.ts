@@ -1,12 +1,19 @@
 import type { ToolDefinition } from "@code-yeongyu/senpi";
 import { Type } from "typebox";
 import type { Workspace } from "./config.ts";
+import { searchNotes } from "./note-search.ts";
 import type { Mode } from "./profile.ts";
 import { clean, redact, UserError } from "./safety.ts";
 import { allowed } from "./scope.ts";
-import { buildIndex, type Evidence, passage, readNote } from "./vault.ts";
+import { type Evidence, passage, readNote } from "./vault.ts";
 
-export type KnowledgeToolJob = {
+export type SearchIssue = "stopped" | "permission" | "missing" | "storage" | "index";
+export type SearchEvents = {
+  onSearch?: (cancel: (() => void) | undefined) => void;
+  onSearchIssue?: (issue: SearchIssue) => void;
+};
+
+export type KnowledgeToolJob = SearchEvents & {
   mode: Mode | "chat" | "side";
   signal: AbortSignal;
   onPartial?: () => void;
@@ -19,7 +26,6 @@ const searchSchema = Type.Object(
 );
 
 function searchTool(ws: Workspace, items: Evidence[], job: Lookup): ToolDefinition<typeof searchSchema> {
-  let index: Awaited<ReturnType<typeof buildIndex>> | undefined;
   const seen = new Set<string>();
   return {
     name: "search_notes",
@@ -36,29 +42,40 @@ function searchTool(ws: Workspace, items: Evidence[], job: Lookup): ToolDefiniti
         throw new UserError("Repeated or invalid search. Answer with what you already know.");
       }
       seen.add(key);
-      const deadline = AbortSignal.timeout(Math.min(10000, ws.config.limits.seconds * 300));
-      const s = AbortSignal.any([job.signal, signal ?? job.signal, deadline]);
+      const search = new AbortController();
+      const s = AbortSignal.any([job.signal, signal ?? job.signal, search.signal]);
       s.throwIfAborted();
-      async function search() {
-        index ??= await buildIndex(ws, s);
-        s.throwIfAborted();
-        return index.retrieveAsync(key, "hybrid", undefined, s);
-      }
+      job.onSearch?.(() => search.abort());
       const cancelled = Promise.withResolvers<never>();
       const interrupt = () => cancelled.reject(s.reason);
       s.addEventListener("abort", interrupt, { once: true });
-      const found = await Promise.race([search(), cancelled.promise])
-        .finally(() => s.removeEventListener("abort", interrupt))
-        .catch(() => {
+      const found = await Promise.race([searchNotes(ws, key, s), cancelled.promise])
+        .finally(() => {
+          s.removeEventListener("abort", interrupt);
+          job.onSearch?.(undefined);
+        })
+        .catch((error: unknown) => {
           job.signal.throwIfAborted();
           signal?.throwIfAborted();
+          const reason = error instanceof Error ? error.message : "";
+          job.onSearchIssue?.(
+            search.signal.aborted
+              ? "stopped"
+              : /EACCES|EPERM|permission denied/i.test(reason)
+                ? "permission"
+                : /ENOENT|ENOTDIR/.test(reason)
+                  ? "missing"
+                  : /ENOSPC/.test(reason)
+                    ? "storage"
+                    : "index",
+          );
           job.stop("Search unavailable.");
           throw new UserError(
             "Search unavailable. Answer without the notes and explain the limitation.",
           );
         });
       const passages = [];
-      const incomplete = found.incomplete > 0 || !!index?.skipped;
+      const incomplete = found.incomplete > 0 || !!found.failed;
       if (incomplete) job.onPartial?.();
       for (const item of found.items) {
         if (!allowed(ws, item.path) || item.route?.some((path) => !allowed(ws, path))) continue;

@@ -336,6 +336,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     activeId?: string;
     stream?: string;
     progress?: string;
+    cancelSearch?: () => void;
+    searchStarted?: number;
     queue: Outbox;
     countdown?: Retry;
     repeat?: PendingTurn;
@@ -586,6 +588,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return refresh();
     }
     if (cleared) restoreText(room, cleared);
+    thread.stop?.abort(new EscStop());
+    side?.stop?.abort(new EscStop());
     exit();
   }
   function exit() {
@@ -624,7 +628,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const turn = room.chat.turns.findLast((row) => row.sources.length);
     if (!turn) return;
     const answer = turn.reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("");
-    const ids = sourceNumbers(answer);
+    const ids = sourceNumbers(answer, turn.sourceStarts);
     const sources = turn.sources.map((source, i) => (ids.has(i + 1) ? source : undefined));
     const first = Array.from(ids)
       .find((n) => sources[n - 1])
@@ -925,12 +929,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
         );
       }
       const active = !!room.stop || !!busy;
-      const elapsed = (performance.now() - (busy ? started : (room.started ?? started))) / 1000;
+      const elapsed =
+        (performance.now() - (busy ? started : (room.searchStarted ?? room.started ?? started))) / 1000;
       const spin =
         process.env.ATA_REDUCED_MOTION === "1" ? "·" : ("⠂⠒⠲⠴⠤⠠"[Math.floor(elapsed * 5) % 6] ?? "·");
       const progress =
         active && !wait
-          ? `${spin}  ${activity()}${elapsed > 5 ? `  ${Math.floor(elapsed)}s` : ""}   Esc`
+          ? `${spin}  ${activity()}${room.cancelSearch || elapsed > 5 ? `  ${Math.floor(elapsed)}s` : ""}   Esc`
           : undefined;
       const activityHints = progress
         ? [progress, `${activity()} · Esc`, `${spin}  Esc`, "Esc"]
@@ -1140,6 +1145,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
         }
         const queue = room.queue;
         if (queue.selected !== undefined && data === "\n") return;
+        if (isEscape && room.cancelSearch) {
+          room.cancelSearch();
+          return refresh();
+        }
         if (!(isEscape && room.stop) && queue.handle(data, selectDraft)) return refresh();
         if (queue.size && !room.editor.getText() && matchesKey(data, Key.up)) {
           awaitingDraft = true;
@@ -1858,6 +1867,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
             onText: (_delta, visible) => {
               target.stream = visible;
               if (room === target && !scroll.isFollowingEnd) newOutput = true;
+              refresh();
+            },
+            onSearch(cancel) {
+              target.cancelSearch = cancel;
+              target.searchStarted = cancel ? performance.now() : undefined;
               refresh();
             },
             onProgress: (label) => {

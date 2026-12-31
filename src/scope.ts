@@ -89,6 +89,7 @@ export function requireNote(ws: Workspace, path: string) {
 // Do not descend into hidden trees, links, or folders outside the vault.
 export async function* inventory(ws: Workspace, signal?: AbortSignal) {
   const pending = [""];
+  const folders = new Set<string>();
   while (pending.length) {
     signal?.throwIfAborted();
     const parent = pending.pop();
@@ -103,7 +104,7 @@ export async function* inventory(ws: Workspace, signal?: AbortSignal) {
       if (entry.isDirectory()) {
         if (relativeName(path) && join(ws.vault, path) !== ws.home) pending.push(path);
       } else if (markdown(path)) {
-        yield { path, stamp: noteStamp(ws, path) };
+        yield { path, stamp: noteStamp(ws, path, folders) };
       }
     }
   }

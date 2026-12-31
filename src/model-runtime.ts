@@ -248,20 +248,21 @@ export type Effort = AgentSession["thinkingLevel"];
 export type ToolRegistration = (
   stop: (message: string) => void,
 ) => ToolDefinition[] | Promise<ToolDefinition[]>;
-export type Request = Omit<Synthesis, "mode"> & {
-  memory?: Memory;
-  admission?: Admission;
-  onReady?: (effort: Effort) => void;
-  mode: Mode | "chat" | "side";
-  history?: History[];
-  omissions?: Omissions;
-  onOrigin?: (origin: Origin) => void;
-  scope?: Pick<Origin, "project" | "revision"> & { readonly access?: string };
-  sessionId?: string;
-  onText?: (text: string) => void;
-  onPartial?: () => void;
-  onContext?: (percent: number | undefined, level: Effort, reasoning: boolean) => void;
-};
+export type Request = Omit<Synthesis, "mode"> &
+  import("./knowledge-tools.ts").SearchEvents & {
+    memory?: Memory;
+    admission?: Admission;
+    onReady?: (effort: Effort) => void;
+    mode: Mode | "chat" | "side";
+    history?: History[];
+    omissions?: Omissions;
+    onOrigin?: (origin: Origin) => void;
+    scope?: Pick<Origin, "project" | "revision"> & { readonly access?: string };
+    sessionId?: string;
+    onText?: (text: string) => void;
+    onPartial?: () => void;
+    onContext?: (percent: number | undefined, level: Effort, reasoning: boolean) => void;
+  };
 
 export { replyText };
 
@@ -409,6 +410,9 @@ export async function respondCore(
       throw new UserError(
         "Model context too small. Shorten the question or profile, or choose a larger model.",
       );
+    // Admission has succeeded. A stop inside automatic compaction still
+    // belongs to this conversation, even before a first model delta.
+    if (chat) job.onOrigin?.(directReads(ws, items));
     const selection =
       chat && job.memory && job.admission
         ? await selectHistory(

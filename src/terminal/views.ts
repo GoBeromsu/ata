@@ -279,8 +279,12 @@ function sections(t: Translate) {
       "Enter queues up to 20 messages. ↑ edits the last. Alt+↑/↓ opens the queue: Enter edits, Del removes and Ctrl+↑/↓ moves. Ctrl+N stops and sends the next message. Ctrl+Shift+↑/↓ jumps between prompts.",
     ),
     t(
-      "Esc 또는 Ctrl+C로 답변을 멈추면 대기 메시지가 입력창으로 돌아옵니다. 질문과 표시된 답변은 중단 표시와 함께 대화에 남습니다. /resume 으로 다시 시도하세요. 재시도에 성공하거나 빈 입력창에서 Enter를 누르면 순서대로 전송합니다. 재시도 대기 중 빈 입력창에서 Enter는 즉시 재시도, Esc는 취소입니다. 제한 시간은 시도마다 적용됩니다.",
-      "Esc or Ctrl+C stops the reply and restores waiting messages. The question and visible text stay in the conversation, marked as stopped. /resume retries. A successful retry or Enter on empty input continues the queue in order. During backoff, Enter on empty input retries now and Esc cancels. The time limit applies per attempt.",
+      "노트를 찾는 동안 Esc는 검색만 취소하고 답변은 이어집니다. 첫 검색에서 색인을 만들고 이후 변경된 노트를 반영합니다. Ctrl+C는 답변을 멈추며 Ctrl+D로 종료해도 중단된 부분은 대화에 남습니다.",
+      "While searching notes, Esc cancels only the lookup. The model can still answer. The first search builds the index; later searches refresh it. Ctrl+C stops the reply. Ctrl+D saves the stopped part when quitting.",
+    ),
+    t(
+      "답변을 중단하면 대기 메시지가 입력창으로 돌아옵니다. /resume 으로 다시 시도하세요. 재시도에 성공하거나 빈 입력창에서 Enter를 누르면 순서대로 전송합니다. 재시도 대기 중 빈 입력창에서 Enter는 즉시 재시도, Esc는 취소입니다. 제한 시간은 시도마다 적용됩니다.",
+      "Stopping a reply restores waiting messages. /resume retries. A successful retry or Enter on empty input continues the queue in order. During backoff, Enter on empty input retries now and Esc cancels. The time limit applies per attempt.",
     ),
     t(
       "Home/End는 줄 처음과 끝으로 이동합니다. 입력이 비었거나 Ctrl을 함께 누르면 대화를 스크롤합니다.",
@@ -740,7 +744,7 @@ export function conversation(
     }
     const body = turn.reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
     answer(fold(body));
-    const cited = sourceNumbers(body);
+    const cited = sourceNumbers(body, turn.sourceStarts);
     for (const [i, ref] of turn.sources.entries()) {
       if (!cited.has(i + 1)) continue;
       rows.push(`   ${p.accent(`[${i + 1}]`)} ${p.quiet(clipped(redact(ref.title), w - 10))}`);
@@ -748,7 +752,16 @@ export function conversation(
         for (const line of wrapTextWithAnsi(redact(citation({ ...ref, text: "" })), w - 6))
           rows.push(`      ${p.mist(line)}`);
     }
-    if (turn.partial)
+    if (turn.searchIssue) {
+      const reason = {
+        stopped: t("검색을 중단했습니다.", "Search stopped."),
+        permission: t("검색 권한이 없습니다.", "Search unavailable: Permission denied."),
+        missing: t("검색할 폴더를 찾지 못했습니다.", "Search folder not found."),
+        storage: t("저장 공간이 부족해 검색하지 못했습니다.", "Search failed: disk full."),
+        index: t("노트 색인을 만들지 못했습니다.", "Could not build the note index."),
+      }[turn.searchIssue];
+      rows.push(...wrapTextWithAnsi(reason, w - 3).map((line) => `   ${p.warm(line)}`));
+    } else if (turn.partial)
       rows.push(
         `   ${p.warm(t("일부 노트만 검색했습니다.", "Search covered only part of this folder."))}`,
       );

@@ -16,7 +16,7 @@ export function preview(raw: string) {
 // Don't introduce a paragraph break inside a masked field, or while a
 // credential or its label can still be completed by the next model turn.
 export function paragraphBreak(text: string, delta: string) {
-  if (!text || /\s$/u.test(text) || /^\s/u.test(delta)) return "";
+  if (!text || /\n\n$/u.test(text) || delta.startsWith("\n\n")) return "";
   const tail = text.match(/\S+$/u)?.[0] ?? "";
   if (!preview(text).endsWith(tail) || /[:=]$/u.test(text)) return "";
   const joined = text + delta;
@@ -45,10 +45,13 @@ export function paragraphBreak(text: string, delta: string) {
       "bearer",
       "access_token",
       "refresh_token",
-    ].some((label) => label.startsWith(word))
+    ].some(
+      (label) =>
+        label.startsWith(word) && (word.length > 1 || label.startsWith(word + delta[0]?.toLowerCase())),
+    )
   )
     return "";
-  return "\n\n";
+  return text.endsWith("\n") || delta.startsWith("\n") ? "\n" : "\n\n";
 }
 
 export type Cause = "limit" | "server" | "timeout" | "network";
