@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { open } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { parseSessionEntries, SessionManager } from "@code-yeongyu/senpi";
+import { SessionManager } from "@code-yeongyu/senpi";
 import {
   AdmissionFailure,
   type AdmissionFailureCode,
@@ -24,7 +22,8 @@ import {
   type Origin,
   selectHistory,
 } from "./context.ts";
-import { sessions } from "./conversation-list.ts";
+import { type Damage, sessions, transcript } from "./conversation-list.ts";
+import { type Writer, writer } from "./conversation-writer.ts";
 import {
   answerQuestion,
   type Cause,
@@ -93,6 +92,7 @@ export type PendingTurn = {
   revision?: string;
 };
 export type Chat = {
+  damage?: Damage;
   backgroundRestricted?: number;
   title?: string;
   summaryDelay?: SummaryDelay;
@@ -228,7 +228,7 @@ export function nextEffort(
 }
 
 function recordAttempt(
-  sm: SessionManager,
+  sm: Writer,
   chat: Chat,
   { query: _, at: __, fragment: _text, origin: _origin, ...attempt }: PendingTurn,
 ) {
@@ -240,7 +240,7 @@ const changedElsewhere = "This session changed in another terminal. Reopen it wi
 
 // Under .run, accept only a contiguous chain of title entries. Even one
 // additional attempt, binding, message or summary requires an explicit reopen.
-async function followRenames(sm: SessionManager, chat: Chat) {
+async function followRenames(sm: Writer, chat: Chat) {
   if (sm.getLeafId() === chat.leaf) return;
   const entries = await sm.getEntries();
   let parent = chat.leaf;
@@ -285,7 +285,7 @@ export function refreshHistory(ws: Workspace, chat: Chat) {
   }
 }
 
-function sessionMemory(chat: Chat, sm?: SessionManager): Memory {
+function sessionMemory(chat: Chat, sm?: Writer): Memory {
   const memory: Memory = {
     completed: chat.turns.length + (chat.restricted ?? 0),
     summary: chat.summary,
@@ -329,7 +329,7 @@ export async function compactChat(ws: Workspace, chat: Chat, signal: AbortSignal
     `${file}.run`,
     async () => {
       check();
-      const sm = SessionManager.open(file, dir(ws));
+      const sm = writer(file, dir(ws));
       await followRenames(sm, chat);
       if (chat.model?.split("/")[0] !== provider)
         throw new UserError("Start /new before sending a conversation to another provider.");
@@ -377,7 +377,7 @@ export async function setPendingEffort(ws: Workspace, chat: Chat, thinking: Effo
   await exclusive(
     `${file}.run`,
     async () => {
-      const sm = SessionManager.open(file, dir(ws));
+      const sm = writer(file, dir(ws));
       await followRenames(sm, chat);
       for (const row of rows) {
         recordAttempt(sm, chat, { ...row, thinking });
@@ -402,19 +402,19 @@ export async function readConversation(
   signal: AbortSignal,
 ): Promise<Chat> {
   const file = row.path;
-  // Opening a writer for browsing creates a .lock and may rewrite the file.
-  await using reader = await open(
-    file,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
-  const info = await reader.stat();
-  if (!info.isFile() || info.nlink !== 1) throw new UserError(changedElsewhere);
-  const entries = parseSessionEntries(await reader.readFile({ encoding: "utf8", signal }));
-  const header = entries[0];
-  if (header?.type !== "session" || header.id !== row.id || header.cwd !== ws.state)
-    throw new UserError(changedElsewhere);
+  signal.throwIfAborted();
+  const snapshot = transcript(file, ws.state);
+  if (!snapshot || snapshot.row.id !== row.id) throw new UserError(changedElsewhere);
+  const { entries } = snapshot;
   const unanswered: PendingTurn[] = [];
-  const chat: Chat = { turns: [], file, id: row.id, title: row.name, unanswered };
+  const chat: Chat = {
+    turns: [],
+    file,
+    id: row.id,
+    title: snapshot.row.name,
+    damage: snapshot.row.damage,
+    unanswered,
+  };
   let details: Details = { sources: [] };
   let saved: unknown;
   for (const entry of entries) {
@@ -497,7 +497,7 @@ export async function readConversation(
       details = { sources: [] };
     }
   }
-  chat.leaf = entries.at(-1)?.id;
+  chat.leaf = snapshot.row.leaf;
   refreshHistory(ws, chat);
   if (saved) {
     chat.summary = verified(ws, conversationRows(chat), saved);
@@ -567,7 +567,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
   const position = prior?.position ?? prior?.at;
   const thinking = nextEffort(chat, model, hooks.thinking, retry);
   const signal = hooks.signal;
-  const send = async (sm?: SessionManager) => {
+  const send = async (sm?: Writer) => {
     signal.throwIfAborted();
     let row = retry;
     const record = () => {
@@ -851,5 +851,5 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
   const sm = chat.file ? undefined : SessionManager.create(dirname(folder), folder);
   const file = chat.file ?? sm?.getSessionFile();
   if (!file) throw new UserError("Unable to create a conversation.");
-  return exclusive(`${file}.run`, () => send(sm ?? SessionManager.open(file, folder)), false);
+  return exclusive(`${file}.run`, () => send(sm ?? writer(file, folder)), false);
 }

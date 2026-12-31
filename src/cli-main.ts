@@ -484,13 +484,15 @@ command
     const options = flags();
     const scope = (await resolveWorkspace(options, process.cwd())) ?? (await conversationOnly(options));
     const { ws } = await limited(scope, true);
-    const rows = (await conversations(ws, signal))
-      .slice(0, integer(opts.limit, 20, 100))
-      .map(({ id, title, modified }) => ({ id, title, modified }));
+    const { damageNotice } = await import("./conversation-list.ts");
+    const selected = (await conversations(ws, signal)).slice(0, integer(opts.limit, 20, 100));
+    const rows = selected.map(({ id, title, modified }) => ({ id, title, modified }));
     print(
       rows,
       rows.length
-        ? rows.map((r) => `${r.id}  ${r.title}`)
+        ? selected.map(
+            (r) => `${r.id}  ${r.title}${r.damage ? ` · ${damageNotice(r.damage, cliLabel)}` : ""}`,
+          )
         : cliLabel("저장된 대화가 없습니다.", "No conversations yet."),
     );
   });

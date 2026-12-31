@@ -24,7 +24,7 @@ type Question = {
   accounts?: boolean;
   conversations?: boolean;
   nestedChat?: boolean;
-  load?: (signal: AbortSignal, progress: () => void) => Promise<void>;
+  load?: (signal: AbortSignal, progress: (loading?: boolean) => void) => Promise<void>;
   visibleInput?: boolean;
   providers?: readonly string[];
   loginAction?: boolean;
@@ -187,8 +187,9 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
     const work = new AbortController();
     if (load) {
       const child = AbortSignal.any([signal, work.signal]);
-      const progress = () => {
+      const progress = (busy = loading) => {
         if (!child.aborted) {
+          loading = busy;
           update(true);
           mount(panel);
         }

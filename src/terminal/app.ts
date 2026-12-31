@@ -57,6 +57,7 @@ import {
   type Workspace,
 } from "../config.ts";
 import { currentScope, replyText } from "../context.ts";
+import { damageNotice } from "../conversation-list.ts";
 import { type Listings, presence } from "../conversations.ts";
 import { type Appearance, appearance, interfaceLanguage, language } from "../language.ts";
 import type { Access } from "../permissions.ts";
@@ -870,7 +871,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
             w,
           ),
         );
-      if (status)
+      if (status && status !== reminder)
         rows.push(
           ...wordWrap(redact(status), w, { hard: true })
             .split("\n")
@@ -1405,7 +1406,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
     reset(chat, editor, saved);
     thread.notice =
       warning ??
-      (saved?.text || chat.pending ? t("Enter로 보내세요.", "Press Enter to send.") : thread.notice);
+      (thread.editor.getText() && (saved?.text || chat.pending)
+        ? t("Enter로 보내세요.", "Press Enter to send.")
+        : thread.notice);
   }
 
   async function switchHistory() {
@@ -1925,6 +1928,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
             target.repeat = target.chat.unanswered?.find((p) => p.id === failedId);
         } else if (
           error instanceof ModelUnavailable ||
+          (error instanceof Error &&
+            "code" in error &&
+            ["EROFS", "EACCES", "EPERM"].includes(String(error.code))) ||
+          (error instanceof UserError && error.message.startsWith("Read-only conversation.")) ||
           send.automatic ||
           (send.queued && !stopped) ||
           (error instanceof UserError && error.message.includes("another terminal"))
@@ -2207,6 +2214,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
         "대화를 계속하려면 /model 에서 모델을 고르세요.",
         "Choose a model with /model to continue.",
       );
+    if (chat.damage)
+      message = [damageNotice(chat.damage, t), message || thread.notice].filter(Boolean).join(" · ");
   }
   function refusedCommand(raw: string) {
     restoreText(room, raw);
@@ -2883,20 +2892,15 @@ export async function terminal(options: Options, signal: AbortSignal) {
           if (!exiting) navigate(heldPage(refusal, t));
           return;
         }
-        message =
-          error instanceof Error && error.name === "AbortError" ? "" : localized(explain(error), t);
-        if (ko && message.startsWith("The model returned missing or unknown citations"))
-          message = "답변의 인용 번호를 확인할 수 없어 원문만 표시합니다.";
-        if (message.startsWith("Cancelled"))
+        const diagnostic = error instanceof Error && error.name === "AbortError" ? "" : explain(error);
+        if (diagnostic.startsWith("Cancelled"))
           message = t("중단했습니다. 다시 시도하려면 /resume", "Cancelled · /resume to retry");
-        if (message.startsWith("Time limit reached"))
+        else if (diagnostic.startsWith("Time limit reached"))
           message = t(
             "시간을 초과했습니다. 다시 시도하려면 /resume",
             "Time limit reached · /resume to retry",
           );
-        if (ko && message.startsWith("Stopped waiting."))
-          message =
-            "대기를 중단했습니다. Aside 작업이 계속될 수 있습니다. 다시 요청하기 전에 Aside에서 확인하세요.";
+        else message = localized(diagnostic, t);
       })
       .finally(() => {
         clearInterval(timer);

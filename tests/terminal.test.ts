@@ -401,6 +401,125 @@ for (const risk of ["directory link", "saved draft"] as const)
     assert.deepEqual(await homeSnapshot(f.root), before);
     await term.close();
   });
+for (const kind of ["quoted", "control"])
+  test(`Recovery list: shell arguments ${kind}`, async (t) => {
+    const f = await provider(t);
+    const name = kind === "quoted" ? "it's $HOME $(printf surprise) 한글" : "line\nbreak";
+    const folder = join(f.root, name);
+    await mkdir(folder);
+    const term = await launch(t, f, [...chatFlags, "-C", folder]);
+    f.behavior.answer = "saved reply";
+    await term.enter("not a shell argument");
+    await term.see(/saved reply[\s\S]*Type your message/);
+    await term.close();
+    const shell = term.bytes().split("\x1b[?1049l").at(-1) ?? "";
+    if (kind === "control") {
+      assert.doesNotMatch(shell, /ata -r|line|break/);
+      return;
+    }
+    const command = shell.match(/ata -r [^\r\n]+/)?.[0];
+    assert.ok(command);
+    const { execFileSync } = await import("node:child_process");
+    const result = execFileSync("/bin/sh", ["-c", `ata(){ printf '%s\\0' "$@"; }; ${command}`], {
+      env: f.env,
+      cwd: f.root,
+      encoding: "utf8",
+    });
+    assert.deepEqual(result.split("\0").slice(2), [
+      "--home",
+      f.ws.home,
+      "--vault",
+      folder,
+      "--no-project",
+      "",
+    ]);
+  });
+test("Recovery list: Ctrl+D during initial load cancels only the picker", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatFlags);
+  await term.see(/Type your message/);
+  term.send("\x12\x04");
+  term.send("still here");
+  await term.see(/│ › still here/);
+  await term.close();
+});
+test("Recovery list: a new typed draft survives deleting the current chat", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatFlags);
+  f.behavior.answer = "reply-31";
+  await term.enter("title-31");
+  await term.see(/reply-31[\s\S]*Type your message/);
+  term.send("fresh words");
+  await term.see(/│ › fresh words/);
+  term.send("\x12");
+  await term.see(/→ title-31/);
+  const expected = await homeSnapshot(f.root);
+  term.send("\x1b[3~");
+  await term.see(/→ Keep/);
+  term.send("\x1b[B");
+  await term.see(/→ Delete/);
+  term.send("\r");
+  await term.see(/Conversation deleted[\s\S]*│ › fresh words/);
+  const removed = [...expected.keys()].filter(
+    (p) => p.includes("/conversations/") && /\.jsonl(?:\.open-\d+)?$/.test(p),
+  );
+  assert.equal(removed.length, 2);
+  for (const p of removed) expected.delete(p);
+  assert.deepEqual(await homeSnapshot(f.root), expected);
+  await term.close();
+});
+test("Recovery list: new and changed conversations match the current filter", async (t) => {
+  const f = await provider(t);
+  const { converse } = await import("../src/chat.ts");
+  const c: import("../src/chat.ts").Chat = { turns: [] };
+  const signal = AbortSignal.timeout(12000);
+  await converse(f.ws, c, "first chat", { signal });
+  const term = await launch(t, f, [...chatFlags, "-r"]);
+  await term.see(/→ first chat/);
+  term.send("live-marker");
+  await term.see(/No matches/);
+  f.behavior.answer = "live-marker";
+  await converse(f.ws, c, "later", { signal });
+  await term.see(/→ first chat/);
+  await converse(f.ws, { turns: [] }, "second chat", { signal });
+  await term.see(/second chat[\s\S]*→ first chat/);
+  term.send("\r");
+  await term.see(/first chat[\s\S]*later[\s\S]*live-marker[\s\S]*Type your message/);
+  await term.close();
+});
+for (const flag of ["-c", "-r"])
+  test(`Recovery list: ${flag} warns once and continues after torn tail`, async (t) => {
+    const f = await provider(t);
+    const { converse } = await import("../src/chat.ts");
+    const c: import("../src/chat.ts").Chat = { turns: [] };
+    f.behavior.answer = "original reply";
+    await converse(f.ws, c, "older question", { signal: AbortSignal.timeout(10000) });
+    assert.ok(c.id && c.file);
+    const torn = `${await readFile(c.file, "utf8")}{"type":"message","id":"abc`;
+    await writeFile(c.file, torn);
+    const term = await launch(t, f, [...chatFlags, flag, ...(flag === "-r" ? [c.id] : [])]);
+    const screen = await term.see(
+      /original reply[\s\S]*unreadable|No matching conversation|No conversations/,
+    );
+    assert.equal(screen.match(/unreadable/g)?.length, 1);
+    f.behavior.answer = "second reply";
+    await term.enter("continue here");
+    assert.doesNotMatch(await term.see(/second reply[\s\S]*Type your message/), /unreadable/);
+    await term.close();
+    assert.ok((await readFile(c.file, "utf8")).startsWith(`${torn}\n`));
+  });
+test("Recovery list: Korean save explains a missing source", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "search";
+  const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "ko"], 120);
+  await term.enter("Find retrieval");
+  await term.see(/Retrieved evidence[\s\S]*메시지를 입력/);
+  await unlink(join(f.ws.vault, "Evidence.md"));
+  await term.enter("/save");
+  const text = await term.see(/Original source unavailable|원문을 찾을 수 없습니다/);
+  assert.match(text, /원문을 찾을 수 없습니다/);
+  await term.close();
+});
 test("Manage: linked profile works for sending and listing", async (t) => {
   const f = await provider(t);
   const link = join(f.root, "linkhome");
@@ -410,6 +529,7 @@ test("Manage: linked profile works for sending and listing", async (t) => {
   await term.enter("new q via link");
   const text = await term.see(/linked answer|Unsafe conversation path/);
   assert.match(text, /linked answer/);
+  await term.see(/linked answer[\s\S]*Type your message/);
   term.send("\x12");
   await term.see(/→ new q via link/);
   term.send("\x1b");

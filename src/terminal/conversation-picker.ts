@@ -1,7 +1,11 @@
+import { watch } from "node:fs";
+import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { Chat } from "../chat.ts";
 import type { Workspace } from "../config.ts";
+import { damageNotice } from "../conversation-list.ts";
+import { IncompleteDeletion, retryDeletion } from "../conversation-storage.ts";
 import {
   type Conversation,
   conversations,
@@ -54,39 +58,76 @@ export async function manage(
   action?: { readonly cmd: string; readonly arg: string },
 ) {
   const { ws, current, choose, t } = view;
+  if (action?.cmd === "delete" && action.arg) {
+    if (action.arg !== "retry")
+      throw new UserError(
+        t("/delete 또는 /delete retry를 사용하세요.", "Use /delete or /delete retry."),
+      );
+    const completed = await retryDeletion(ws);
+    return {
+      message: completed
+        ? t("삭제 정리를 마쳤습니다.", "Deletion cleanup complete.")
+        : t("남은 정리가 없습니다.", "No pending cleanup."),
+    };
+  }
   let initial = view.initial;
-  const loaded = new Map<string, string>();
   for (;;) {
-    const rows = await conversations(ws, signal, initial);
+    let rows = await conversations(ws, signal, initial);
     initial = undefined;
     if (!rows.length) throw new UserError(t("저장된 대화가 없습니다.", "No conversations yet."));
     const choices = rows.map((row) => choice(row, view));
-    const load = async (child: AbortSignal, progress: () => void) => {
-      // Yield to the first paint. Keep each subsequent batch interruptible.
-      for (const [i, row] of rows.entries()) {
-        if (i % 16 === 0) {
-          await setImmediate();
-          if (i) progress();
-        }
-        if (child.aborted) return;
-        const key = `${row.id}:${row.leaf}`;
-        let body = loaded.get(key);
-        if (body === undefined) {
-          try {
-            body = await conversationText(ws, row, child);
-          } catch (error) {
+    const warnings = () => [
+      ...new Set(rows.flatMap((r) => (r.damage ? [damageNotice(r.damage, t)] : []))),
+    ];
+    const details = warnings();
+    const load = async (child: AbortSignal, progress: (loading?: boolean) => void) => {
+      // Subscribe before reconciling the initial snapshot. A write during
+      // any pass schedules one more pass; scans never overlap.
+      let changed = Promise.withResolvers<void>();
+      const wake = () => changed.resolve();
+      const watcher = watch(join(ws.state, "conversations"), (_, file) => {
+        if (!file || file.endsWith(".jsonl")) wake();
+      });
+      let failure: Error | undefined;
+      watcher.on("error", (error) => {
+        failure = error;
+        wake();
+      });
+      child.addEventListener("abort", wake, { once: true });
+      try {
+        while (!child.aborted) {
+          const next = await conversations(ws, child);
+          if (child.aborted) return;
+          const updated = next.map((row) => choice(row, view));
+          for (const [i, row] of next.entries()) {
+            if (i % 16 === 0) await setImmediate();
             if (child.aborted) return;
-            if (
-              error instanceof UserError ||
-              (error instanceof Error && "code" in error && error.code === "ENOENT")
-            )
-              continue;
-            throw error;
+            const item = updated[i];
+            if (!item) continue;
+            try {
+              const body = await conversationText(ws, row, child);
+              item.body = `${row.title.toLowerCase()}\n${body}`;
+            } catch (error) {
+              if (child.aborted) return;
+              if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+                wake();
+                continue;
+              }
+              throw error;
+            }
           }
-          loaded.set(key, body);
+          if (child.aborted) return;
+          rows = next;
+          choices.splice(0, choices.length, ...updated);
+          details.splice(0, details.length, ...warnings());
+          progress(false);
+          await changed.promise;
+          if (failure) throw failure;
+          changed = Promise.withResolvers<void>();
         }
-        const item = choices[i];
-        if (item) item.body = `${row.title.toLowerCase()}\n${body}`;
+      } finally {
+        child.removeEventListener("abort", wake);
+        watcher.close();
       }
     };
     const value = action
@@ -96,6 +137,7 @@ export async function manage(
             {
               title: t("대화 이어가기", "Resume session"),
               conversations: true,
+              details,
               choices,
               load,
               hint: t(
@@ -153,7 +195,12 @@ export async function manage(
       );
       if (response.value === "delete") {
         signal.throwIfAborted();
-        await editConversation(ws, row, { action: "delete" });
+        try {
+          await editConversation(ws, row, { action: "delete" });
+        } catch (error) {
+          if (error instanceof IncompleteDeletion && current.file === row.path) view.deleted();
+          throw error;
+        }
         if (current.file === row.path) view.deleted();
         if (action || rows.length === 1)
           return { message: t("대화를 삭제했습니다.", "Conversation deleted.") };

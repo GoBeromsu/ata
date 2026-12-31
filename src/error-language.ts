@@ -1,12 +1,185 @@
 // allow: SIZE_OK — Bilingual table of terminal and CLI diagnostics, keyed by the exact public error.
 // Keep provider text, user input and the machine-readable error unchanged.
 const messages = new Map<string, string>([
+  ["Rules changed during audit.", "점검 중 규칙이 변경됐습니다."],
+  ["Access or note changed during audit.", "점검 중 접근 권한이나 노트가 변경됐습니다."],
+  ["Access changed during audit.", "점검 중 접근 권한이 변경됐습니다."],
+  ["Invalid mapping.", "매핑이 올바르지 않습니다."],
+  ["Invalid tags.", "태그가 올바르지 않습니다."],
+  ["Unsupported template field.", "지원하지 않는 템플릿 필드입니다."],
+  ["Choose an approved template.", "승인된 템플릿을 선택하세요."],
+  ["Review the proposed addition.", "추가할 내용을 확인하세요."],
+  ["Conflicting source or type.", "출처 또는 유형이 충돌합니다."],
+  ["Invalid rendered note.", "생성한 노트가 올바르지 않습니다."],
+  ["Capture policy changed.", "수집 정책이 변경됐습니다."],
+  ["Name occupied.", "이미 사용 중인 이름입니다."],
+  ["Rules or template changed.", "규칙이나 템플릿이 변경됐습니다."],
+  ["Rules or template changed. Review again.", "규칙이나 템플릿이 변경됐습니다. 다시 검토하세요."],
+  ["Git operation refused or failed.", "Git 작업이 거절되었거나 실패했습니다."],
+  [
+    "Check Git approval, staging, HEAD and working copy.",
+    "Git 승인, 스테이징, HEAD와 작업 사본을 확인하세요.",
+  ],
+  ["Note changed before publication.", "게시 전에 노트가 변경됐습니다."],
+  ["Recovery requires the same filesystem.", "같은 파일 시스템에서만 복구할 수 있습니다."],
+  ["Note changed.", "노트가 변경됐습니다."],
+  ["Unverified attribution.", "출처를 확인하지 못했습니다."],
+  [
+    "Change held. Check recovery storage, policy and Git approval.",
+    "변경을 보류했습니다. 복구 저장소와 정책, Git 승인을 확인하세요.",
+  ],
+  ["Recovery policy changed.", "복구 정책이 변경됐습니다."],
+  ["Git HEAD changed.", "Git HEAD가 변경됐습니다."],
+  ["Policy changed before publication.", "게시 전 정책이 변경됐습니다."],
+  ["Policy changed.", "정책이 변경됐습니다."],
+  ["Conflicting policy.", "정책이 충돌합니다."],
+  ["Unverified author attribution.", "작성자를 확인하지 못했습니다."],
+  ["Source or template changed.", "원문이나 템플릿이 변경됐습니다."],
+  ["Invalid execution evidence.", "실행 증거가 올바르지 않습니다."],
+  ["Expected a verified internal source.", "검증된 내부 출처가 필요합니다."],
+  ["Unconfirmed template or required metadata.", "템플릿이나 필수 속성을 확인하지 못했습니다."],
+  ["Unconfirmed metadata or execution evidence.", "속성이나 실행 증거를 확인하지 못했습니다."],
+  ["Invalid frontmatter or note size.", "노트 속성 또는 크기가 올바르지 않습니다."],
+  [
+    "Project access changed. Reopen the original project.",
+    "프로젝트 권한이 바뀌었습니다. 원래 프로젝트를 다시 여세요.",
+  ],
+  ["Note access changed. Review the question.", "노트 권한이 바뀌었습니다. 질문을 검토하세요."],
+  ["Cannot confirm capture policy.", "수집 정책을 확인할 수 없습니다."],
+  [
+    "Use /aside <prompt> or /aside exec --session <id> <prompt>. Manage accounts and permissions in Aside.",
+    "/aside <요청> 또는 /aside exec --session <ID> <요청>을 사용하세요. 계정과 권한은 Aside에서 관리합니다.",
+  ],
+  ["Aside status check stopped.", "Aside 상태 확인을 중단했습니다."],
+  ["A regular accounts.json file is required.", "accounts.json은 일반 파일이어야 합니다."],
+  ["Sign in again before sending this question.", "이 질문을 보내기 전에 다시 로그인하세요."],
+  [
+    "The credential store is busy. Retry after the other sign-in finishes.",
+    "인증 저장소가 사용 중입니다. 다른 로그인이 끝난 뒤 다시 시도하세요.",
+  ],
+  [
+    "The credential store could not be verified. Check Senpi sign-in and retry.",
+    "인증 저장소를 확인하지 못했습니다. Senpi 로그인 상태를 확인하세요.",
+  ],
+  [
+    "Open ata and use /accounts to choose a saved account.",
+    "ata에서 /accounts로 저장된 계정을 선택하세요.",
+  ],
+  [
+    "Account changed. Check the account and press Enter again.",
+    "계정이 변경됐습니다. 확인 후 Enter를 다시 누르세요.",
+  ],
+  [
+    "The pinned account is missing. Sign in again to choose an account.",
+    "고정 계정이 없습니다. 다시 로그인해 계정을 선택하세요.",
+  ],
+  [
+    "The selected account is unavailable. Sign in again before sending.",
+    "선택한 계정을 사용할 수 없습니다. 다시 로그인한 뒤 보내세요.",
+  ],
+  ["Cannot confirm the account for this conversation.", "이 대화의 계정을 확인할 수 없습니다."],
+  [
+    "The selected account changed before refresh. This chat was not sent.",
+    "인증 갱신 전 계정이 변경되어 대화를 보내지 않았습니다.",
+  ],
+  [
+    "The selected account changed during refresh. This chat was not sent.",
+    "인증 갱신 중 계정이 변경되어 대화를 보내지 않았습니다.",
+  ],
+  [
+    "This session changed in another terminal. Reopen it with /sessions.",
+    "다른 터미널에서 대화가 변경됐습니다. /sessions로 다시 여세요.",
+  ],
+  ["Keep the source under 2 MiB.", "원문은 2 MiB 미만으로 줄이세요."],
+  ["Keep the question under 4000 characters.", "질문을 4000자 미만으로 줄이세요."],
+  [
+    'Use ata -p "your question" or pipe a question to ata -p.',
+    'ata -p "질문"을 사용하거나 ata -p에 표준 입력으로 질문을 보내세요.',
+  ],
+  ["Unsafe conversation path.", "안전한 대화 경로인지 확인할 수 없습니다."],
+  ["Conversation open in another terminal.", "다른 터미널에서 대화를 닫고 다시 시도하세요."],
+  ["Enter a title without credentials.", "인증 정보를 뺀 제목을 입력하세요."],
+  ["Conversation changed. Reopen /sessions.", "대화가 변경됐습니다. /sessions로 다시 여세요."],
+  [
+    "Repeated or invalid search. Answer with what you already know.",
+    "반복되거나 잘못된 검색입니다. 이미 확인한 내용으로 답하세요.",
+  ],
+  [
+    "Search unavailable. Answer without the notes and explain the limitation.",
+    "검색할 수 없습니다. 노트 없이 답하고 한계를 설명하세요.",
+  ],
+  [
+    "Unknown result. Search first with search_notes in this turn.",
+    "결과를 찾지 못했습니다. 먼저 search_notes로 검색하세요.",
+  ],
+  [
+    "Source unavailable or already read. Answer without further lookups.",
+    "원문을 사용할 수 없거나 이미 읽었습니다. 더 찾지 말고 답하세요.",
+  ],
+  ["Result unavailable. Search again.", "결과를 불러올 수 없습니다. 다시 검색하세요."],
+  [
+    "Note unavailable. Search again or answer without it.",
+    "노트를 사용할 수 없습니다. 다시 검색하거나 노트 없이 답하세요.",
+  ],
+  [
+    "Search limit reached. Answer without further lookups.",
+    "검색 한도에 도달했습니다. 추가 검색 없이 답하세요.",
+  ],
+  ["Stopped a repeated or invalid search.", "반복되거나 잘못된 검색을 중단했습니다."],
+  [
+    "Stopped a repeated, out-of-range or over-budget reading request.",
+    "중복되거나 범위 또는 한도를 벗어난 읽기 요청을 중단했습니다.",
+  ],
+  [
+    "A cited note changed during the answer. Retry with fresh evidence.",
+    "답변 중 인용한 노트가 변경됐습니다. 최신 근거로 다시 시도하세요.",
+  ],
+  ["Invalid appearance.json.", "appearance.json이 올바르지 않습니다."],
+  [
+    "The model returned missing or unknown citations. Use ata search to inspect the original evidence.",
+    "모델의 인용이 없거나 확인되지 않습니다. ata search로 원문을 확인하세요.",
+  ],
+  ["Model turn budget reached.", "모델 호출 횟수 한도에 도달했습니다."],
+  ["Reading budget reached.", "읽기 한도에 도달했습니다."],
+  ["The model reached its time limit.", "모델의 제한 시간에 도달했습니다."],
+  ["Time limit reached.", "제한 시간에 도달했습니다."],
+  ["Original source unavailable.", "원문을 찾을 수 없습니다."],
+  [
+    "Original source unavailable: source bytes or passage changed.",
+    "원문 파일이나 인용 구절이 변경되어 저장할 수 없습니다.",
+  ],
+  ["Access changed.", "접근 권한이 변경됐습니다."],
+  [
+    "Automatic installation requires an unambiguous global npm or Bun install of Ataraxia on macOS or Linux. No checkout, linked, or local installation will be changed.",
+    "자동 설치에는 macOS 또는 Linux에서 npm이나 Bun으로 전역 설치한 ata가 필요합니다. 개발 폴더와 링크·로컬 설치는 변경하지 않습니다.",
+  ],
+  [
+    "No Markdown editor opened. Use /read to inspect the source here.",
+    "Markdown 편집기를 열지 못했습니다. /read로 원문을 확인하세요.",
+  ],
+  [
+    "Unable to open a browser. Use Ctrl+Y to copy the link.",
+    "브라우저를 열 수 없습니다. Ctrl+Y로 링크를 복사하세요.",
+  ],
+  [
+    "Read-only conversation. Start /new to send a question.",
+    "읽기 전용 대화입니다. 질문을 보내려면 /new로 새 대화를 시작하세요.",
+  ],
+  [
+    "Stopped waiting. The Aside task may still be running. Check Aside before retrying.",
+    "대기를 중단했습니다. 작업이 진행 중일 수 있으니 재시도 전에 Aside를 확인하세요.",
+  ],
+  ["This account will be used. Press Enter to send.", "이 계정을 사용합니다. Enter로 보내세요."],
+  [
+    "Cannot verify the same account. Check the selected account in Senpi before sending.",
+    "같은 계정인지 확인할 수 없습니다. 보내기 전에 Senpi의 선택 계정을 확인하세요.",
+  ],
   [
     "Model unavailable. Choose /model or sign in with /login.",
     "모델을 사용할 수 없습니다. /model로 선택하거나 /login으로 로그인하세요.",
   ],
   ["Sign-in is disabled under --local.", "--local에서는 로그인할 수 없습니다."],
-  ["/prompts [clear]", "/prompts [clear]"],
+  ["/prompts [clear]", "/prompts 또는 /prompts clear를 사용하세요."],
   ["Choose an available level with /thinking.", "/thinking에서 지원하는 추론 강도를 선택하세요."],
   ["Use /resume turn <id>.", "/resume turn <id>를 사용하세요."],
   [
@@ -603,6 +776,31 @@ const messages = new Map<string, string>([
   ],
 ]);
 const patterns: readonly [RegExp, string][] = [
+  [/^(.*)Unclosed template frontmatter\.$/, "$1템플릿 속성 영역이 닫히지 않았습니다."],
+  [/^(.*)Malformed template frontmatter\.$/, "$1템플릿 속성 형식이 올바르지 않습니다."],
+  [/^(.+): Template default conflict: (.+)$/, "$1: 템플릿 기본값 충돌: $2"],
+  [
+    /^Publication interrupted\. Inspect recovery operation (.+) before retrying\.$/,
+    "게시가 중단됐습니다. 다시 시도하기 전에 복구 작업 $1을 확인하세요.",
+  ],
+  [/^Draft held: (.+)$/, "보류된 초안: $1"],
+  [/^Provide (.+) before saving\.$/, "저장 전에 $1을 입력하세요."],
+  [
+    /^Check (.+): inaccessible or unsafe file\.$/,
+    "$1 확인 필요: 접근할 수 없거나 안전하지 않은 파일입니다.",
+  ],
+  [/^Check (.+): invalid YAML\.$/, "$1 확인 필요: YAML 형식 오류입니다."],
+  [/^Check (.+): invalid rule document\.$/, "$1 확인 필요: 올바른 규칙 문서가 아닙니다."],
+  [/^Check (.+): types\.(.+) must be (.+)\.$/, "$1 확인 필요: types.$2의 유형은 $3이어야 합니다."],
+  [/^Check (.+) \(ambiguous mapping\)\.$/, "$1 확인 필요: 매핑이 모호합니다."],
+  [/^Check (.+) \(invalid constraint\)\.$/, "$1 확인 필요: 제약 조건이 올바르지 않습니다."],
+  [/^Check (.+): (\S+)\.$/, "$1의 $2 항목을 확인하세요."],
+  [/^Check config\.yaml: knowledge(.*)\.$/, "config.yaml의 knowledge$1 항목을 확인하세요."],
+  [/^Choose a search mode: (.+)\.$/, "검색 방식을 선택하세요: $1."],
+  [
+    /^Sign in first with ata login (.+) or configure this Senpi provider\.$/,
+    "먼저 ata login $1로 로그인하거나 Senpi 제공자를 설정하세요.",
+  ],
   [/^Use a JSON object for (.+)\.$/, "$1에 JSON 객체를 지정하세요."],
   [/^Choose a number from 1 to (\d+)\.$/, "1에서 $1 사이의 숫자를 선택하세요."],
   [/^Invalid grant(.*)\.$/, "올바르지 않은 권한 설정입니다$1."],
@@ -702,6 +900,15 @@ function providerReason(message: string) {
   return `${provider}에서 응답을 완료하지 못했습니다. ${reasons.find(([pattern]) => pattern.test(detail))?.[1] ?? "다시 시도하세요."}${suffix}`;
 }
 export function koreanError(message: string) {
+  if (message.startsWith("Conversation deleted. Remaining:")) {
+    const items = [
+      message.includes("draft and queue") ? "초안과 대기열" : "",
+      message.includes("index") ? "색인" : "",
+      message.includes("open marker") ? "열림 표시" : "",
+      message.includes("cleanup marker") ? "정리 표시" : "",
+    ].filter(Boolean);
+    return `대화를 삭제했습니다. 남은 항목: ${items.join(", ")}. /delete retry로 정리를 마치세요.`;
+  }
   const fixed = messages.get(message);
   if (fixed) return fixed;
   if (message.startsWith("Invalid config.yaml •"))

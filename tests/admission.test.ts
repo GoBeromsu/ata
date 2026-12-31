@@ -688,6 +688,39 @@ test("Account owner: both version-one formats keep choices without trusting unbo
   }
   assert.deepEqual(f.accounts, ["account-b", "account-b"]);
 });
+test("Account owner: a replacement key cannot inherit a remembered name on provider login rotation", async (t) => {
+  const f = await provider(t);
+  const { inventory } = await import("../src/accounts.ts");
+  const { runtime } = await import("../src/model-runtime.ts");
+  const options = { ...request(f), provider: "fixture", interactive: true };
+  const store = (loginId: string, key: string) =>
+    writeFile(
+      authFile(f),
+      JSON.stringify({
+        fixture: {
+          type: "api_key",
+          loginId,
+          key,
+          accounts: [
+            { name: "first", key },
+            { name: "second", key: "stable" },
+          ],
+        },
+      }),
+    );
+  await store("original", f.secret);
+  const rt = await runtime(limit());
+  const initial = await inventory(rt, options);
+  assert.ok(await initial.rows[0]?.rename("Former"));
+  assert.ok(await initial.rows[1]?.rename("Sibling"));
+  assert.match((await inventory(rt, options)).rows[0]?.label ?? "", /Former/);
+  await store("rotated", "replacement");
+  const current = await inventory(rt, options);
+  assert.ok(current.rows[0] && current.rows[1]);
+  assert.doesNotMatch(current.rows[0].label, /Former/);
+  assert.match(current.rows[1].label, /Sibling/);
+  assert.doesNotMatch(await readFile(choice(f), "utf8"), /Former/);
+});
 test("Account owner: a different anonymous login cannot keep a name or date", async (t) => {
   const f = await oauthProvider(t);
   await f.store("account-a");

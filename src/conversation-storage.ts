@@ -2,6 +2,7 @@ import { lstatSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { lstat, readdir, realpath, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { Workspace } from "./config.ts";
+import { currentScope } from "./context.ts";
 import { exclusive, hash, readBounded, replaceOwned, statIfPresent, UserError } from "./safety.ts";
 
 const unsafe = () => new UserError("Unsafe conversation path.");
@@ -90,7 +91,7 @@ async function expired(file: string) {
   }
   return stale;
 }
-async function drafts(ws: Workspace, id: string) {
+async function drafts(ws: Workspace, digest: string) {
   const path = join(ws.state, "composer");
   const info = await statIfPresent(path);
   if (!info) return [];
@@ -100,9 +101,7 @@ async function drafts(ws: Workspace, id: string) {
     (await realpath(path)).normalize() !== path.normalize()
   )
     throw unsafe();
-  const match = new RegExp(
-    `^(?:\\.reading-)?(?:[a-f0-9]{64}\\.)?${hash(id)}-\\d+-[a-f0-9-]{36}\\.json$`,
-  );
+  const match = new RegExp(`^(?:\\.reading-)?(?:[a-f0-9]{64}\\.)?${digest}-\\d+-[a-f0-9-]{36}\\.json$`);
   const files = [];
   for (const name of await readdir(path)) {
     if (!match.test(name)) continue;
@@ -139,22 +138,97 @@ async function forget(cache: string, file: string) {
   }
   await unlink(cache);
 }
-export async function removeConversation(
-  ws: Workspace,
-  row: { id: string; path: string; inode: number },
-) {
-  // Lock the same namespace as draft restoration. Never read or delete general drafts.
-  const composer = join(ws.state, "composer");
-  await exclusive(composer, async () => {
-    const stale = await expired(row.path);
-    const saved = await drafts(ws, row.id);
-    const cache = join(dirname(row.path), ".session-summaries.index");
-    const info = await statIfPresent(cache);
-    if (info && (!info.isFile() || info.nlink !== 1)) throw unsafe();
+type Target = { path: string; id: string; inode: number };
+// Empty intent files are project-scoped. A retry only runs after the
+// transcript is gone, and never trusts a path supplied by a command.
+function intent(ws: Workspace, path: string, digest: string) {
+  return `${path}.cleanup-${currentScope(ws).project}-${digest}`;
+}
+export class IncompleteDeletion extends UserError {}
+async function caches(folder: string) {
+  const files = [];
+  for (const name of await readdir(folder)) {
+    if (!/^\.session-summaries\.index(?:\.tmp-[\w.-]+)?$/.test(name)) continue;
+    const path = join(folder, name);
+    const info = await lstat(path);
+    if (!info.isFile() || info.nlink !== 1) throw unsafe();
+    files.push(path);
+  }
+  return files;
+}
+async function cleanUp(ws: Workspace, path: string, digest: string) {
+  const marker = intent(ws, path, digest);
+  if (markerFile(marker) === undefined || (await statIfPresent(path))) throw unsafe();
+  const left = [];
+  try {
+    for (const file of await drafts(ws, digest)) await unlink(file);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    left.push("draft and queue");
+  }
+  try {
+    const indexes = await caches(dirname(path));
+    if (left.length && indexes.length) left.push("index");
+    else for (const file of indexes) await forget(file, path);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    left.push("index");
+  }
+  try {
+    for (const file of await expired(path)) if (markerFile(file) !== undefined) unlinkSync(file);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    left.push("open marker");
+  }
+  if (!left.length) {
+    try {
+      await unlink(marker);
+      return;
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      left.push("cleanup marker");
+    }
+  }
+  throw new IncompleteDeletion(
+    `Conversation deleted. Remaining: ${left.join(", ")}. Use /delete retry.`,
+  );
+}
+export async function retryDeletion(ws: Workspace, only?: Target) {
+  const folder = join(ws.state, "conversations");
+  if (!(await statIfPresent(folder))) return 0;
+  if ((await realpath(folder)).normalize() !== folder.normalize()) throw unsafe();
+  let count = 0;
+  for (const name of await readdir(folder)) {
+    const parts = /^(.+\.jsonl)\.cleanup-([a-f0-9]{64})-([a-f0-9]{64})$/.exec(name);
+    if (!parts?.[1] || parts[2] !== currentScope(ws).project || !parts[3]) continue;
+    const path = join(folder, parts[1]),
+      digest = parts[3];
+    if (only && (only.path !== path || hash(only.id) !== digest)) continue;
+    if (await statIfPresent(path)) continue;
+    await exclusive(
+      `${path}.run`,
+      () => exclusive(join(ws.state, "composer"), () => cleanUp(ws, path, digest)),
+      false,
+    );
+    count++;
+  }
+  return count;
+}
+export async function removeConversation(ws: Workspace, row: Target) {
+  const digest = hash(row.id);
+  const marker = intent(ws, row.path, digest);
+  await exclusive(join(ws.state, "composer"), async () => {
+    await expired(row.path);
+    await drafts(ws, digest);
+    await caches(dirname(row.path));
     if ((await owned(ws, row.path)) !== row.inode) throw unsafe();
-    if (info) await forget(cache, row.path);
-    for (const path of stale) if (markerFile(path) !== undefined) unlinkSync(path);
-    for (const path of saved) await unlink(path);
-    await unlink(row.path);
+    if (markerFile(marker) === undefined) writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+    try {
+      await unlink(row.path);
+    } catch (error) {
+      unlinkSync(marker);
+      throw error;
+    }
+    await cleanUp(ws, row.path, digest);
   });
 }

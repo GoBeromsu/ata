@@ -240,8 +240,8 @@ function sections(t: Translate) {
     ...(other.length ? ["", `## ${t("그 밖에", "Other")}`, ...other.map(line)] : []),
     "",
     t(
-      "대화 목록은 제목부터 표시합니다. 본문을 불러오는 중에도 검색하세요. Delete는 초안·대기 메시지·요약까지 영구 삭제합니다. 기본값은 유지이며 Esc 또는 Ctrl+D로 한 단계 닫습니다. 입력 기록과 저장한 노트는 남습니다. 종료 시 열린 대화가 있으면 다시 열 명령이 표시됩니다.",
-      "Search while messages load. Delete permanently removes the chat, drafts, waiting messages and summaries after confirmation. Keep is selected first. Esc or Ctrl+D closes one layer. Prompt history and saved notes stay. On exit, paste the printed command to reopen the active chat.",
+      "대화 목록은 다른 터미널의 변경도 반영합니다. 읽을 수 없는 줄은 건너뛰고 원본을 유지합니다. 빈 파일과 새 버전은 읽기 전용입니다. Delete는 확인 후 대화·요약부터 지우고 초안·대기열·색인을 정리합니다. 기본값은 유지입니다. Esc 또는 Ctrl+D로 한 단계 닫습니다. 정리에 실패하면 /delete retry를 사용하세요. 입력 기록과 저장한 노트는 남습니다. 안전하게 표시할 수 있으면 종료 시 다시 열 명령이 나옵니다.",
+      "Search while messages load. The list updates across terminals. Unreadable lines are skipped and preserved. Empty files and newer formats are read-only. Delete asks first (Keep selected), then permanently removes the transcript and summaries before cleaning up drafts, queued messages and the index. Use /delete retry if cleanup fails. Esc or Ctrl+D closes one layer. Prompt history and saved notes stay. On exit, paste the resume command when shown.",
     ),
     `## ${t("저장 계정", "Saved accounts")}`,
     t(
@@ -862,6 +862,14 @@ const place = (row: { path: string; line?: number; end?: number }) =>
   `${row.path}${row.line ? `:${row.line}${row.end && row.end !== row.line ? `–${row.end}` : ""}` : ""}`;
 
 const korean: [RegExp, string][] = [
+  [
+    /^The model returned missing or unknown citations/,
+    "답변의 인용 번호를 확인할 수 없어 원문만 표시합니다.",
+  ],
+  [
+    /^Stopped waiting\./,
+    "대기를 중단했습니다. Aside 작업이 계속될 수 있습니다. 다시 요청하기 전에 Aside에서 확인하세요.",
+  ],
   [/^The credential store is busy/, "인증 저장소가 사용 중입니다. 잠시 후 다시 시도하세요."],
   [
     /^The credential store could not be verified/,

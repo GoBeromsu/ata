@@ -1,10 +1,11 @@
 import { dirname } from "node:path";
-import { SessionManager } from "@code-yeongyu/senpi";
 import { activePending, type Chat, readConversation, sessions } from "./chat.ts";
 import type { Workspace } from "./config.ts";
 import { currentScope, replyText } from "./context.ts";
-import { owned, removeConversation } from "./conversation-storage.ts";
-import { clean, exclusive, redact, UserError } from "./safety.ts";
+import { type Damage, transcript } from "./conversation-list.ts";
+import { owned, removeConversation, retryDeletion } from "./conversation-storage.ts";
+import { writer } from "./conversation-writer.ts";
+import { clean, exclusive, redact, statIfPresent, UserError } from "./safety.ts";
 
 export { presence } from "./conversation-storage.ts";
 export function conversationTitle(value: string) {
@@ -19,6 +20,7 @@ export type Conversation = {
   readonly count: number;
   readonly body: string;
   readonly inode: number;
+  readonly damage?: Damage;
 };
 
 export type Listings = Awaited<ReturnType<typeof sessions>>;
@@ -78,26 +80,27 @@ export async function editConversation(
   if (edit.action === "rename" && (!title || redact(title) !== title))
     throw new UserError("Enter a title without credentials.");
   // Even the lock must not be created through a substituted parent directory.
+  if (edit.action === "delete" && !(await statIfPresent(row.path)) && (await retryDeletion(ws, row)))
+    return "";
   await owned(ws, row.path);
   return exclusive(
     `${row.path}.run`,
     async () => {
       if ((await owned(ws, row.path)) !== row.inode)
         throw new UserError("Conversation changed. Reopen /sessions.");
-      const sm = SessionManager.open(row.path, dirname(row.path));
+      const stored = transcript(row.path, ws.state)?.row;
       const project = currentScope(ws).project;
       if (
-        sm.getSessionId() !== row.id ||
-        sm.getLeafId() !== row.leaf ||
-        (await sm.getEntries()).some(
-          (e) => e.type === "custom" && e.customType === "ata-project" && e.data !== project,
-        )
+        stored?.id !== row.id ||
+        stored.leaf !== row.leaf ||
+        (stored.project ? stored.project !== project : "chatScope" in ws)
       )
         throw new UserError("Conversation changed. Reopen /sessions.");
       if (edit.action === "delete") {
         await removeConversation(ws, row);
         return "";
       }
+      const sm = writer(row.path, dirname(row.path));
       sm.appendSessionInfo(title);
       if (edit.current.file === row.path && edit.current.leaf === row.leaf) {
         edit.current.title = title;
