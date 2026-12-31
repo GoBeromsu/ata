@@ -9,7 +9,7 @@ import { type Evidence, passage, readNote } from "./vault.ts";
 
 export type SearchIssue = "stopped" | "permission" | "missing" | "storage" | "index";
 export type SearchEvents = {
-  onSearch?: (cancel: (() => void) | undefined) => void;
+  onSearch?: (cancel: (() => void) | undefined, building: boolean) => void;
   onSearchIssue?: (issue: SearchIssue) => void;
 };
 
@@ -45,14 +45,21 @@ function searchTool(ws: Workspace, items: Evidence[], job: Lookup): ToolDefiniti
       const search = new AbortController();
       const s = AbortSignal.any([job.signal, signal ?? job.signal, search.signal]);
       s.throwIfAborted();
-      job.onSearch?.(() => search.abort());
+      const cancel = () => search.abort();
+      const building = (active: boolean) => {
+        if (!s.aborted) job.onSearch?.(cancel, active);
+      };
+      building(false);
       const cancelled = Promise.withResolvers<never>();
       const interrupt = () => cancelled.reject(s.reason);
       s.addEventListener("abort", interrupt, { once: true });
-      const found = await Promise.race([searchNotes(ws, key, s), cancelled.promise])
+      const found = await Promise.race([
+        searchNotes(ws, key, { signal: s, building }),
+        cancelled.promise,
+      ])
         .finally(() => {
           s.removeEventListener("abort", interrupt);
-          job.onSearch?.(undefined);
+          job.onSearch?.(undefined, false);
         })
         .catch((error: unknown) => {
           job.signal.throwIfAborted();

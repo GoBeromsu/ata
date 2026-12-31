@@ -55,6 +55,7 @@ export async function provider(
   const behavior = {
     mode: "answer",
     answer: "Retrieved evidence [1]",
+    answerPrefix: [] as string[],
     servedModel: "fixture",
     retryAfter: "",
     checkStatus: 200,
@@ -164,6 +165,9 @@ export async function provider(
             },
           ]
         : []),
+      ...(tool ? [] : behavior.answerPrefix).map((content) => ({
+        choices: [{ index: 0, delta: { content }, finish_reason: null }],
+      })),
       { choices: [{ index: 0, delta, finish_reason: null }] },
       {
         choices: [

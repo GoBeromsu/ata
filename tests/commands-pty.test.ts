@@ -5074,6 +5074,64 @@ for (const where of ["main", "side", "login"]) {
   });
 }
 
+for (const lang of ["en", "ko"]) {
+  test(`Search session: ${lang} index hint is limited to the build, even across /new`, async (t) => {
+    const f = await provider(t);
+    const preload = join(f.root, "index-phases.mjs");
+    await writeFile(
+      preload,
+      `
+      import {registerHooks} from "node:module";
+      import {existsSync, watch, writeFileSync} from "node:fs";
+      let reads=0;
+      globalThis.phase = (name) => new Promise(resolve => {
+        const id = name === "build" ? name : "read" + (++reads);
+        const release = () => { if (existsSync(id + ".go")) { watcher.close(); resolve(); } };
+        const watcher = watch(".",release);
+        writeFileSync(id + ".ready", "");
+        release();
+      });
+      registerHooks({load(url,ctx,next){
+        const result=next(url,ctx);
+        if(!url.endsWith("/src/search-index.ts"))return result;
+        const source=Buffer.from(result.source).toString()
+          .replace("const rules = await loadRules(ws);", 'await globalThis.phase("build"); $&')
+          .replace(/async function retrieveAsync\\([^]*?\\) \\{/, '$& await globalThis.phase("read");');
+        return {...result,source};
+      }});`,
+    );
+    const term = await launch(t, f, [...chatArgs, "--lang", lang], { node: ["--import", preload] });
+    const idle = lang === "ko" ? ready : empty;
+    const hint =
+      lang === "ko"
+        ? /이 대화의 첫 검색 때 색인을 만듭니다\./
+        : /The first search in this chat builds the index\./;
+    const timer =
+      lang === "ko" ? /노트를 찾고 있습니다\s+(\d+)s\s+Esc/ : /Searching notes\s+(\d+)s\s+Esc/;
+    await term.see(idle);
+    for (const i of [1, 2, 3]) {
+      if (i === 3) {
+        await term.enter("/new");
+        await term.see(done(/Ataraxia/, idle));
+      }
+      f.behavior.mode = "search";
+      f.behavior.answer = `Answer ${i}`;
+      await term.enter(`Find ${i}`);
+      if (i === 1) {
+        await term.see(done(hint, timer));
+        await writeFile(join(f.root, "build.go"), "");
+      }
+      await fileState(f.root, () => stat(join(f.root, `read${i}.ready`)));
+      const tick = Number(timer.exec(await term.see(timer))?.[1]);
+      const grid = await term.see(new RegExp(timer.source.replace("(\\d+)", `(?!${tick}s)\\d+`)));
+      assert.doesNotMatch(grid, hint);
+      await writeFile(join(f.root, `read${i}.go`), "");
+      await term.see(done(new RegExp(`Answer ${i}`), idle));
+    }
+    await term.close();
+  });
+}
+
 test("Search session: separate questions refresh the same index", async (t) => {
   const f = await provider(t);
   const preload = join(f.root, "build-count.mjs");

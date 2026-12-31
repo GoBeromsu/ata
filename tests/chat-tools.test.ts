@@ -6,6 +6,8 @@ import { test } from "node:test";
 import { type Chat, compactChat, converse, EscStop, restoreChat } from "../src/chat.ts";
 import { summaryText } from "../src/chat-references.ts";
 import { directReads, replyText } from "../src/context.ts";
+import { chatSpeech, preview } from "../src/reply-flow.ts";
+import { redact } from "../src/safety.ts";
 import { previewSaveTurn } from "../src/save-turn.ts";
 import { withScope } from "../src/scope.ts";
 import { palette } from "../src/terminal/design.ts";
@@ -66,6 +68,7 @@ const screen = (chat: Chat) =>
 for (const before of [
   "Let me check your notes:",
   "https://x.invalid/page",
+  "https://x.invalid:8080",
   "노트를 찾아볼게요:",
   "Let me look. ",
   "I looked at the password",
@@ -95,6 +98,92 @@ for (const before of [
     assert.equal(rows[first + 1]?.trim(), "", display);
     assert.ok(rows[first + 2]?.includes("Search complete."), display);
     assert.equal((await previewSaveTurn(f.ws, { chat: reopened })).interpretation, expected);
+  });
+}
+
+test("Search paragraphs: ordinary pairs keep one blank line, including ports and existing newlines", () => {
+  for (const [left, right] of [
+    ["Checking:", "Next"],
+    ["찾아볼게요:", "결과"],
+    ["**Bold:**", "Next"],
+    ["=", "Next"],
+    ["password", "Next"],
+    ["token", "Next"],
+    ["Let me look. ", "ANSWER"],
+    ["A", "B"],
+    ["One\n", "Two"],
+    ["One", "\nTwo"],
+    ["One\n\n", "Two"],
+    ["One", "\n\nTwo"],
+    ["https://x.invalid/page", "Next"],
+    ["https://x.invalid", "Next"],
+    ["https://x.invalid:8080", "Next"],
+    ["http://x.invalid:80/path", "Next"],
+    ["The capital of", " France is Paris."],
+    ["`code", "here`"],
+    ["```js\nlet", " x = 1;\n```"],
+    ["Notes.", "More."],
+    ["검색", "답변"],
+    ["See https://x.invalid/path?q=a", "Results"],
+  ] as const) {
+    const speech = chatSpeech();
+    speech.write(left);
+    speech.tool();
+    speech.write(right);
+    assert.equal(speech.finish(), `${left.replace(/\n+$/, "")}\n\n${right.replace(/^\n+/, "")}`);
+  }
+});
+
+test("Search fragments: every URL and Slack split stays masked, even across two searches", () => {
+  for (const secret of [
+    "https://user.name:pa55word99@host.example/x",
+    ...["b", "a", "p", "r", "s"].map((kind) => `xox${kind}-pa55word99suffix`),
+  ]) {
+    for (let split = 1; split < secret.length; split++) {
+      for (const size of [1, 3, secret.length]) {
+        let raw = "";
+        const speech = chatSpeech((chunk) => {
+          raw += chunk;
+          assert.doesNotMatch(preview(raw), /pa55|word99/);
+        });
+        speech.write(secret.slice(0, split));
+        speech.tool();
+        for (let i = split; i < secret.length; i += size) {
+          speech.write(secret.slice(i, i + size));
+          if (i === split && size === 1) speech.tool();
+        }
+        speech.write(" end.");
+        assert.equal(redact(speech.finish()), redact(`${secret} end.`), `split ${split}, size ${size}`);
+      }
+    }
+  }
+});
+
+for (const [left, pieces, rest] of [
+  ["https://user", [":", "pa55"], "word99@host.example/x"],
+  ["https://user.name:8080", ["pa55"], "word99@host.example/x"],
+  ["https:/", ["/user:", "pa55"], "word99@host.example/x"],
+  ["Key: xox", ["b", "-pa55"], "word99suffix"],
+] as const) {
+  test(`Search fragments: ${left} hides the credential in every frame and on disk`, async (t) => {
+    const f = await provider(t);
+    const chat: Chat = { turns: [] };
+    f.behavior.mode = "search";
+    f.behavior.beforeTool = left;
+    f.behavior.answerPrefix = [...pieces];
+    f.behavior.answer = `${rest} end.`;
+    const frames: string[] = [];
+    const turn = await converse(f.ws, chat, "find", {
+      ...hooks(),
+      onText: (_, visible) => frames.push(visible),
+    });
+    assert.ok(chat.file);
+    assert.doesNotMatch(
+      [...frames, screen(chat), await readFile(chat.file, "utf8")].join("\n"),
+      /pa55|word99/,
+    );
+    assert.match(replyText(turn.reply), /\[redacted\].*end\./);
+    assert.equal(frames.at(-1), replyText(turn.reply));
   });
 }
 

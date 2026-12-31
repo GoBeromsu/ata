@@ -23,10 +23,10 @@ export function paragraphBreak(text: string, delta: string) {
   if (!preview(joined).startsWith(visible)) return "";
   // preview holds even a harmless URL until the next whitespace. A URL
   // with an unfinished user:password@ field must still stay together.
-  const link = tail.match(/^https?:\/\/([^/?#\s]+)(.*)$/iu);
-  if (link) {
-    const [, authority, path] = link;
-    if ((!path && authority?.includes(":")) || redact(tail + delta) !== tail + delta) return "";
+  if (/^https?:\/?$/iu.test(tail)) return "";
+  if (/^https?:\/\//iu.test(tail)) {
+    const token = tail + delta.split(/\s/u, 1)[0];
+    if (redact(token) !== token) return "";
   } else if (!visible.endsWith(tail)) return "";
   if (
     /(?:authorization|api[-_]?key|(?:access_|refresh_)?token|password|secret)["']?\s*[:=]\s*["']?(?:bearer\s+)?$/iu.test(
@@ -45,7 +45,11 @@ export function paragraphBreak(text: string, delta: string) {
       "ghs_",
       "ghr_",
       "github_pat_",
-      "xox",
+      "xoxb-",
+      "xoxa-",
+      "xoxp-",
+      "xoxr-",
+      "xoxs-",
       "akia",
       "http",
       "https",
@@ -67,6 +71,42 @@ export function paragraphBreak(text: string, delta: string) {
   )
     return "";
   return text.endsWith("\n") || delta.startsWith("\n") ? "\n" : "\n\n";
+}
+
+// A host:port and a user:password prefix are indistinguishable until the
+// rest of the authority arrives. Never publish a separator speculatively.
+export function chatSpeech(emit?: (text: string) => void) {
+  let text = "";
+  const pending: string[] = [];
+  function append(chunk: string) {
+    text += chunk;
+    emit?.(chunk);
+  }
+  function flush() {
+    if (!pending.length) return;
+    const joined = pending.join("");
+    const separator = joined && paragraphBreak(text, joined);
+    if (pending.length === 1 || !separator) {
+      if (joined) append(separator + joined);
+    } else {
+      for (const part of pending) if (part) append(paragraphBreak(text, part) + part);
+    }
+    pending.length = 0;
+  }
+  return {
+    tool() {
+      pending.push("");
+    },
+    write(delta: string) {
+      if (!pending.length) return append(delta);
+      pending[pending.length - 1] += delta;
+      if (!/https?:\/\/[^/?#\s]*$/iu.test(text) || /\s/u.test(delta)) flush();
+    },
+    finish() {
+      flush();
+      return text;
+    },
+  };
 }
 
 export type Cause = "limit" | "server" | "timeout" | "network";

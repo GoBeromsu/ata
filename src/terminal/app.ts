@@ -339,6 +339,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     stream?: string;
     progress?: string;
     cancelSearch?: () => void;
+    buildingIndex?: boolean;
     searchStarted?: number;
     queue: Outbox;
     countdown?: Retry;
@@ -939,7 +940,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         );
       }
       const active = !!room.stop || !!busy;
-      if (room.cancelSearch) {
+      if (room.buildingIndex) {
         rows.push(
           ...wrapTextWithAnsi(
             t(
@@ -1899,9 +1900,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
               if (room === target && !scroll.isFollowingEnd) newOutput = true;
               refresh();
             },
-            onSearch(cancel) {
+            onSearch(cancel, building) {
               target.cancelSearch = cancel;
-              target.searchStarted = cancel ? performance.now() : undefined;
+              target.buildingIndex = building;
+              target.searchStarted = cancel ? (target.searchStarted ?? performance.now()) : undefined;
               refresh();
             },
             onProgress: (label) => {

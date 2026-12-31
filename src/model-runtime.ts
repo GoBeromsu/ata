@@ -36,7 +36,7 @@ import {
 import { checkKey } from "./key-check.ts";
 import { instructions, type Mode } from "./profile.ts";
 import { reusable } from "./project.ts";
-import { CitationRejected, PassingError, paragraphBreak, ScopeChanged } from "./reply-flow.ts";
+import { CitationRejected, chatSpeech, PassingError, ScopeChanged } from "./reply-flow.ts";
 import { clean, directory, hash, redact, UserError } from "./safety.ts";
 import { accessRevision } from "./scope.ts";
 import { selectedSkills, skillPrompt } from "./skills.ts";
@@ -345,8 +345,7 @@ export async function respondCore(
   let tools = 0;
   let endSearch = false;
   let failures = 0;
-  let speech = "";
-  let boundary = false;
+  const speech = chatSpeech(job.onText);
   const cancel = () => {
     if (active) stopping ??= active.abort().catch(() => {});
   };
@@ -547,16 +546,13 @@ export async function respondCore(
       if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
         const delta = event.assistantMessageEvent.delta;
         if (chat && delta) {
-          const separator = boundary ? paragraphBreak(speech, delta) : "";
-          boundary = false;
-          speech += separator + delta;
-          job.onText?.(separator + delta);
+          speech.write(delta);
         } else if (!chat && !items.length && !tools) job.onText?.(delta);
       }
       if (event.type === "tool_execution_start") {
         job.onProgress?.(event.toolName === "search_notes" ? "Searching Markdown" : "Reading evidence");
         tools++;
-        boundary = true;
+        if (chat) speech.tool();
         if (!chat && (calls >= ws.config.limits.turns || tools > ws.config.limits.turns))
           stop("Reading budget reached.");
       }
@@ -592,7 +588,7 @@ export async function respondCore(
         last?.providerDiagnostic,
       );
     }
-    const answer = redact((chat && speech ? speech : (session.getLastAssistantText() ?? "")).trim());
+    const answer = redact(((chat && speech.finish()) || session.getLastAssistantText() || "").trim());
     if (!answer) throw new UserError("The model returned an empty answer. Try a shorter request.");
     if (!chat) validateCitations(answer, items.length);
     job.onContext?.(
