@@ -15,7 +15,7 @@ import type { Workspace } from "../src/config.ts";
 import { palette } from "../src/terminal/design.ts";
 import { commands, heldPage, help, type Page, show } from "../src/terminal/views.ts";
 import { readNote } from "../src/vault.ts";
-import { draftClock } from "./draft-clock.ts";
+import { draftClock, readingTime } from "./draft-clock.ts";
 import { fixture } from "./fixture.ts";
 import { provider } from "./provider.ts";
 
@@ -53,7 +53,14 @@ async function launch(t: TestContext, { root, env }: Environment, args: string[]
   const screen = new TerminalScreen({ cols, rows });
   const pty = new TerminalSession({
     command: options.shell ? "/bin/bash" : process.execPath,
-    args: options.shell ? ["--noprofile", "--norc", "-i"] : [...node, resolve("src/cli.ts"), ...args],
+    args: options.shell
+      ? ["--noprofile", "--norc", "-i"]
+      : [
+          ...(node.some((x) => x.endsWith("draft-clock.mjs")) ? [] : readingTime),
+          ...node,
+          resolve("src/cli.ts"),
+          ...args,
+        ],
     cwd,
     cols,
     rows,
@@ -200,6 +207,134 @@ const kittyEnter = "\x1b[13;1:1u";
 const heldEnter = "\x1b[13;1:2u";
 const releasedEnter = "\x1b[13;1:3u";
 
+test("Visibility: a direct project switch protects supplied text even with a typed suffix", async (t) => {
+  const f = await provider(t);
+  await mkdir(join(f.ws.vault, "Work"));
+  await createProject(f.ws, "alpha", ["Work"]);
+  const seed = await launch(t, f, [...chatArgs, "--project", "alpha"]);
+  await seed.see(empty);
+  seed.send("Private");
+  await seed.see(/│ › Private/);
+  await seed.close();
+  const clock = await draftClock(f.root);
+  const term = await launch(t, f, chatArgs, clock);
+  await term.see(empty);
+  await term.enter("/project alpha");
+  await term.see(/│ › Private/);
+  await clock.at(60);
+  term.send("hello\r");
+  await term.see(/Pause for 0\.5 s[\s\S]*│ › Privatehello/);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+
+for (const continuing of [false, true])
+  test(`Visibility: startup keeps input during ${continuing ? "-c" : "a fresh start"}`, async (t) => {
+    const f = await provider(t);
+    if (continuing) {
+      const seed = await launch(t, f, chatArgs);
+      await seed.see(empty);
+      f.behavior.answer = "Ready for next";
+      await seed.enter("First");
+      await seed.see(/Ready for next[\s\S]*Type your message/);
+      seed.send("Private");
+      await seed.see(/│ › Private/);
+      await seed.close();
+    }
+    const preload = join(f.root, "hold-start.mjs");
+    await writeFile(
+      preload,
+      `
+    import {ModelRuntime} from ${JSON.stringify(import.meta.resolve("@code-yeongyu/senpi"))};
+    import {writeFileSync,watch,existsSync} from "node:fs";
+    const create=ModelRuntime.create;
+    ModelRuntime.create=async function(...args){
+      if(${continuing} && !process.stdin.isRaw)return create.apply(this,args);
+      ModelRuntime.create=create;
+      const input=new Promise(resolve=>{
+        const gate=watch(".",()=>{if(existsSync("release-store")){gate.close();resolve()}});
+      });
+      writeFileSync("store-started","");
+      await input;
+      return create.apply(this,args);
+    }`,
+    );
+    const clock = await draftClock(f.root);
+    const term = await launch(t, f, continuing ? [...chatArgs, "-c"] : chatArgs, {
+      node: [...clock.node, "--import", preload],
+    });
+    await fileState(f.root, async () =>
+      (await present(join(f.root, "store-started"))) ? true : undefined,
+    );
+    await clock.at(1500);
+    term.send("A\x1b[200~한글\x1b[201~B");
+    await writeFile(join(f.root, "release-store"), "");
+    await term.see(continuing ? /│ › PrivateA한글B/ : /│ › A한글B/);
+    if (continuing) {
+      term.send("\r");
+      await term.see(/Pause for 0\.5 s[\s\S]*│ › PrivateA한글B/);
+    }
+    await term.close();
+    assert.equal(f.requests.length, Number(continuing));
+  });
+
+test("Visibility: restored waiting messages cannot be sent by an early Enter on an empty editor", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "First answer";
+  const seed = await launch(t, f, chatArgs);
+  await seed.see(empty);
+  await seed.enter("first");
+  await seed.see(/First answer[\s\S]*Type your message/);
+  await seed.close();
+  const [row] = await sessions(f.ws, AbortSignal.timeout(LIMIT));
+  assert.ok(row);
+  const { saveDraft } = await import("../src/terminal/drafts.ts");
+  assert.ok(await saveDraft(f.ws, row.id, { text: "", queued: ["Waiting text"] }));
+  const clock = await draftClock(f.root);
+  const term = await launch(t, f, [...chatArgs, "-c"], clock);
+  await term.see(/↳ 1 +Waiting text/);
+  await clock.at(60);
+  term.send("\r");
+  await term.see(/Pause for 0\.5 s[\s\S]*↳ 1 +Waiting text/);
+  await term.close();
+  assert.equal(f.requests.length, 1);
+});
+
+test("Visibility: an early Shift+Tab during model save opens the effort picker", async (t) => {
+  const f = await provider(t, { reasoning: true });
+  const clock = await draftClock(f.root);
+  const term = await launch(t, f, chatArgs, clock);
+  await term.see(empty);
+  term.send("\x0c");
+  await term.see(/Choose a model/);
+  await clock.at(500);
+  term.send("\r\x1b[Z");
+  await term.see(/Reasoning effort/);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Visibility: a nested sign-out confirmation has its own first frame", async (t) => {
+  const f = await provider(t);
+  const clock = await draftClock(f.root);
+  const term = await launch(t, f, chatArgs, clock);
+  await term.see(empty);
+  await term.enter("/accounts");
+  await term.see(/Add an account/);
+  await clock.at(900);
+  term.send("\x1b[3~");
+  await term.see(/Sign out Account 1[\s\S]*→ Keep/);
+  term.send("\x1b[B");
+  await term.see(/→ Sign out/);
+  await clock.at(1000);
+  term.send("\r");
+  await term.see(/Pause for 0\.5 s[\s\S]*→ Sign out/);
+  term.send("\x1b");
+  await term.see(empty);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+
 test("Deliberate: held Enter restarts the quiet period and exactly 500 ms sends once", async (t) => {
   const f = await provider(t);
   f.behavior.answer = "Accepted once";
@@ -208,6 +343,7 @@ test("Deliberate: held Enter restarts the quiet period and exactly 500 ms sends 
   await term.see(empty);
   term.send("Private\x03\x10");
   await term.see(/→ Private/);
+  await clock.at(500);
   term.send("\r");
   await term.see(/Press Enter to send[\s\S]*│ › Private +│/);
   for (const [ms, key, x] of [
@@ -215,34 +351,42 @@ test("Deliberate: held Enter restarts the quiet period and exactly 500 ms sends 
     [900, heldEnter, 13],
     [1399, "\r", 6],
   ] as const) {
-    await clock.at(ms);
+    await clock.at(ms + 500);
     term.send(key + (x === 6 ? "\x1b[H" : "\x1b[F"));
     await term.see(/Press Enter to send[\s\S]*│ › Private +│/, { row: "Private", x });
     assert.equal(f.requests.length, 0);
   }
-  await clock.at(1899);
+  await clock.at(2399);
   term.send("\r");
   await term.see(/Accepted once[\s\S]*Type your message/);
   await term.close();
   assert.equal(f.requests.length, 1);
 });
 
-test("Deliberate: editing a recall, ordinary typing, Up and an unchanged model draft send immediately", async (t) => {
+test("Deliberate: edits retain protection; ordinary typing, Up and an unchanged model draft send immediately", async (t) => {
   const f = await provider(t);
   const clock = await draftClock(f.root);
   const term = await launch(t, f, chatArgs, clock);
   await term.see(empty);
   term.send("Private\x03\x10");
   await term.see(/→ Private/);
+  await clock.at(500);
   term.send("\r");
   await term.see(/│ › Private +│/);
   for (const [index, key] of ["!\r", "Normal\r", `${up}\r`, "Draft"].entries()) {
     f.behavior.answer = `Accepted ${index}`;
     term.send(key);
+    if (index === 0) {
+      await term.see(/Pause for 0\.5 s[\s\S]*│ › Private! +│/);
+      assert.equal(f.requests.length, 0);
+      await clock.at(1000);
+      term.send("\r");
+    }
     if (key === "Draft") {
       await term.see(/│ › Draft/);
       term.send("\x0c");
       await term.see(/Choose a model/);
+      await clock.at(1500);
       term.send("\r");
       await term.see(/^(?![\s\S]*Esc)[\s\S]*│ › Draft +│/);
       term.send("\r");
@@ -254,7 +398,7 @@ test("Deliberate: editing a recall, ordinary typing, Up and an unchanged model d
 });
 
 for (const flag of ["-c", "-r"]) {
-  test(`Deliberate: ${flag} protects a restored draft until edited`, async (t) => {
+  test(`Deliberate: ${flag} protects a restored draft through edits`, async (t) => {
     const f = await provider(t);
     const seed = await launch(t, f, chatArgs);
     await seed.see(empty);
@@ -268,15 +412,21 @@ for (const flag of ["-c", "-r"]) {
     const term = await launch(t, f, [...chatArgs, flag], clock);
     if (flag === "-r") {
       await term.see(/Resume session/);
+      await clock.at(500);
       term.send("\r");
     }
     await term.see(/│ › Private/);
-    await clock.at(200);
+    const start = flag === "-c" ? 0 : 500;
+    await clock.at(start + 200);
     term.send("\r\x1b[H");
     await term.see(/Press Enter to send[\s\S]*│ › Private/, { x: 6, row: "Private" });
     assert.equal(f.requests.length, 1);
     f.behavior.answer = "Edited";
     term.send("\x1b[F\x7f\r");
+    await term.see(/│ › Privat +│/);
+    assert.equal(f.requests.length, 1);
+    await clock.at(start + 700);
+    term.send("\r");
     await term.see(/Edited[\s\S]*Type your message/);
     await term.close();
     assert.equal(f.requests.length, 2);
@@ -285,7 +435,8 @@ for (const flag of ["-c", "-r"]) {
 
 test("Deliberate: room switch cannot send the other draft in the same frame", async (t) => {
   const f = await provider(t);
-  const term = await launch(t, f, chatArgs);
+  const clock = await draftClock(f.root);
+  const term = await launch(t, f, chatArgs, clock);
   await term.see(empty);
   term.send("Main draft\x14");
   await term.see(/Ask on the side/);
@@ -318,10 +469,15 @@ test("Deliberate: /history double Enter only opens the old question", async (t) 
   await runTask({ ...f.ws, config: { ...f.ws.config, model: undefined } }, "ask", "retrieval first", {
     signal: AbortSignal.timeout(9000),
   });
-  const term = await launch(t, f, chatArgs);
+  const clock = await draftClock(f.root);
+  const term = await launch(t, f, chatArgs, clock);
   await term.see(empty);
   await term.enter("/history");
   await term.see(/Recent conversations[\s\S]*Enter edit/);
+  await clock.at(60);
+  term.send("\r");
+  await term.see(/Recent conversations[\s\S]*Pause for 0\.5 s\. Press Enter again/);
+  await clock.at(560);
   term.send("\r\r");
   await term.see(/│ › \/ask retrieval first +│/);
   term.send("\r\x1b[H");
@@ -333,15 +489,19 @@ test("Deliberate: /history double Enter only opens the old question", async (t) 
 test("Deliberate: editing keys during model save keep their order without submitting", async (t) => {
   const f = await provider(t);
   const { exclusive } = await import("../src/safety.ts");
-  const term = await launch(t, f, chatArgs);
+  const clock = await draftClock(f.root);
+  const term = await launch(t, f, chatArgs, clock);
   await term.see(empty);
   term.send("\x0c");
   await term.see(/Choose a model/);
+  await clock.at(500);
   await exclusive(join(f.ws.home, "config.yaml"), async () => {
-    term.send("\rteh\x7f\x7fhe\x1b[13;2unext\x1b[13;3u한글\x1b\rend\x1b[106;5ufinal\r");
-    await term.see(/^(?![\s\S]*Choose a model)[\s\S]*│ › /);
+    term.send("\rteh\x7f\x7fhe\x1b[13;2unext\x1b[13;3u한글\x1b\rend\x1b[106;5ufinal\nlegacy\r");
+    await term.see(/^(?![\s\S]*Choose a model)[\s\S]*Press Enter again when ready[\s\S]*│ › /);
   });
-  await term.see(/│ › the +│[\s\S]*│ +next +│[\s\S]*│ +한글 +│[\s\S]*│ +end +│[\s\S]*│ +final +│/);
+  await term.see(
+    /│ › the +│[\s\S]*│ +next +│[\s\S]*│ +한글 +│[\s\S]*│ +end +│[\s\S]*│ +final +│[\s\S]*│ +legacy +│/,
+  );
   await term.close();
   assert.equal(f.requests.length, 0);
 });
@@ -427,10 +587,12 @@ for (const [route, key, title] of [
 
 test("Handoff Kitty: preserve letters only and ignore held Enter after paint", async (t) => {
   const f = await provider(t);
-  const term = await launch(t, f, chatArgs);
+  const clock = await draftClock(f.root);
+  const term = await launch(t, f, chatArgs, clock);
   await term.see(empty);
   term.send("\x1b[?7uDraft\x0c");
   await term.see(/Choose a model/);
+  await clock.at(500);
   term.send(`${kittyEnter}a${kittyEnter}b\nc${heldEnter}d${releasedEnter}e`);
   await term.see(/│ › Draftabcde +│/);
   term.send(`${heldEnter}${releasedEnter}f`);
@@ -456,7 +618,8 @@ test("Handoff queue: a second Enter does not enqueue text opened for editing", a
   f.behavior.mode = "stall";
   const started = Promise.withResolvers<void>();
   f.behavior.onStart = started.resolve;
-  const term = await launch(t, f, chatArgs);
+  const clock = await draftClock(f.root);
+  const term = await launch(t, f, chatArgs, clock);
   await term.see(empty);
   await term.enter("Working");
   await bounded(started.promise, () => "queue request did not start");
@@ -465,15 +628,23 @@ test("Handoff queue: a second Enter does not enqueue text opened for editing", a
   await term.see(/↳ 1 +Waiting/);
   term.send("\x1b[1;3B");
   await term.see(/› 1 +Waiting/);
+  await clock.at(500);
   term.send("\r\r");
   await term.see(/│ › Waiting +│/);
   term.send("\r\x1b[H");
   await term.see(/Pause for 0\.5 s\. Press Enter to send[\s\S]*│ › Waiting/);
   term.send("Edited \r");
+  await term.see(/│ › Edited Waiting +│/);
+  await clock.at(1000);
+  term.send("\r");
   await term.see(/↳ 1 +Edited Waiting/);
   term.send("\x1b[1;3B");
   await term.see(/› 1 +Edited Waiting/);
+  await clock.at(1500);
   term.send("\r\x1b[F!\r");
+  await term.see(/│ › Edited Waiting! +│/);
+  await clock.at(2000);
+  term.send("\r");
   await term.see(/↳ 1 +Edited Waiting!/);
   await term.close();
   assert.equal(f.requests.length, 1);
@@ -488,12 +659,14 @@ test("Handoff project: double Enter cannot send the new project's draft", async 
   first.send("Private project draft");
   await first.see(/│ › Private project draft/);
   await first.close();
-  const term = await launch(t, f, chatArgs);
+  const clock = await draftClock(f.root);
+  const term = await launch(t, f, chatArgs, clock);
   await term.see(empty);
   await term.enter("/project");
   await term.see(/Choose a project/);
   term.send("alpha");
   await term.see(/→ alpha/);
+  await clock.at(500);
   term.send("\r\r");
   await term.see(/│ › Private project draft +│/);
   term.send("\r\x1b[H");
@@ -3015,8 +3188,11 @@ async function recovery(t: TestContext, anonymous = false) {
     withoutBrowser(import.meta.resolve("@code-yeongyu/senpi"), { origin, model: f.baseUrl }),
   );
   const node = ["--import", pathToFileURL(preload).href];
-  const start = (args: string[] = []) =>
-    launch(t, f, ["--model", "fixture-oauth/fixture", "--lang", "en", ...args], { node, cols: 100 });
+  const start = (args: string[] = [], clock?: Awaited<ReturnType<typeof draftClock>>) =>
+    launch(t, f, ["--model", "fixture-oauth/fixture", "--lang", "en", ...args], {
+      node: [...node, ...(clock?.node ?? [])],
+      cols: 100,
+    });
   const opened = join(f.root, "opened");
   async function callback(n = 1) {
     const waiter = Promise.withResolvers<void>();
@@ -3417,7 +3593,7 @@ for (const route of ["second terminal", "pin", "removed", "signed in elsewhere",
     }
     await term.see(typed(question));
     term.send("\r");
-    await term.see(/Harbor ready/);
+    await term.see(answered);
     assert.deepEqual(f.accounts, [route === "removed" ? "first" : "second"]);
     await term.close();
   });
@@ -3941,15 +4117,25 @@ test("Account logout: busy and unreadable stores never offer removal", async (t)
 test("Account picker: unpinned pool opens in place and never submits on selection", async (t) => {
   const f = await recovery(t);
   await f.store("");
-  const term = await f.start();
+  const clock = await draftClock(f.root);
+  const term = await f.start([], clock);
   await term.see(empty);
   await term.enter("Pick a destination");
   await term.see(/Account 1[\s\S]*Account 2[\s\S]*Add an account/);
+  await clock.at(200);
+  term.send("\r");
+  await term.see(/Pause for 0\.5 s[\s\S]*Account 2[\s\S]*Add an account/);
+  assert.equal(f.requests.length, 0);
+  await clock.at(700);
   await term.accept("Account 2");
   await term.see(/Now using Account 2[\s\S]*│ › Pick a destination/);
-  assert.equal(f.requests.length, 0);
+  await clock.at(900);
   term.send("\r");
-  await term.see(/Harbor ready/);
+  await term.see(/Pause for 0\.5 s[\s\S]*│ › Pick a destination/);
+  assert.equal(f.requests.length, 0);
+  await clock.at(1400);
+  term.send("\r");
+  await term.see(answered);
   assert.deepEqual(f.accounts, ["second"]);
   await term.close();
 });
@@ -3968,7 +4154,7 @@ test("Account picker: select without sending, protect history, cancel and confir
   assert.equal(f.requests.length, 0);
   assert.ok(before.equals(await readFile(file)));
   await term.enter("Private question");
-  await term.see(/Harbor ready/);
+  await term.see(answered);
   assert.deepEqual(f.accounts, ["second"]);
   await term.enter("/logout");
   await term.see(/Sign out Account 2[\s\S]*other Senpi[\s\S]*→ Keep/);
@@ -4752,7 +4938,7 @@ for (const cancel of ["Not now", "Esc", "anonymous", "side"]) {
     (await f.callback(cancel === "Esc" ? 2 : 1))();
     await term.see(restored);
     term.send("\r");
-    await term.see(/Harbor ready/);
+    await term.see(cancel === "side" ? /Harbor ready[\s\S]*Ask on the side/ : answered);
     assert.deepEqual(f.accounts, ["second"]);
     await term.close();
   });

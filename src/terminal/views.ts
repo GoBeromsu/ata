@@ -299,8 +299,8 @@ function sections(t: Translate) {
       "Open commands with / and complete with Tab. Only unique prefixes run. Use arrows to edit a typo or type to replace it. Press Enter to select a visible choice.",
     ),
     t(
-      "목록 선택, 대화 전환, ata -c 또는 ata -r로 다른 글이 나타나면 마지막 Enter 입력 후 0.5초 뒤에 Enter로 보내세요. 직접 입력하거나 고친 글, ↑로 불러온 글, 로그인 후 재전송과 실패한 질문 재시도는 바로 됩니다.",
-      "After a list, chat switch, ata -c or ata -r fills the box with different text, pause 0.5 s after the last Enter, then press Enter to send. Typing, edits, ↑ recall, sign-in recovery and retries need no pause.",
+      "ata가 채운 글이나 새 목록·질문이 보이면 0.5초 뒤에 Enter를 누르세요. 글을 덧붙여도 일찍 누른 Enter마다 0.5초를 다시 셉니다. 직접 쓴 새 글, ↑로 불러온 글, 로그인 후 재전송과 실패한 질문 재시도는 바로 됩니다.",
+      "Wait 0.5 s after a supplied draft, list or question appears. Each early Enter restarts the pause, even if you add text. New messages you type, ↑ recall, sign-in recovery and retries need no pause.",
     ),
     "",
     `## ${t("예시", "Examples")}`,

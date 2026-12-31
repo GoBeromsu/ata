@@ -26,6 +26,7 @@ for (const scenario of [
   "later files",
   "replacement",
   "legacy marker",
+  "rewritten index",
 ])
   test(`Retry fence: ${scenario}`, async (t) => {
     const f = await provider(t),
@@ -42,6 +43,11 @@ for (const scenario of [
     const [name] = await readdir(folder);
     assert.ok(name);
     const draft = join(folder, name);
+    const index = join(ws.state, "conversations", ".session-summaries.index");
+    const kept = '{"version":2}\n{"file":"keep.jsonl"}\n';
+    const old = JSON.stringify({ file: c.file, summary: "private text" });
+    if (scenario === "rewritten index")
+      await writeFile(index, `${kept}${old}\n{"file":"other.jsonl"}\n`);
     const before = await tree(f.root);
     const original = fs.unlink;
     const fault = t.mock.method(fs, "unlink", async (path: Parameters<typeof original>[0]) => {
@@ -75,9 +81,18 @@ for (const scenario of [
     }
     if (scenario === "replacement") await writeFile(draft, "different contents under the same name");
     if (scenario === "legacy marker") await writeFile(mark, "");
+    if (scenario === "rewritten index") {
+      await writeFile(`${index}.replacement`, `${kept}${old}\n`);
+      await fs.rename(`${index}.replacement`, index);
+    }
     const expected = await tree(f.root);
     const changed = await retryDeletion(scope);
-    if (scenario === "later files") {
+    if (scenario === "rewritten index") {
+      assert.equal(changed, 1);
+      expected.delete(mark);
+      expected.delete(draft);
+      expected.set(index, Buffer.from(kept).toString("base64"));
+    } else if (scenario === "later files") {
       assert.equal(changed, 1);
       expected.delete(mark);
       expected.delete(draft);

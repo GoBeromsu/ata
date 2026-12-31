@@ -4,6 +4,7 @@ import {
   type Component,
   CURSOR_MARKER,
   isKeyRepeat,
+  isKittyProtocolActive,
   Key,
   matchesKey,
   ScrollView,
@@ -251,7 +252,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   };
   const catalog = commands(t);
   const paste = pasteGuard();
-  const deliberate = draftEnter(Date.now);
+  const deliberate = draftEnter(() => Math.round(process.uptime() * 1000));
   let closedByCtrlD = Number.NEGATIVE_INFINITY;
   let loadingChats = false;
   const privateHistory = new Map<string, string[]>();
@@ -315,7 +316,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         message = privateInput();
         return;
       }
-      if (room.editor === editor) deliberate.clear();
+      if (room.editor === editor && !text) room.supplied = undefined;
       if (
         exitWarning &&
         text &&
@@ -326,6 +327,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     return Object.assign(editor, { browse });
   }
   type Room = {
+    supplied?: object;
     chat: Chat;
     savedText?: string;
     background?: ReturnType<typeof conversationRows>;
@@ -406,41 +408,35 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let retry: string | undefined;
   // Only the owning picker may consume its typeahead. Never replay sign-in into chat.
   let early: string[] | undefined;
-  // A synchronous choice (including a queue edit) can share a read with
-  // another Enter. Do not accept it until the resulting editor has drawn.
-  let awaitingDraft = false;
-  let displayed: { room: Room; text: string } | undefined;
-  function protectDraft(before: string, target = room) {
-    deliberate.clear();
+  let saveHint = false;
+  let queueRecall: Room | undefined;
+  function enterTarget() {
+    if (search) return search;
+    if (panel) return panel;
+    if (room.queue.selected !== undefined) return room.queue;
+    if (answers) return page;
+    if (!room.editor.getText()) {
+      if (page?.tasks) return page.tasks;
+      if (!room.stop && room.queue.size) return room.queue;
+    }
+    return room.supplied;
+  }
+  function showSupplied(target: Room) {
     const text = target.editor.getExpandedText();
-    if (
-      !text ||
-      text === before ||
-      target.repeat?.query === text ||
-      recoveryFor(target, normalizeQuestion(text))
-    )
-      return;
-    if (target !== room) deliberate.begin();
-    deliberate.protect();
+    if (text && target.repeat?.query !== text && !recoveryFor(target, normalizeQuestion(text)))
+      target.supplied = {};
   }
   function selectDraft(text: string) {
-    const before = room.editor.getExpandedText();
     restoreText(room, text, true);
-    awaitingDraft = true;
-    deliberate.begin();
-    protectDraft(before);
   }
   const openChoice = prompt(t, listTheme, (next) => {
     // finish() unmounts synchronously. The finally cleanup after finish
     // or Esc must not start a second handoff after the editor has appeared.
     if (!next && !panel) return;
     panel = next;
-    displayed = undefined;
     if (next) {
       for (const key of early?.splice(0) ?? []) next.handleInput(key);
     } else {
-      deliberate.begin();
-      awaitingDraft = true;
       early ??= [];
     }
     refresh();
@@ -735,8 +731,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
           activeLabel = (await accountLabel(result.provider, s)).name;
         }
         message = result.message;
-        if (!result.empty && room.editor.getText())
-          message += t(" Enter로 보내세요.", " Press Enter to send.");
+        if (!result.empty && room.editor.getText()) room.supplied = {};
       }
       return false;
     } finally {
@@ -754,7 +749,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
         w = Math.max(6, width - 2 * x),
         p = color;
       const wrap = (lines: string[]) => lines.map((line) => spaces(x) + clipped(line, w));
-      if (search) return wrap(search.render(w));
+      const target = enterTarget();
+      deliberate.draw(target);
+      const reminder = deliberate.hint(t, !!target && target === room.supplied);
+      const pause = reminder ? [p.accent(clipped(reminder, w))] : [];
+      if (search) return wrap([...pause, ...search.render(w)]);
       if (managingAccounts && !panel) return wrap([p.quiet(t("계정 확인 중", "Checking accounts"))]);
       if ((panel || notice) && !exitWarning) {
         const text = visibleWidth(notice) > w ? notice.replace("  ·  ", "\n") : notice;
@@ -786,7 +785,13 @@ export async function terminal(options: Options, signal: AbortSignal) {
         }
         if (panel) rows.push(...panel.render(w, p, Math.max(4, device.rows - rows.length)));
         else rows.push("", p.quiet(t("인증 대기 중   Esc 취소", "Waiting for sign-in   Esc cancel")));
-        return wrap([p.edge("─".repeat(w)), "", ...rows.slice(-Math.max(3, device.rows - 4)), ""]);
+        return wrap([
+          p.edge("─".repeat(w)),
+          "",
+          ...pause,
+          ...rows.slice(-Math.max(3, device.rows - 4)),
+          "",
+        ]);
       }
       const rows: string[] = [];
       const inner = Math.max(2, w - 6);
@@ -795,7 +800,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         rows.push(p.accent(t("새 출력 · 입력하면 아래로 이동", "New output · type to follow")));
       editorWidth = inner;
       const editing = ui.draft(room.editor, inner);
-      if (!busy) awaitingDraft = false;
+      if (!busy) queueRecall = undefined;
       const end = room.editor.isShowingAutocomplete()
         ? editing.findLastIndex((s) => /^─+$/.test(stripTerminalSequences(s)))
         : editing.length - 1;
@@ -852,7 +857,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
         rows.push(...menu.map((s) => `  ${s}`), "");
       }
       if (room.expansion) rows.push(p.accent(room.expansion));
-      const reminder = deliberate.hint(t);
+      if (saveHint && !reminder)
+        rows.push(
+          p.accent(
+            clipped(t("준비가 끝나면 Enter를 다시 누르세요.", "Press Enter again when ready."), w),
+          ),
+        );
       if (reminder && !exitWarning) rows.push(...wrapTextWithAnsi(p.accent(reminder), w));
       if (
         !status &&
@@ -979,7 +989,6 @@ export async function terminal(options: Options, signal: AbortSignal) {
           }),
         );
       const cursor = room.editor.getText();
-      if (awaitingDraft) displayed = { room, text: cursor };
       const label = signedOut ? t("/login 로그인", "/login to sign in") : hint();
       const tips = shortcuts(inner - visibleWidth(label) - 2, last?.reasoning);
       const placeholder = ends(CURSOR_MARKER + p.quiet(clipped(label, inner)), p.mist(tips), inner);
@@ -1012,6 +1021,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return wrap(rows);
     },
     handleInput(data) {
+      const enter = data !== "\n" && matchesKey(data, Key.enter);
+      const repeat = isKeyRepeat(data);
+      if (enter && (queueRecall === room || deliberate.press(enterTarget(), repeat))) return refresh();
       if (search && !matchesKey(data, Key.ctrl("z"))) {
         if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
           search.close();
@@ -1044,13 +1056,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
           return refresh();
         }
       }
-      const enter = data !== "\n" && matchesKey(data, Key.enter);
       const interrupt = matchesKey(data, Key.ctrl("c"));
-      const repeat = isKeyRepeat(data);
-      if (enter && !panel && room.queue.selected === undefined && deliberate.press(repeat))
-        return refresh();
-      if ((enter || interrupt) && repeat) return;
-      if (awaitingDraft && !panel && (enter || data === "\n")) return;
+      if (interrupt && repeat) return;
+      if (!busy) saveHint = false;
       const isEscape = matchesKey(data, Key.escape);
       room.expansion = undefined;
       if (!interrupt && quit) {
@@ -1151,7 +1159,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
         }
         if (!(isEscape && room.stop) && queue.handle(data, selectDraft)) return refresh();
         if (queue.size && !room.editor.getText() && matchesKey(data, Key.up)) {
-          awaitingDraft = true;
+          queueRecall = room;
+          room.supplied = undefined;
           room.editor.setText(queue.take(queue.size - 1) ?? "");
           return refresh();
         }
@@ -1177,6 +1186,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
           const count = queue.size;
           if (count) {
             room.editor.setText(queue.restore(room.editor.getExpandedText()));
+            showSupplied(room);
             message = t(
               `대기 메시지 ${count}개를 입력창에 복원했습니다.`,
               `${count} waiting messages are back in the input.`,
@@ -1190,7 +1200,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
         if (isEscape || interrupt) {
           early = [];
           busy.abort();
-        } else if (!enter && data !== "\n" && !matchesKey(data, Key.ctrl("s"))) early?.push(data);
+        } else if (enter) {
+          saveHint = true;
+          refresh();
+        } else if (!matchesKey(data, Key.ctrl("s"))) early?.push(data);
         return;
       }
       if (interrupt) {
@@ -1266,18 +1279,19 @@ export async function terminal(options: Options, signal: AbortSignal) {
         room.editor.setText("");
       }
       room.refusedCommand = undefined;
-      if (!answers && room.editor.browse.move(data, history.entries, editorWidth)) return refresh();
+      if (!answers && room.editor.browse.move(data, history.entries, editorWidth)) {
+        room.supplied = undefined;
+        return refresh();
+      }
       // A highlighted default is not a choice. Tab or arrow navigation opts in.
       const list = room.editor.isShowingAutocomplete();
       if (list && matchesKey(data, Key.enter) && !room.choseCompletion) room.editor.handleInput("\x1b");
       room.choseCompletion = list && (matchesKey(data, Key.up) || matchesKey(data, Key.down));
-      const unseen = awaitingDraft ? room.editor.getText() : undefined;
       // Submit clears the editor before input() consumes the restored turn.
       const editing = room;
       if (!page && startsText(data)) scroll.scrollToEnd();
       edit(room.editor, data);
       if (!editing.editor.getText()) editing.repeat = undefined;
-      if (unseen !== undefined && unseen !== room.editor.getText()) awaitingDraft = false;
       refresh();
     },
   };
@@ -1373,6 +1387,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   const opened = presence();
   function reset(chat: Chat = { turns: [] }, editor = thread.editor, saved?: Draft) {
     if (!chat.file) opened.close();
+    const previous = room.editor.getExpandedText();
     const carried = thread.editor.getExpandedText() || thread.cleared;
     for (const queued of thread.queue.messages) history.remember(queued);
     if (thread.queue.size && !thread.editor.getText()) editor.setText(thread.queue.restore(""));
@@ -1389,6 +1404,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
       );
     if (carried) restoreText(thread, carried);
     if (unsent) restoreText(thread, unsent);
+    thread.supplied = undefined;
+    if (previous !== editor.getExpandedText()) showSupplied(thread);
     unsent = "";
     retry = undefined;
     thinking = undefined;
@@ -1584,6 +1601,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (editing) history.remember(editing);
     target.editor.setText(text);
+    if (priority || !target.draft) showSupplied(target);
     return true;
   }
 
@@ -1759,6 +1777,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         "Permissions changed. Review the input.",
       );
       target.editor.setText(q.restore(target.editor.getExpandedText()));
+      showSupplied(target);
       return refresh();
     }
     q.paused = false;
@@ -1973,7 +1992,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   }
 
   function changeRoom(next: Room) {
-    protectDraft(room.editor.getExpandedText(), next);
+    showSupplied(next);
     room = next;
     home();
     dispatchRecovery();
@@ -2814,7 +2833,6 @@ export async function terminal(options: Options, signal: AbortSignal) {
   ) {
     if (busy || exiting) return;
     const text = typeof command === "string" ? command : "";
-    const before = room.editor.getExpandedText();
     if (
       text &&
       raw !== undefined &&
@@ -2825,14 +2843,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     message = "";
     busy = new AbortController();
     loadingChats = restore === true || /^\/(?:sessions?|resume|rename|delete)$/i.test(text.trim());
-    const loadingPicker =
-      /^\/login\b/i.test(text.trim()) ||
-      /^\/(?:settings|language|rename|delete|thinking|model|sessions?|resume|project|prompts)$/i.test(
-        text.trim(),
-      ) ||
-      /^\/model\s+(?!off$)[^/]+$/i.test(text.trim()) ||
-      restore !== undefined;
-    early = loadingPicker || /^\/thinking\s/i.test(text.trim()) ? [] : undefined;
+    early = [];
     stage = t("준비 중", "Preparing");
     started = performance.now();
     const timer = setInterval(refresh, process.env.ATA_REDUCED_MOTION === "1" ? 1000 : 125);
@@ -2929,24 +2940,29 @@ export async function terminal(options: Options, signal: AbortSignal) {
         current = undefined;
         const keys = early;
         early = undefined;
-        if (awaitingDraft || restore !== undefined) protectDraft(before);
-        // Only text crosses back to the editor. Never dispatch stored keys
-        // through the composer: its target may now be a different draft.
+        // Text and editing keys stay ordered, but a stored Enter cannot submit.
         if (!exiting && keys) {
-          for (const key of keys)
+          for (const key of keys) {
+            if (busy) {
+              composer.handleInput?.(key);
+              continue;
+            }
+            if (matchesKey(key, Key.shift("tab")) && !room.stop && !side?.stop && room !== side) {
+              run("/thinking");
+              continue;
+            }
+            if (key === "\n" && isKittyProtocolActive()) continue;
             if (
               startsText(key) ||
+              key === "\n" ||
               matchesKey(key, Key.backspace) ||
               matchesKey(key, Key.shift("enter")) ||
               matchesKey(key, Key.alt("enter")) ||
               matchesKey(key, Key.ctrl("j"))
             )
               edit(room.editor, key);
+          }
         }
-        // A recovery panel can expose the unchanged question before its
-        // promise settles. That frame counts; an old room or draft does not.
-        if (displayed?.room === room && displayed.text === room.editor.getText()) awaitingDraft = false;
-        displayed = undefined;
         dispatchRecovery();
         if (!exiting) refresh();
       });

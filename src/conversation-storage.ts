@@ -180,7 +180,11 @@ async function cleanUp(ws: Workspace, path: string, digest: string) {
     left.push("draft and queue");
   }
   try {
-    const indexes = (await caches(dirname(path))).filter(listed);
+    // Another deletion may replace the shared index between attempts.
+    // forget removes only this transcript's row from the live index.
+    const indexes = (await caches(dirname(path))).filter(
+      (file) => basename(file) === ".session-summaries.index" || listed(file),
+    );
     if (left.length && indexes.length) left.push("index");
     else for (const file of indexes) await forget(file, path);
   } catch (error) {

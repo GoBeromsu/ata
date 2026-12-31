@@ -18,16 +18,22 @@ import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { cover, hud, palette } from "../src/terminal/design.ts";
 import { highlights } from "../src/terminal/find.ts";
 import { conversation, show } from "../src/terminal/views.ts";
-import { draftClock } from "./draft-clock.ts";
+import { draftClock, readingTime } from "./draft-clock.ts";
 import { fixture } from "./fixture.ts";
 import { provider } from "./provider.ts";
 
 type Environment = Awaited<ReturnType<typeof fixture>>;
-async function launch(t: TestContext, { root, env }: Environment, args: string[], cols = 80, rows = 24) {
+async function launch(
+  t: TestContext,
+  { root, env, clock }: Environment & { clock?: Awaited<ReturnType<typeof draftClock>> },
+  args: string[],
+  cols = 80,
+  rows = 24,
+) {
   const screen = new TerminalScreen({ cols, rows });
   const pty = new TerminalSession({
     command: process.execPath,
-    args: [resolve("src/cli.ts"), ...args],
+    args: [...(clock?.node ?? readingTime), resolve("src/cli.ts"), ...args],
     cwd: root,
     cols,
     rows,
@@ -273,7 +279,9 @@ test("Language follows the Korean locale and persists an English selection", asy
   const next = await launch(t, { ...f, env }, [], 120);
   await next.see(/Type your message/);
   await next.enter("/settings");
-  const screen = await next.see(/Automatic updates/);
+  const screen = await next.see(
+    new RegExp(`Automatic updates[\\s\\S]*Profile: ${f.ws.home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
+  );
   for (const text of [
     "Model",
     "Reasoning",
@@ -297,9 +305,9 @@ test("Delete conversation refuses a second terminal, then detaches the open conv
   const selected = (await sessions(f.ws, signal))[0];
   assert.ok(selected);
   const a = await launch(t, f, [...chatFlags, "-c"]);
-  await a.see(/sample answer/);
+  await a.see(/sample answer[\s\S]*Type your message/);
   const b = await launch(t, f, [...chatFlags, "-c"]);
-  await b.see(/sample answer/);
+  await b.see(/sample answer[\s\S]*Type your message/);
   const remove = async () => {
     await a.enter("/delete");
     await a.see(/Delete "selected title"\?[\s\S]*→ Keep/);
@@ -661,7 +669,7 @@ test("Manage: project, -C and renamed conversation reopen with the displayed com
   const term = await launch(t, f, [...chatFlags, "-C", f.ws.vault, "--project", "alpha"]);
   f.behavior.answer = "scoped response";
   await term.enter("scoped question");
-  await term.see(/scoped response/);
+  await term.see(/scoped response[\s\S]*Type your message/);
   await term.enter("/rename scoped-title");
   await term.see(/Renamed: scoped-title/);
   await term.close();
@@ -987,7 +995,7 @@ test("Queue policy: draft retry after reopen answers its original row and drains
   }
   await term.see(/600s[\s\S]*│ › Beta question/);
   await term.close();
-  const next = await launch(t, f, ["-c"], 120, 35);
+  const next = await launch(t, { ...f, clock: await draftClock(f.root) }, ["-c"], 120, 35);
   await next.see(/│ › Beta question/);
   f.behavior.mode = "answer";
   f.behavior.answer = "Recovered";
@@ -1471,13 +1479,16 @@ for (const same of [true, false])
     const f = await provider(t);
     const config = join(f.ws.home, "config.yaml");
     const saved = await readFile(config, "utf8");
-    const term = await launch(t, f, ["--model", "fixture/fixture", "--lang", "en"]);
+    const clock = await draftClock(f.root);
+    const term = await launch(t, { ...f, clock }, ["--model", "fixture/fixture", "--lang", "en"]);
     await term.see(/Type your message/);
     f.behavior.mode = "expired";
     await term.enter("합성 질문 A");
     await term.see(/401[\s\S]*Sign in to fixture[\s\S]*Not now/);
+    await clock.at(500);
     term.send("\r");
     await term.see(/Hidden input/);
+    await clock.at(1000);
     term.send(`${same ? f.secret : "different-synthetic-key"}\r`);
     await term.see(/Press Enter to send[\s\S]*│ › 합성 질문 A/);
     assert.equal(await readFile(config, "utf8"), saved);
@@ -1767,9 +1778,7 @@ test("Continue, picker and ID reopen editable questions with no automatic model 
   await last.see(/Type your message/);
   await last.close();
 
-  const clock = await draftClock(f.root);
-  const timed = { ...f, env: { ...f.env, NODE_OPTIONS: clock.node.join(" ") } };
-  const picker = await launch(t, timed, ["--resume", ...options], 52, 22);
+  const picker = await launch(t, f, ["--resume", ...options], 52, 22);
   const view = await picker.see(/Recent conversations[\s\S]*› \[1\][\s\S]*Enter edit/);
   assert.doesNotMatch(view, /completed|tokens/);
   picker.send("\x1b[B");
@@ -1779,7 +1788,6 @@ test("Continue, picker and ID reopen editable questions with no automatic model 
   picker.send("\r");
   await picker.see(/Ataraxia[\s\S]*› \/ask retrieval first/);
   assert.equal(f.requests.length, 0);
-  await clock.at(500);
   picker.send("\r");
   await picker.see(/Retrieved evidence/);
   assert.equal(f.requests.length, 1);
@@ -1809,9 +1817,7 @@ test("Slash login, model selection, chat, citations and reopening the same sessi
   const unlinked = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
   await unlink(unlinked);
   const before = await readdir(f.ws.vault);
-  const clock = await draftClock(f.root);
-  const timed = { ...f, env: { ...f.env, NODE_OPTIONS: clock.node.join(" ") } };
-  const term = await launch(t, timed, [], 77, 28);
+  const term = await launch(t, f, [], 77, 28);
   await term.see(/Type your message/);
   await term.enter("안녕");
   const setup = await term.see(/\/login[\s\S]*\/model/);
@@ -1830,7 +1836,6 @@ test("Slash login, model selection, chat, citations and reopening the same sessi
   assert.ok(!term.bytes().includes(f.secret));
   assert.equal(f.requests.length, 0);
   f.behavior.answer = "만나서 반가워요.";
-  await clock.at(500);
   term.send("\r");
   const hello = await term.see(/만나서 반가워요[\s\S]*Type your message/);
   assert.doesNotMatch(hello, /PRIVATE_PASSAGE|\.md|search_notes|results/);
@@ -2001,7 +2006,7 @@ test("Model picker changes the next request and lets Senpi choose the available 
   term.send("\x1b[B");
   await term.see(/→ reasoner/);
   term.send("\r");
-  await term.see(/◢ reasoner/);
+  await term.see(/◢ reasoner[^\n]*\n[^\n]*╭[\s\S]*Type your message/);
   term.send("\x1b[Z");
   await term.see(/Reasoning effort[\s\S]*medium/);
   term.send("medium");
@@ -2117,7 +2122,7 @@ test("An effort chosen under --model lasts for the session, also in a new chat, 
   const term = await launch(t, f, ["--model", "fixture/reasoner"]);
   await term.see(/◢ reasoner +· +medium/);
   await chooseEffort(term, "low");
-  await term.see(/◢ reasoner +· +low/);
+  await term.see(/◢ reasoner +· +low[\s\S]*Type your message/);
   await term.enter("/new");
   await term.see(/◢ reasoner +· +low[\s\S]*Type your message/);
   assert.equal(await readFile(f.config, "utf8"), before);
@@ -2315,7 +2320,7 @@ test("/ask, /compose and /verify send the shown level, and a saved draft records
   term.send("\x1b");
   await term.see(/Not saved/);
   await term.enter("/model fixture/limited");
-  await term.see(/◢ limited +· +low/);
+  await term.see(/◢ limited +· +low[\s\S]*Type your message/);
   await term.enter("/ask retrieval");
   await term.see(/Uses intervals[\s\S]*◢ limited +· +low/);
   await term.close();

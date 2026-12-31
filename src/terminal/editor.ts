@@ -10,41 +10,34 @@ import {
 } from "@earendil-works/pi-tui";
 import type { Colors, Translate } from "./design.ts";
 
-// Legacy terminals report a held Enter as separate presses. Measure the
-// quiet interval between events, including those during an async restore.
+// Identity is the action Enter would take, not the keys that opened it.
+// A key received before paint is never evidence of a deliberate choice.
 export function draftEnter(now: () => number) {
-  let previous: number | undefined;
-  let guarded = false;
+  let visible: object | undefined;
+  let ready = 0;
   let ignored = false;
-  function clear() {
-    guarded = false;
-    ignored = false;
-  }
   return {
-    clear,
-    begin() {
-      previous = now();
-    },
-    protect() {
-      previous ??= now();
-      guarded = true;
-      ignored = false;
-    },
-    press(repeat: boolean) {
-      const time = now();
-      const gap = time - (previous ?? time);
-      previous = time;
-      if (guarded && (repeat || gap < 500)) {
-        ignored = true;
-        return true;
+    draw(target: object | undefined) {
+      if (visible !== target) {
+        visible = target;
+        ready = now() + 500;
+        ignored = false;
       }
-      return false;
     },
-    hint(t: Translate) {
-      if (!guarded) return "";
-      return ignored
+    press(target: object | undefined, repeat: boolean) {
+      if (!target) return repeat;
+      const time = now();
+      if (!repeat && target === visible && time >= ready) return false;
+      ready = time + 500;
+      ignored = true;
+      return true;
+    },
+    hint(t: Translate, draft: boolean) {
+      if (!visible) return "";
+      if (!ignored) return draft ? t("Enter로 보내세요.", "Press Enter to send.") : "";
+      return draft
         ? t("0.5초 쉬고 Enter로 보내세요.", "Pause for 0.5 s. Press Enter to send.")
-        : t("Enter로 보내세요.", "Press Enter to send.");
+        : t("0.5초 쉬고 Enter를 다시 누르세요.", "Pause for 0.5 s. Press Enter again.");
     },
   };
 }
