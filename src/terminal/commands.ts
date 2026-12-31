@@ -29,8 +29,16 @@ export function closestProvider(word: string, names: readonly string[]) {
 export function privateLogin(text: string, names: readonly string[]) {
   const rest = /^\s*\/(?:login|logi|log|lo|l)[ \t]+([\s\S]*)$/i.exec(text)?.[1];
   if (!rest) return false;
-  return rest.split(/\s+/).some((word, index) => {
+  const words = rest.trim().split(/\s+/);
+  const provider = words[0]?.toLowerCase();
+  if (provider && words.length > 1 && (!names.length || names.includes(provider))) {
+    // A provider can only be followed by the flag. Allow its prefixes
+    // while typing, never a value (even one character or split pieces).
+    return words.length > 2 || !"--api-key".startsWith(words[1] ?? "");
+  }
+  return words.some((word, index) => {
     if (word.length < 16) return false;
+    if (index >= 2 && /^https?:\/\/[^@?#\s]+$/i.test(word)) return false;
     if (!names.length && index === 0) return false;
     // Allow an incomplete provider with a typo while the user is still typing.
     const token = word.toLowerCase();

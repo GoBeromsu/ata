@@ -2909,7 +2909,13 @@ syncBuiltinESMExports();
 if ((await import("node:child_process")).execFile !== blocked) process.exit(97);
 
 const create = ModelRuntime.create.bind(ModelRuntime);
+let loads=0;
 ModelRuntime.create = async (config) => {
+  if(server && ++loads===2 && existsSync("delay-account")){
+    const delay=Number((await import("node:fs")).readFileSync("delay-account","utf8"));
+    await (await import("node:timers/promises")).setTimeout(delay,undefined,{signal:config.signal});
+    appendFileSync("account-read","done");
+  }
   if(server && existsSync("slow-start"))
     await (await import("node:timers/promises")).setTimeout(1300,undefined,{signal:config.signal});
   const runtime = await create(config);
@@ -3225,6 +3231,68 @@ for (const lang of ["ko", "en"])
       await term.close();
     });
   }
+for (const state of ["one", "several", "none", "changed", "returning", "escape"]) {
+  test(`Account start: ${state}`, async (t) => {
+    const f = await recovery(t);
+    await f.store();
+    const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+    const data = JSON.parse(await readFile(file, "utf8"));
+    if (state === "changed" || state === "returning") {
+      const previous = await f.start();
+      await previous.see(/Account 1[\s\S]*Type your message/);
+      await previous.enter("Earlier");
+      await previous.see(answered);
+      await previous.close();
+      assert.deepEqual(f.accounts, ["first"]);
+      f.accounts.length = 0;
+      if (state === "changed") data["fixture-oauth"].pinned = "second";
+    }
+    if (state === "one" || state === "escape") data["fixture-oauth"].accounts.pop();
+    await writeFile(file, JSON.stringify(state === "none" ? {} : data));
+    const delay = 1500;
+    await writeFile(join(f.root, "delay-account"), String(delay));
+    const term = await f.start();
+    const initial = await term.see(empty);
+    const visible = /Account [12]/.test(initial);
+    let beforeSend = false;
+    f.behavior.onStart = () => {
+      beforeSend = term.bytes().includes(state === "changed" ? "Account 2" : "Account 1");
+    };
+    await term.enter("Review");
+    const outcome =
+      /Harbor ready|This account will be used|Account changed|Sign in to Fixture|Add an account/;
+    if (state === "escape") {
+      await term.see(/Checking the account.*Esc/);
+      term.send("\x1b");
+      await term.see(typed("Review"));
+      await term.close();
+      assert.deepEqual(f.accounts, []);
+      return;
+    }
+    const grid = await term.see(outcome);
+    assert.equal(await readFile(join(f.root, "account-read"), "utf8"), "done");
+    const held = !visible && (state === "changed" || state === "several");
+    if (state === "none") {
+      assert.match(grid, /Sign in to Fixture/);
+      assert.deepEqual(f.accounts, []);
+      term.send("\x1b");
+      await term.see(typed("Review"));
+    } else {
+      if (held) {
+        assert.deepEqual(f.accounts, []);
+        assert.match(grid, state === "changed" ? /Account changed/ : /This account will be used/);
+        await term.see(typed("Review"));
+        term.send("\r");
+      } else assert.match(grid, /Harbor ready/);
+      await term.see(answered);
+      assert.deepEqual(f.accounts, [state === "changed" ? "second" : "first"]);
+      assert.ok(beforeSend);
+    }
+    if (!visible && (state !== "none" || delay > 1000))
+      assert.match(term.bytes(), /Checking the account/);
+    await term.close();
+  });
+}
 test("Account owner: slow startup still accepts a provider name", async (t) => {
   const f = await recovery(t);
   await f.store();
@@ -3562,6 +3630,150 @@ test("Account review: shell logout with unknown provider fails", async (t) => {
   assert.equal(await term.exitCode(), 1);
   assert.match(term.bytes(), /Unknown provider/);
   assert.ok(before.equals(await readFile(file)));
+});
+for (const route of ["/login fixture --api-key", "/accounts", "shell"]) {
+  test(`Account repair: ${route}`, async (t) => {
+    const f = await provider(t);
+    const path = join(f.ws.home, "accounts.json");
+    const broken = "{oops";
+    await writeFile(path, broken);
+    const shell = route === "shell";
+    const term = await launch(t, f, shell ? ["login", "fixture", "--api-key"] : chatArgs);
+    if (!shell) {
+      await term.see(empty);
+      await term.enter(route);
+    }
+    const result = await term.see(/Keep using|Add an account|accounts.json is invalid/);
+    assert.match(result, /accounts.json.*set aside/i);
+    assert.match(result, route === "/accounts" ? /Add an account/ : /Keep using/);
+    const backups = (await readdir(f.ws.home)).filter((name) =>
+      name.startsWith("accounts.json.broken-"),
+    );
+    assert.equal(backups.length, 1);
+    assert.equal(await readFile(join(f.ws.home, backups.join("")), "utf8"), broken);
+    assert.equal(JSON.parse(await readFile(path, "utf8")).version, 1);
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    if (shell) {
+      term.send("\r");
+      assert.equal(await term.exitCode(), 0);
+    } else {
+      term.send("\x1b");
+      const dismissed = await term.see(/Type your message[\s\S]*New line/);
+      assert.doesNotMatch(dismissed, /set aside/i);
+      await term.enter("/accounts");
+      assert.doesNotMatch(await term.see(/Add an account/), /set aside/i);
+      term.send("\x1b");
+      await term.see(empty);
+      await term.close();
+    }
+    assert.equal(f.requests.length, 0);
+  });
+}
+test("Account repair: denied selection reports the permission failure without lock retries", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("/accounts");
+  await term.see(/Add an account/);
+  await chmod(f.ws.home, 0o500);
+  f.cleanup.defer(() => chmod(f.ws.home, 0o700));
+  const start = performance.now();
+  term.send("\r");
+  await term.see(/Permission denied/);
+  assert.ok(performance.now() - start < 2000);
+  await chmod(f.ws.home, 0o700);
+  await term.close();
+  assert.equal(f.requests.length, 0);
+});
+test("Account repair: a sentence with a public URL remains editable", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  const text = "/login page at https://example.invalid/help";
+  term.send(`\x1b[200~${text}\x1b[201~`);
+  const grid = await term.see(/masked prompt|example.invalid\/help/);
+  assert.ok(grid.includes(text));
+  term.send("\x15");
+  await term.see(empty);
+  await term.close();
+});
+test("Account repair: short key after provider never reaches screen or draft", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  const secret = crypto.randomUUID().slice(0, 7);
+  term.send(`/login fixture ${secret}`);
+  await term.see(new RegExp(`masked prompt|${secret}`));
+  await term.close();
+  assert.ok(!term.bytes().includes(secret));
+  for (const entry of await readdir(f.root, { recursive: true, withFileTypes: true })) {
+    if (entry.isFile())
+      assert.ok(!(await readFile(join(entry.parentPath, entry.name))).includes(secret));
+  }
+});
+test("Account repair: a sibling key added outside ata preserves the choice and name", async (t) => {
+  const f = await provider(t);
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const data = JSON.parse(await readFile(file, "utf8"));
+  const entry = data.fixture;
+  entry.accounts = [
+    { name: "default", key: f.secret },
+    { name: "second", key: crypto.randomUUID() },
+  ];
+  entry.pinned = "second";
+  await writeFile(file, JSON.stringify(data));
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("/accounts");
+  await term.see(/Add an account/);
+  term.send("\x12");
+  await term.see(/Account name/);
+  term.send("Primary\r");
+  await term.see(/Primary/);
+  term.send("\r");
+  await term.see(/Now using 1. Primary/);
+  entry.accounts.push({ name: "third", key: crypto.randomUUID() });
+  entry.loginId = crypto.randomUUID();
+  await writeFile(file, JSON.stringify(data));
+  f.behavior.answer = "Correct key";
+  await term.enter("Which one");
+  const final = await term.see(/Correct key[\s\S]*Type your message|Add an account|Account changed/);
+  assert.deepEqual(f.authorized, [true]);
+  assert.match(final, /1\. Primary/);
+  await term.close();
+  const next = await launch(t, f, chatArgs);
+  assert.match(await next.see(empty), /1\. Primary/);
+  await next.close();
+});
+test("Account repair: adding a key keeps the previous name after restart", async (t) => {
+  const f = await provider(t);
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("/accounts");
+  await term.see(/Add an account/);
+  term.send("\x12");
+  await term.see(/Account name/);
+  term.send("Original\r");
+  await term.see(/Original/);
+  term.send("\x1b");
+  await term.see(empty);
+  await term.enter("/login fixture --api-key");
+  await term.see(/Keep using/);
+  await term.accept("Add another account");
+  await term.see(/Hidden input/);
+  f.behavior.checkStatus = 503;
+  term.send(`${crypto.randomUUID()}\r`);
+  await term.see(/Key saved \(not checked\)[\s\S]*Type your message/);
+  await term.close();
+  const next = await launch(t, f, chatArgs);
+  await next.see(empty);
+  await next.enter("/accounts");
+  const accounts = await next.see(/Add an account/);
+  assert.match(accounts, /1\. Original[\s\S]*✓ Account 2/);
+  next.send("\x1b");
+  await next.see(empty);
+  await next.close();
+  assert.equal(f.requests.length, 0);
 });
 test("Account review: shell login defaults to keeping the stored account", async (t) => {
   const f = await provider(t);

@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { access, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { AuthStorage, type ModelRuntime } from "@code-yeongyu/senpi";
 import { z } from "zod";
@@ -9,6 +11,7 @@ import {
   assignLabels,
   destination,
   labelSchema,
+  observePool,
   owner,
   temporaryOwner,
 } from "./account-display.ts";
@@ -16,6 +19,7 @@ import { PassingError } from "./reply-flow.ts";
 import {
   directory,
   exclusive,
+  explain,
   hash,
   readBounded,
   replaceOwned,
@@ -170,6 +174,7 @@ const accountSchema = z.strictObject({
   version: z.literal(1),
   labels: z.record(digest, labelSchema).default({}).catch({}),
   printed: z.record(digest, digest).default({}).catch({}),
+  used: z.record(digest, digest).default({}).catch({}),
   accounts: z.record(
     z.string().regex(/^[a-f0-9]{64}:[a-z0-9_-]{1,64}$/),
     z
@@ -183,10 +188,21 @@ const accountSchema = z.strictObject({
   ),
 });
 
-async function readAccount(path: string, repair = false): Promise<z.infer<typeof accountSchema>> {
+class DamagedProfile extends UserError {}
+async function readAccount(path: string): Promise<z.infer<typeof accountSchema>> {
+  try {
+    return await parseProfile(path);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM"))
+      throw new UserError(explain(error));
+    throw error;
+  }
+}
+async function parseProfile(path: string): Promise<z.infer<typeof accountSchema>> {
   const info = await statIfPresent(path);
-  if (!info) return { version: 1, accounts: {}, labels: {}, printed: {} };
-  if (info.isFile() && info.size <= 1048576) {
+  if (!info) return { version: 1, accounts: {}, labels: {}, printed: {}, used: {} };
+  if (!info.isFile()) throw new UserError("A regular accounts.json file is required.");
+  if (info.size <= 1048576) {
     const text = (await readBounded(path, 1048576)).toString();
     try {
       const result = accountSchema.safeParse(JSON.parse(text));
@@ -195,8 +211,31 @@ async function readAccount(path: string, repair = false): Promise<z.infer<typeof
       if (!(error instanceof SyntaxError)) throw error;
     }
   }
-  if (repair) return { version: 1, accounts: {}, labels: {}, printed: {} };
-  throw new UserError("accounts.json is invalid. Sign in again with /login.");
+  throw new DamagedProfile("accounts.json is invalid. Sign in again with /login.");
+}
+
+// A sender must fail closed. Only explicit account management may repair the
+// profile, after checking again under the same lock as a choice or rename.
+export async function repairAccounts(home: string) {
+  const path = join(home, "accounts.json");
+  try {
+    await readAccount(path);
+    return false;
+  } catch (error) {
+    if (!(error instanceof DamagedProfile)) throw error;
+  }
+  await directory(home);
+  return exclusive(path, async () => {
+    try {
+      await readAccount(path);
+      return false;
+    } catch (error) {
+      if (!(error instanceof DamagedProfile)) throw error;
+    }
+    await rename(path, `${path}.broken-${randomUUID()}`);
+    await replaceOwned(path, JSON.stringify({ version: 1, accounts: {} }));
+    return true;
+  });
 }
 
 // Presentation is optional. This never handles a failed credential or choice read.
@@ -207,6 +246,7 @@ async function displayWrite(
 ) {
   try {
     const path = join(await directory(home), "accounts.json");
+    if (required) await access(home, constants.W_OK);
     await exclusive(
       path,
       async () => {
@@ -243,8 +283,10 @@ export async function saveAccount(
   const slot = hash(login.slot);
   const chosen = rt.authStorage.listSlots(login.provider).find((s) => s.name === login.slot);
   const path = join(await directory(home), "accounts.json");
+  if (login.selecting) await access(home, constants.W_OK);
+  if (!login.selecting) await repairAccounts(home);
   await exclusive(path, async () => {
-    const data = await readAccount(path, !login.selecting);
+    const data = await readAccount(path);
     const { accounts } = data;
     accounts[key] = {
       slot,
@@ -420,10 +462,41 @@ export async function selection(
 ) {
   const { home, provider } = request;
   const { key, pin, pinHash } = accountScope(store, provider);
-  const { accounts, labels } = await readAccount(join(home, "accounts.json"));
-  const saved = accounts[key];
+  const data = await readAccount(join(home, "accounts.json"));
   const all = store.listSlots(provider);
   const slots = all.filter((s) => !s.signedOut);
+  const pool = hash(key);
+  const changes = observePool(rt, provider, slots);
+  if (changes.length) {
+    const carry = (profile: typeof data) => {
+      let changed = false;
+      for (const { id, slot, before, after } of changes) {
+        const saved = profile.accounts[key];
+        if (saved?.slot === slot && saved.owner === before) {
+          saved.owner = after;
+          changed = true;
+        }
+        const label = profile.labels[id];
+        if (label?.owner === before) {
+          label.owner = after;
+          changed = true;
+        }
+        if (profile.used[pool] === hash(id + before)) {
+          profile.used[pool] = hash(id + after);
+          changed = true;
+        }
+        const storeKey = key.split(":")[0];
+        if (storeKey && profile.printed[storeKey] === hash(id + before)) {
+          profile.printed[storeKey] = hash(id + after);
+          changed = true;
+        }
+      }
+      return changed;
+    };
+    if (carry(data)) await displayWrite(home, carry);
+  }
+  const { accounts, labels, used } = data;
+  const saved = accounts[key];
   const selected = saved && slots.find((s) => hash(s.name) === saved.slot);
   const missing = saved && (!selected || (saved.owner && saved.owner !== owner(rt, provider, selected)));
   const preferred = saved && saved.pin === pinHash ? selected : undefined;
@@ -441,7 +514,6 @@ export async function selection(
         : undefined;
   const path = store.getStoragePath();
   if (!path) throw new AdmissionFailure("auth_failed");
-  const pool = hash(key);
   const entries = slots.map((s) => ({
     id: accountId(path, provider, s.name),
     owner: owner(rt, provider, s) ?? temporaryOwner(destination(rt, provider, s)),
@@ -474,6 +546,8 @@ export async function selection(
     recent,
     failure,
     labels: assigned,
+    last: used[pool],
+    pool,
     remember,
   } as const;
 }
@@ -485,7 +559,7 @@ export async function admit(
 ) {
   const { provider, signal, sessionId } = request;
   const store = await checkedStore(rt, signal);
-  const { slot, recent, failure, slots, labels } = await selection(rt, store, request);
+  const { slot, recent, failure, slots, labels, last, pool } = await selection(rt, store, request);
   if (failure) throw new AdmissionFailure(failure);
   const selected = async (afterRefresh = false) => {
     let credential: Awaited<ReturnType<typeof store.readSlot>> | undefined;
@@ -522,10 +596,12 @@ export async function admit(
   const id = accountId(path, provider, slot?.name ?? "");
   const number = labels[id]?.number ?? (slot ? slots.indexOf(slot) + 1 : 0);
   const printed = {
+    legacy: id,
     id: hash(id + (slot ? (owner(rt, provider, slot) ?? "") : "")),
     path,
     provider,
     number,
+    pool,
   };
   // The projection can carry a provider-level name. Only the selected pool
   // slot names the destination, including after a token refresh.
@@ -536,7 +612,8 @@ export async function admit(
         ? store.listSlots(provider).find((s) => s.name === slot.name)
         : slot;
   if (slot && !actual) throw new AdmissionFailure("account_unavailable");
-  const target = {
+  const target: import("./account-display.ts").Destination = {
+    first: last ? last !== printed.id : slots.length > 1 ? "first" : false,
     proof: destination(rt, provider, actual),
     label: () =>
       actual
@@ -631,7 +708,7 @@ export async function admit(
       anonymous.set(scope, { generation, digest: tokenPair(after) });
       admission.accept?.(binding);
     }
-    if (view?.print) await printChoice(request.home, printed, view.print);
+    if (view) await rememberUse(request.home, printed, view.print);
     if (slot && (credential.refresh !== after.refresh || credential.access !== after.access)) {
       const renewed = { ...slot, ...after, name: slot.name };
       view?.show?.({
@@ -647,22 +724,25 @@ export async function admit(
     resolved.type === "api_key" && resolved.key
       ? { ...resolved, key: resolved.key.replace(/^!|\$/g, (match) => `$${match}`) }
       : resolved;
-  if (view?.print) await printChoice(request.home, printed, view.print);
+  if (view) await rememberUse(request.home, printed, view.print);
   return AuthStorage.inMemory({ [provider]: literal });
 }
 
 export const refusedRefresh = new Map<string, string>();
-async function printChoice(
+async function rememberUse(
   home: string,
-  choice: { id: string; path: string; provider: string; number: number },
-  print: (text: string) => void,
+  choice: { id: string; path: string; provider: string; number: number; pool: string; legacy: string },
+  print?: (text: string) => void,
 ) {
   await displayWrite(home, (data) => {
+    const changed = data.used[choice.pool] !== choice.id;
+    data.used[choice.pool] = choice.id;
+    if (!print) return changed;
     const key = hash(choice.path);
     const previous = data.printed[key];
-    if (previous === choice.id) return false;
+    if (previous === choice.id) return changed;
     data.printed[key] = choice.id;
-    if (previous)
+    if (previous && previous !== choice.legacy)
       print(`${choice.provider} · ${choice.number ? `Account ${choice.number}` : "configured key"}\n`);
     return true;
   });

@@ -709,6 +709,27 @@ test("Account owner: a different anonymous login cannot keep a name or date", as
   assert.doesNotMatch(current.rows[0].label, /Former|2000-01-01/);
   assert.doesNotMatch(await readFile(choice(f), "utf8"), /Former|2000-01-01/);
 });
+test("Account repair: damaged names cannot hide a valid choice", async (t) => {
+  const f = await oauthProvider(t);
+  await f.store("account-a");
+  await identify(f, "account-a");
+  const { inventory } = await import("../src/accounts.ts");
+  const rt = await runtime(f);
+  const options = { ...request(f), interactive: true };
+  const list = await inventory(rt, options);
+  const second = list.rows[1];
+  assert.ok(second && (await second.select()));
+  assert.ok(await list.rows[0]?.rename("Personal"));
+  const data = JSON.parse(await readFile(choice(f), "utf8"));
+  data.labels[second.id].name = { bad: true };
+  await writeFile(choice(f), JSON.stringify(data));
+  const next = await inventory(rt, options);
+  assert.ok(next.rows[1]?.active);
+  assert.doesNotMatch(next.rows[1].label, /bad|object/);
+  assert.ok(next.rows[0]?.label.includes("Personal"));
+  await send(f, { turns: [] });
+  assert.deepEqual(f.accounts, ["account-b"]);
+});
 test("Invalid account choices block sending until the next login repairs them", async (t) => {
   const f = await oauthProvider(t);
   await f.store("account-a");

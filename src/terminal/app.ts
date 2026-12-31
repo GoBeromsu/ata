@@ -24,6 +24,7 @@ import {
   DraftRequired,
   ModelUnavailable,
   type Refusal,
+  repairAccounts,
   restartedKey,
 } from "../auth.ts";
 import { capture, textSource } from "../capture.ts";
@@ -366,13 +367,32 @@ export async function terminal(options: Options, signal: AbortSignal) {
   let signedOut = false;
   let activeLabel = "";
   let shownAccount: string | undefined;
+  const opening = new AbortController();
+  let loadingAccount: Promise<void> | undefined;
+  let checkingAccount = false;
+  async function waitForAccount(s: AbortSignal) {
+    if (!loadingAccount || shownAccount !== undefined) return;
+    checkingAccount = true;
+    const cancel = () => opening.abort();
+    s.addEventListener("abort", cancel, { once: true });
+    try {
+      ui.renderNow();
+      await loadingAccount;
+      s.throwIfAborted();
+    } finally {
+      checkingAccount = false;
+      s.removeEventListener("abort", cancel);
+    }
+  }
   const screen = {
     show(next: Destination) {
-      const changed = shownAccount === undefined ? ("first" as const) : shownAccount !== next.proof;
+      const first = shownAccount === undefined;
+      const changed = first ? next.first : shownAccount !== next.proof;
       shownAccount = next.proof;
       signedOut = false;
       const label = next.label();
       activeLabel = t(label.replace(/^Account /, "계정 "), label);
+      if (first && !exiting) ui.renderNow();
       return changed;
     },
   };
@@ -405,7 +425,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     deliberate.begin();
     protectDraft(before);
   }
-  const choose = prompt(t, listTheme, (next) => {
+  const openChoice = prompt(t, listTheme, (next) => {
     // finish() unmounts synchronously. The finally cleanup after finish
     // or Esc must not start a second handoff after the editor has appeared.
     if (!next && !panel) return;
@@ -420,6 +440,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     refresh();
   });
+  let repairNotice = "";
+  const choose: typeof openChoice = (question, s) => {
+    const title = repairNotice ? `${repairNotice}\n${question.title}` : question.title;
+    repairNotice = "";
+    return openChoice({ ...question, title }, s);
+  };
   let page: Page | undefined;
   let back: Page | undefined;
   let answers: string[] | undefined;
@@ -562,6 +588,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   function exit() {
     if (exiting) return;
     exiting = true;
+    opening.abort();
     resetQuit();
     disarm();
     watching?.stop.abort();
@@ -658,15 +685,19 @@ export async function terminal(options: Options, signal: AbortSignal) {
       signal: s,
       interactive: true,
     });
+    s.throwIfAborted();
+    if (s === opening.signal && (checkingAccount || shownAccount !== undefined))
+      return { title: list.title, name: activeLabel };
     return displayList(list);
   }
   async function displayAccount(s: AbortSignal) {
+    if (s !== opening.signal) opening.abort();
     const provider = scope.config.model?.split("/")[0];
     activeLabel = "";
     shownAccount = undefined;
     if (!provider || s.aborted) return;
     try {
-      activeLabel = (await accountLabel(provider, s)).name;
+      await accountLabel(provider, s);
     } catch (error) {
       // A missing or unreadable store must not prevent opening a saved chat.
       if (!s.aborted && !(error instanceof UserError)) throw error;
@@ -797,6 +828,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       }
       const status =
         exitWarning ||
+        (checkingAccount && t("계정 확인 중 · Esc 취소", "Checking the account · Esc cancel")) ||
         (quit && t("Ctrl+C를 한 번 더 누르면 종료합니다", "Press Ctrl+C again to quit")) ||
         (armed && t("Esc를 한 번 더 누르면 지웁니다", "Press Esc again to clear")) ||
         message ||
@@ -1778,7 +1810,14 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const s = AbortSignal.any([controller.signal, signal]);
     let continueQueue = false;
     let failedId: string | undefined;
-    target.done = import("../chat.ts")
+    // Capture an early Enter synchronously, before an import can let the
+    // startup read paint a destination the user had not seen on Enter.
+    target.done = waitForAccount(s)
+      .catch((error) => {
+        if (s.aborted) restoreText(target, input);
+        throw error;
+      })
+      .then(() => import("../chat.ts"))
       .then(async ({ converse }) => {
         const prior = recovery?.pending;
         await accountView.run(screen, () =>
@@ -2477,6 +2516,16 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (cmd === "home") return home();
     if (cmd === "details") return details();
+    if (
+      !options.local &&
+      (cmd === "login" || cmd === "accounts") &&
+      (await repairAccounts(scope.home))
+    ) {
+      repairNotice = t(
+        "손상된 accounts.json을 따로 보관하고 새로 만들었습니다.",
+        "Damaged accounts.json was set aside and replaced.",
+      );
+    }
     if (cmd === "login") {
       if (arg) {
         if (!providerNames.length) {
@@ -2776,7 +2825,20 @@ export async function terminal(options: Options, signal: AbortSignal) {
         ? command.task(request)
         : restore !== undefined
           ? openSession(request, restore)
-          : accountView.run(screen, () => submit(text, request, raw))
+          : accountView.run(screen, async () => {
+              if (
+                loadingAccount &&
+                /^\/(?:ask|compose|verify|research|compact|resume)\b/i.test(text.trim())
+              ) {
+                try {
+                  await waitForAccount(request);
+                } catch (error) {
+                  if (request.aborted && raw) restoreText(room, raw);
+                  throw error;
+                }
+              }
+              return submit(text, request, raw);
+            })
     )
       .catch((error) => {
         if (
@@ -2836,6 +2898,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
         clearInterval(timer);
         pendingQuestion = "";
         loadingChats = false;
+        if (repairNotice) {
+          message = [repairNotice, message].filter(Boolean).join("\n");
+          repairNotice = "";
+        }
         busy = undefined;
         current = undefined;
         const keys = early;
@@ -2902,7 +2968,16 @@ export async function terminal(options: Options, signal: AbortSignal) {
     // The first screen already shows the level. A busy sign-in store delays it by a second at most.
     const limit = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
     reasoning = await effortsOf(scope.config.model, limit);
-    await displayAccount(limit);
+    // The budget limits waiting for the first frame, not the account read.
+    loadingAccount = displayAccount(opening.signal).finally(() => {
+      loadingAccount = undefined;
+      if (startedScreen && !exiting) refresh();
+    });
+    if (!limit.aborted)
+      await Promise.race([
+        loadingAccount,
+        new Promise<void>((resolve) => limit.addEventListener("abort", () => resolve(), { once: true })),
+      ]);
     if (!options.local && !limit.aborted) {
       const { loginOptions } = await import("../senpi.ts");
       try {
@@ -2931,8 +3006,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (options.continue || options.resume) run("", options.continue ? false : options.resume);
     await done.promise;
-    await Promise.all([current, thread.done, side?.done, watching?.done]);
+    await Promise.all([current, thread.done, side?.done, watching?.done, loadingAccount]);
   } finally {
+    opening.abort();
     signal.removeEventListener("abort", exit);
     process.stdin.off("data", paste.observe);
     restoreKeys();

@@ -43,7 +43,7 @@ function hints(access?: string) {
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const labelSchema = z.strictObject({
   seen: z.string().date(),
-  name: z.string().max(48).optional(),
+  name: z.string().max(48).optional().catch(undefined),
   owner: digest.optional(),
   pool: digest.optional(),
   number: z.number().int().positive().optional(),
@@ -115,14 +115,54 @@ export function owner(rt: ModelRuntime, provider: string, slot: CredentialSlot) 
   if (login) return hash(JSON.stringify([provider, login]));
   return undefined;
 }
+
+// Senpi rotates the provider's login ID even when only a sibling signs in.
+// Compare the two observations in this process only. Neither the credential
+// nor its comparison digest is part of the profile or conversation binding.
+type Observation = { readonly material: string; readonly owner: string; readonly screen: string };
+const observed = new Map<string, Map<string, Observation>>();
+export function observePool(rt: ModelRuntime, provider: string, slots: readonly CredentialSlot[]) {
+  const path = rt.authStorage?.getStoragePath();
+  if (!path) return [];
+  const pool = hash(`${path}:${provider}`);
+  const previous = observed.get(pool);
+  const next = new Map<string, Observation>();
+  const changes = [];
+  const generation = rt.authStorage?.get(provider)?.loginId;
+  const shared = generation && hash(JSON.stringify([provider, generation]));
+  for (const slot of slots) {
+    if (!shared || slot.loginId || owner(rt, provider, slot) !== shared) continue;
+    if (!slot.key && !(slot.access && slot.refresh)) continue;
+    const id = accountId(path, provider, slot.name);
+    const material = hash(
+      salt + JSON.stringify([slot.key, slot.env, slot.access, slot.refresh, slot.issuer]),
+    );
+    const old = previous?.get(id);
+    const same = old && old.material === material;
+    if (same && old.owner !== shared)
+      changes.push({ id, slot: hash(slot.name), before: old.owner, after: shared });
+    next.set(id, {
+      material,
+      owner: shared,
+      screen: old && (same || old.owner === shared) ? old.screen : shared,
+    });
+  }
+  observed.set(pool, next);
+  return changes;
+}
 export function destination(rt: ModelRuntime, provider: string, slot?: CredentialSlot) {
   if (!slot) return `${provider}:${rt.getProviderAuthStatus(provider).source ?? "none"}`;
+  const path = rt.authStorage?.getStoragePath();
+  const known = path
+    ? observed.get(hash(`${path}:${provider}`))?.get(accountId(path, provider, slot.name))
+    : undefined;
+  const current = owner(rt, provider, slot);
   return hash(
     salt +
       JSON.stringify([
         provider,
         slot.name,
-        owner(rt, provider, slot) ?? [slot.access, slot.refresh],
+        known && current === known.owner ? known.screen : (current ?? [slot.access, slot.refresh]),
         slot.key,
         slot.env,
       ]),
@@ -131,6 +171,7 @@ export function destination(rt: ModelRuntime, provider: string, slot?: Credentia
 
 export type Destination = {
   readonly proof: string;
+  readonly first: boolean | "first";
   readonly label: () => string;
 };
 // Per invocation, including all child promises (task commands, retries and compaction).

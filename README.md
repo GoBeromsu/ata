@@ -31,7 +31,13 @@ If the account changed elsewhere, ata holds the request and shows the new accoun
 
 On your own screen, ata shows the account number, then the plan and email when available. The email may be shortened. Otherwise look for the sign-in date or the date first seen. Token claims are display hints only. ata does not save those hints. It keeps your names, numbers and first-seen dates in `accounts.json`, tied to the account identity or login ID. Signing out a different account does not renumber yours. If another sign-in replaces your choice, choose again with `/accounts`.
 
-If ata could not read the account at startup, the first question shows which account will be used. Press **Enter** again to send. A misspelt provider stays editable with a suggestion; a long key-like word is discarded. Enter keys only at the masked prompt.
+If you press **Enter** before the account appears, ata shows **Checking the account**. **Esc** cancels and keeps the question. Once the account is on screen, ata sends immediately if it matches the last account used with this provider, or if there is no previous use and only one account. A different account, or several accounts without a previous use, requires another **Enter**. If there is no clear choice, pick one first.
+
+Some providers change a shared login ID when you add another account. While running, ata can keep names and choices for unchanged keys or token pairs by comparing them in memory. If ata was closed during the change, or the tokens changed too, a provider without an independent identity or slot login ID may require you to choose and name the account again. ata does not save keys, tokens or their fingerprints in its profile.
+
+If `accounts.json` is damaged, `/accounts`, `/login` and `ata login` move it to `accounts.json.broken-…` and start a fresh file. A damaged name alone is ignored. A permissions error does not trigger a reset.
+
+A misspelt provider stays editable with a suggestion. After a provider name only `--api-key` belongs on the `/login` line. Other arguments, including short keys, are discarded, not saved as drafts. Enter keys only at the masked prompt.
 
 `/login <provider>` offers to keep the current account, add another or sign out. While waiting for browser sign-in, **Ctrl+U** reveals the full link (**PgUp/PgDn** for long links), **Ctrl+B** opens it and **Ctrl+Y** copies it. Treat the link as private.
 

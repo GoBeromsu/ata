@@ -248,8 +248,12 @@ function sections(t: Translate) {
       "/accounts marks the current account with ✓. Enter selects, Ctrl+R saves a name until sign-out, Del signs out, Esc cancels. /logout defaults to Keep because it affects other Senpi programs too.",
     ),
     t(
-      "번호와 이름은 계정을 따릅니다. 다른 곳에서 로그아웃했다면 /accounts 에서 다시 선택하세요. 시작할 때 계정을 읽지 못했거나 계정이 바뀌면 표시된 계정을 확인한 뒤 Enter를 다시 누르세요. 모델 목록 조회 성공은 대화 권한을 보장하지 않습니다.",
-      "Numbers and names belong to the account. After an external sign-out, choose again with /accounts. If the account changed elsewhere or was unavailable at startup, check it before pressing Enter again. Retrieving the model list does not verify chat access.",
+      "계정 확인 중에는 Esc로 취소할 수 있습니다. 직전 계정이거나 처음 쓰는 유일한 계정이면 바로 보냅니다. 계정이 바뀌었거나 처음에 여러 개면 확인 후 Enter를 다시 누르세요. 다른 곳에서 로그아웃했다면 /accounts 에서 다시 선택하세요.",
+      "Esc cancels the account check. The last account, or a single account on first use, needs one Enter. If it changed or there are several on first use, check the account and press Enter again. After an external sign-out, choose again with /accounts.",
+    ),
+    t(
+      "손상된 accounts.json은 /accounts, /login, ata login에서 따로 보관하고 새로 만듭니다. 별도 계정 ID가 없는 서비스는 공통 로그인 ID가 바뀔 때 같은 키나 토큰인지 확인할 수 없으면 이름과 선택을 잊습니다. 모델 목록 조회 성공은 대화 권한을 보장하지 않습니다.",
+      "/accounts, /login and ata login set a damaged accounts.json aside and start fresh. If a shared login ID changes and ata cannot verify the same account, choose and name it again. Retrieving the model list does not verify chat access.",
     ),
     t(
       "/login 에서 계정을 추가합니다. Ctrl+U 전체 링크, Ctrl+B 브라우저 열기, Ctrl+Y 링크 복사. API 키는 가려진 입력란에만 넣으세요. 확인하지 못한 키는 저장해도 인증이 보장되지 않습니다.",

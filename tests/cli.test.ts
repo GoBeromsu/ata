@@ -17,6 +17,41 @@ import { fixture } from "./fixture.ts";
 import { provider, selectFirstKey } from "./provider.ts";
 
 const cli = resolve("src/cli.ts");
+test("Account repair: unreadable choices identify the profile, not a provider outage", async (t) => {
+  const f = await provider(t);
+  const path = join(f.ws.home, "accounts.json");
+  await chmod(path, 0);
+  f.cleanup.defer(() => chmod(path, 0o600));
+  await assert.rejects(
+    promisify(execFile)(process.execPath, [cli, "--model", "fixture/fixture", "-p", "hi"], {
+      env: f.env,
+      timeout: 18000,
+    }),
+    (e: Error & { stderr: string; code: number }) =>
+      e.code === 1 && /Permission denied/.test(e.stderr) && !/provider availability/.test(e.stderr),
+  );
+  assert.equal(f.requests.length, 0);
+});
+test("Account repair: older print receipt upgrades quietly for the same slot", async (t) => {
+  const f = await provider(t);
+  const { hash } = await import("../src/safety.ts");
+  const profile = join(f.ws.home, "accounts.json");
+  const data = JSON.parse(await readFile(profile, "utf8"));
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const { fixture } = JSON.parse(await readFile(file, "utf8"));
+  const name = fixture.accounts?.[0]?.name ?? "default";
+  data.printed = { [hash(file)]: hash(`${file}:fixture:${name}`) };
+  await writeFile(profile, JSON.stringify(data));
+  f.behavior.answer = "Ready";
+  const result = await promisify(execFile)(
+    process.execPath,
+    [cli, "--model", "fixture/fixture", "-p", "hi"],
+    { env: f.env, timeout: 18000 },
+  );
+  assert.equal(result.stderr, "");
+  assert.equal(result.stdout.trim(), "Ready");
+  assert.notDeepEqual(JSON.parse(await readFile(profile, "utf8")).printed, data.printed);
+});
 test("Account owner: read-only profile still answers", async (t) => {
   const f = await provider(t);
   f.behavior.answer = "Ready";

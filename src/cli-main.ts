@@ -535,6 +535,13 @@ command
     const { inventory, activeRow } = await import("./accounts.ts");
     const id = provider ?? (opts.apiKey ? "openai" : "chatgpt-subscription");
     const home = homePath(flags());
+    const { repairAccounts } = await import("./auth.ts");
+    if (await repairAccounts(home))
+      process.stderr.write(
+        ko
+          ? "손상된 accounts.json을 따로 보관하고 새로 만들었습니다.\n"
+          : "Damaged accounts.json was set aside and replaced.\n",
+      );
     const existing = await inventory(await runtime(signal), {
       home,
       provider: id,
