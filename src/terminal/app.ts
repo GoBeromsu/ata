@@ -52,11 +52,12 @@ import {
   type Workspace,
 } from "../config.ts";
 import { currentScope, replyText } from "../context.ts";
+import { presence } from "../conversations.ts";
 import type { Access } from "../permissions.ts";
 import { capturePolicy } from "../policy.ts";
 import { decide, interview, interviewText, pending, profileText, propose, revise } from "../profile.ts";
 import { PassingError, type Retry, reason, ScopeChanged, SourceEdited } from "../reply-flow.ts";
-import { explain, RejectedQuestion, redact, statIfPresent, UserError } from "../safety.ts";
+import { exclusive, explain, RejectedQuestion, redact, statIfPresent, UserError } from "../safety.ts";
 import { accessRevision, allowed } from "../scope.ts";
 import type { Effort, efforts } from "../senpi.ts";
 import { failureText, verified } from "../summary.ts";
@@ -273,6 +274,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
           "find",
           "new",
           "sessions",
+          "rename",
+          "delete",
           "prompts",
           "resume",
           "thinking",
@@ -981,7 +984,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         if (!ui.suspend()) message = t("일시 중단을 지원하지 않습니다.", "Suspend unavailable.");
         return refresh();
       }
-      if (matchesKey(data, Key.ctrl("d"))) return leave();
+      if (!panel?.conversations && matchesKey(data, Key.ctrl("d"))) return leave();
       if (!panel && blockedLogin.has(room.editor)) {
         if (isEscape || interrupt || enter) blockedLogin.delete(room.editor);
         message = privateInput;
@@ -1264,7 +1267,9 @@ export async function terminal(options: Options, signal: AbortSignal) {
     room = thread;
   }
 
+  const opened = presence();
   function reset(chat: Chat = { turns: [] }, editor = thread.editor, saved?: Draft) {
+    if (!chat.file) opened.close();
     const carried = thread.editor.getExpandedText() || thread.cleared;
     for (const queued of thread.queue.messages) history.remember(queued);
     if (thread.queue.size && !thread.editor.getText()) editor.setText(thread.queue.restore(""));
@@ -1726,6 +1731,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
               refresh();
             },
             onPending(id) {
+              if (target === thread) opened.open(scope, target.chat);
               target.activeId = id;
               refresh();
             },
@@ -2058,6 +2064,24 @@ export async function terminal(options: Options, signal: AbortSignal) {
     } else if (pending)
       message = t("질문을 보내려면 /resume", "Use /resume to retry the pending question.");
   }
+  async function manageChats(s: AbortSignal, action?: { cmd: string; arg: string }) {
+    const { manage } = await import("./conversation-picker.ts");
+    const result = await manage(
+      {
+        ws: scope,
+        current: thread.chat,
+        width: device.columns,
+        choose,
+        t,
+        deleted: () => reset(),
+        queued: !!thread.queue.size,
+      },
+      s,
+      action,
+    );
+    if (result.message) message = result.message;
+    return result.id;
+  }
   async function openSession(s: AbortSignal, which: boolean | string = true) {
     const { sessions, restoreChat } = await import("../chat.ts");
     const rows = await sessions(scope, s);
@@ -2066,27 +2090,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       message = t("저장된 대화가 없습니다.", "No conversations yet.");
       return;
     }
-    const id =
-      typeof which === "string"
-        ? which
-        : which === false
-          ? rows[0]?.id
-          : (
-              await choose(
-                {
-                  title: t("대화 이어가기", "Resume session"),
-                  choices: rows.map((row) => ({
-                    value: row.id,
-                    label: redact(row.name ?? "Untitled").replace(/\s+/g, " "),
-                    description:
-                      row.id === thread.chat.id
-                        ? "Current"
-                        : new Date(row.modified).toISOString().slice(0, 10),
-                  })),
-                },
-                s,
-              )
-            ).value;
+    const id = typeof which === "string" ? which : which === false ? rows[0]?.id : await manageChats(s);
     if (!id) return;
     const chat = await restoreChat(scope, id, s);
     const previousProvider = scope.config.model?.split("/")[0];
@@ -2098,7 +2102,15 @@ export async function terminal(options: Options, signal: AbortSignal) {
     reasoning = await effortsOf(scope.config.model, s);
     if (previousProvider !== scope.config.model?.split("/")[0]) signedOut = false;
     await displayAccount(s);
-    await restoreDraft(chat);
+    if (chat.file)
+      await exclusive(
+        `${chat.file}.run`,
+        () => {
+          opened.open(scope, chat);
+          return restoreDraft(chat);
+        },
+        false,
+      );
     if (scope.config.model === chat.model)
       thinking = nextEffort(chat, chat.model, undefined, waitingQuestion(chat, chat.model));
     if (!scope.config.model)
@@ -2438,6 +2450,10 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return;
     }
     if (cmd === "new" || cmd === "clear") return reset();
+    if (cmd === "rename" || cmd === "delete") {
+      await manageChats(s, { cmd, arg });
+      return;
+    }
     if (cmd === "sessions" || cmd === "session") return openSession(s, arg || true);
     if (cmd === "resume" && ((!arg && !retry) || /^turn(?:\s|$)/.test(arg))) {
       const fallback = !thread.chat.pending ? activePending(thread.chat).at(-1) : undefined;
@@ -2625,7 +2641,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     busy = new AbortController();
     const loadingPicker =
       /^\/login\b/i.test(text.trim()) ||
-      /^\/(?:thinking|model|sessions?|resume|project|prompts)$/i.test(text.trim()) ||
+      /^\/(?:rename|delete|thinking|model|sessions?|resume|project|prompts)$/i.test(text.trim()) ||
       /^\/model\s+(?!off$)[^/]+$/i.test(text.trim()) ||
       restore !== undefined;
     early = loadingPicker || /^\/thinking\s/i.test(text.trim()) ? [] : undefined;
@@ -2819,6 +2835,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       }),
       history.finish(),
     ]);
+    opened.close();
     if (!stored)
       process.stderr.write(t("입력 기록을 저장하지 못했습니다.\n", "Prompt history not saved.\n"));
     if (!saved || privateHistory.size)

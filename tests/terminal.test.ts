@@ -178,6 +178,73 @@ test("Narrow paragraphs keep a citation with the preceding words", () => {
   }
 });
 
+test("Conversation picker finds answer text and renames without changing the question", async (t) => {
+  const f = await provider(t);
+  const { converse, sessions, restoreChat } = await import("../src/chat.ts");
+  f.behavior.answer = "orchidmarker";
+  const signal = AbortSignal.timeout(20000);
+  const seed = await converse(f.ws, { turns: [] }, "original question", { signal });
+  assert.ok(seed.sessionId);
+  const term = await launch(t, f, [...chatFlags, "-r"], 50);
+  await term.see(/Resume session[\s\S]*original question/);
+  term.send("orchidmarker");
+  await term.see(/orchidmarker[\s\S]*original question/);
+  term.send("\x12");
+  await term.see(/Rename conversation/);
+  term.send("\x05\x15새 이름\r");
+  await term.see(/Resume session[\s\S]*새 이름/);
+  term.send("\x1b");
+  await term.see(/Type your message/);
+  await term.close();
+  assert.deepEqual(
+    (await sessions(f.ws, signal)).map((row) => row.name),
+    ["새 이름"],
+  );
+  assert.equal((await restoreChat(f.ws, seed.sessionId, signal)).turns[0]?.query, "original question");
+  assert.equal(f.requests.length, 1);
+});
+async function homeSnapshot(root: string) {
+  const files = new Map<string, string>();
+  for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
+    const path = join(entry.parentPath, entry.name);
+    files.set(path, entry.isDirectory() ? "directory" : (await readFile(path)).toString("base64"));
+  }
+  return files;
+}
+
+test("Delete conversation keeps by default and removes only the selected file", async (t) => {
+  const f = await provider(t);
+  const { converse, sessions } = await import("../src/chat.ts");
+  f.behavior.answer = "local reply";
+  const signal = AbortSignal.timeout(20000);
+  await converse(f.ws, { turns: [] }, "survivor", { signal });
+  await converse(f.ws, { turns: [] }, "discard me", { signal });
+  const selected = (await sessions(f.ws, signal)).find((row) => row.name === "discard me");
+  assert.ok(selected);
+  const term = await launch(t, f, [...chatFlags, "-r"]);
+  await term.see(/Resume session/);
+  term.send("discard");
+  await term.see(/discard\s+[\s\S]*→ discard me/);
+  const before = await homeSnapshot(f.root);
+  term.send("\x04");
+  await term.see(/Delete "discard me"\?[\s\S]*→ Keep/);
+  term.send("\r\r\r");
+  await term.see(/Resume session[\s\S]*discard me/);
+  assert.deepEqual(await homeSnapshot(f.root), before);
+  term.send("discard");
+  await term.see(/discard\s+[\s\S]*→ discard me/);
+  term.send("\x1b[3~");
+  await term.see(/Delete "discard me"\?[\s\S]*→ Keep/);
+  term.send("\x1b[B");
+  await term.see(/→ Delete/);
+  term.send("\r");
+  assert.doesNotMatch(await term.see(/Resume session[\s\S]*survivor/), /discard me/);
+  before.delete(selected.path);
+  assert.deepEqual(await homeSnapshot(f.root), before);
+  term.send("\x1b");
+  await term.see(/Type your message/);
+  await term.close();
+});
 const chatFlags = ["--model", "fixture/fixture", "--lang", "en"];
 test("Long transcript highlights every normalized match across soft and hard wraps", () => {
   const rows = ["  한글 Nee", "  dle and", "  한글", "  needle"];

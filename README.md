@@ -120,6 +120,10 @@ Masked sign-in input never enters history. If a message looks like a secret, ata
 
 **Ctrl+D**, `/quit`, `/exit`, SIGTERM and SIGHUP save the main draft and queue separately from transcripts. Reopen that chat with `/sessions` (`ata -c` for the latest), or launch in the same folder and project if there was no chat. Each launch restores the oldest matching draft once, without sending. If sensitive text cannot be saved, repeat **Ctrl+D**, `/quit` or `/exit` to leave anyway. Signals skip confirmation. On exit ata retries a failed history write once without waiting again for a lock. It reports history and draft failures separately. A crash or forced kill can lose unsaved text.
 
+**Ctrl+R** searches titles and messages in this project. In the list, **Ctrl+R** edits a title (Enter saves, Esc cancels); **Ctrl+D** or **Delete** asks before permanent removal. `/rename <title>` and `/delete` apply to the open conversation. Keep is selected first. Review a stored draft or queue first, and close other terminals using the chat. Prompt history and saved notes stay.
+
+**Ctrl+R**로 현재 프로젝트의 제목과 본문을 검색합니다. 목록에서 **Ctrl+R**은 이름 변경(Enter 저장, Esc 취소), **Ctrl+D** 또는 **Delete**는 영구 삭제 확인입니다. `/rename 제목`과 `/delete`는 열린 대화에 적용됩니다. 기본 선택은 유지입니다. 저장한 초안과 대기열을 먼저 확인하고 다른 터미널에서 해당 대화를 닫으세요. 입력 기록과 저장한 노트는 남습니다.
+
 ## From a conversation to a note
 
 Type `/save` or `적어` as a standalone message to preview the latest completed answer or the current `/compose` draft. For an earlier turn, use **Ctrl+O** to find its ID and type `/save <turn-id>`. Check your words, the quoted passages and the agent's interpretation before choosing **Save**. Cancel is the default. A preview is not a fact check: matching a quote does not verify the model's conclusions.

@@ -99,6 +99,7 @@ export type PendingTurn = {
   revision?: string;
 };
 export type Chat = {
+  title?: string;
   summaryDelay?: SummaryDelay;
   summary?: Summary;
   summaryInvalid?: boolean;
@@ -349,10 +350,19 @@ export async function sessions(ws: Workspace, signal: AbortSignal) {
 export async function restoreChat(ws: Workspace, id: string, signal: AbortSignal): Promise<Chat> {
   const rows = (await sessions(ws, signal)).filter((row) => row.id.startsWith(id));
   if (rows.length !== 1 || !rows[0]) throw new UserError("Choose one conversation in this folder.");
-  const { path: file } = rows[0];
+  return readConversation(ws, rows[0], signal);
+}
+
+export async function readConversation(
+  ws: Workspace,
+  row: { readonly path: string; readonly id: string; readonly name?: string },
+  signal: AbortSignal,
+): Promise<Chat> {
+  const file = row.path;
   const sm = SessionManager.open(file, dir(ws));
   const unanswered: PendingTurn[] = [];
-  const chat: Chat = { turns: [], file, id: sm.getSessionId(), unanswered };
+  if (sm.getSessionId() !== row.id) throw new UserError(changedElsewhere);
+  const chat: Chat = { turns: [], file, id: row.id, title: row.name, unanswered };
   let details: Details = { sources: [] };
   let saved: unknown;
   for (const entry of await sm.getEntries()) {
@@ -515,7 +525,8 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       if (chat.file && sm.getLeafId() !== chat.leaf) throw new UserError(changedElsewhere);
       if (!chat.file) {
         await sm.persistHeaderNow();
-        sm.appendSessionInfo(query.replace(/\s+/g, " ").slice(0, 96));
+        chat.title = query.replace(/\s+/g, " ").slice(0, 96);
+        sm.appendSessionInfo(chat.title);
         chat.file = sm.getSessionFile();
         chat.id = sm.getSessionId();
       }

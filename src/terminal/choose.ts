@@ -12,7 +12,7 @@ import type { Interaction } from "../senpi.ts";
 import { type Colors, clipped, type Translate } from "./design.ts";
 import { loginEvents } from "./library.ts";
 
-type Choice = { value: string; label: string; description?: string };
+type Choice = { value: string; label: string; description?: string; body?: string };
 type Question = {
   title: string;
   choices?: Choice[];
@@ -21,19 +21,33 @@ type Question = {
   save?: boolean;
   fixed?: boolean;
   accounts?: boolean;
+  conversations?: boolean;
   visibleInput?: boolean;
   providers?: readonly string[];
   loginAction?: boolean;
 };
 export type Select = (q: Question, signal: AbortSignal) => Promise<{ value: string; save: boolean }>;
 export type Panel = {
+  readonly conversations?: boolean;
   render(w: number, p: Colors, rows: number): string[];
   handleInput(data: string): void;
 };
 
 export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Panel) => void): Select {
   return async (
-    { title, choices, filter, hint, save, fixed, accounts, visibleInput, providers, loginAction },
+    {
+      title,
+      choices,
+      filter,
+      hint,
+      save,
+      fixed,
+      accounts,
+      conversations,
+      visibleInput,
+      providers,
+      loginAction,
+    },
     signal,
   ) => {
     signal.throwIfAborted();
@@ -49,7 +63,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
       placeholder: choices ? t("검색", "Filter") : undefined,
     });
     input.focused = true;
-    if (choices && filter) input.setValue(filter);
+    if (filter) input.setValue(filter);
     const cancel = () => reject(new DOMException("Cancelled", "AbortError"));
     let list: SelectList | undefined;
     let shown: string | undefined;
@@ -57,11 +71,15 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
     let current = 8;
     function update() {
       if (!choices) return;
-      const results = fuzzyFilter(
-        choices,
-        input.getValue(),
-        (c) => `${c.label} ${c.description ?? ""} ${c.value}`,
-      );
+      const query = input.getValue().trim().normalize().toLowerCase();
+      const results = conversations
+        ? choices.filter(
+            (c) =>
+              c.label.toLowerCase().includes(query) ||
+              c.body?.includes(query) ||
+              c.value.startsWith(query),
+          )
+        : fuzzyFilter(choices, input.getValue(), (c) => `${c.label} ${c.description ?? ""} ${c.value}`);
       list = new SelectList(results, current, theme, {
         minPrimaryColumnWidth: 12,
         maxPrimaryColumnWidth: 60,
@@ -75,6 +93,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
     };
     input.onEscape = cancel;
     mount({
+      conversations,
       render(w, p, rows) {
         const height = Math.max(1, Math.min(8, rows - 9));
         if (height !== current) {
@@ -111,11 +130,16 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
         }
         if (data === "\n") return;
         if (list && choices) {
-          if (accounts && (matchesKey(data, Key.delete) || matchesKey(data, Key.ctrl("r")))) {
+          if (
+            (accounts || conversations) &&
+            (matchesKey(data, Key.delete) ||
+              (conversations && matchesKey(data, Key.ctrl("d"))) ||
+              matchesKey(data, Key.ctrl("r")))
+          ) {
             const item = list.getSelectedItem();
             if (item && item.value === shown && item.value !== "add")
               finish({
-                value: `${matchesKey(data, Key.delete) ? "delete" : "rename"}:${item.value}`,
+                value: `${matchesKey(data, Key.ctrl("r")) ? "rename" : "delete"}:${item.value}`,
                 save: false,
               });
             return;
