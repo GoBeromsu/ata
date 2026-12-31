@@ -62,7 +62,7 @@ Outside chat, use `ata account [provider]`, `ata account --json` (numbers instea
 | Cut to the end of the line and restore it | **Ctrl+K** · **Ctrl+Y**                                                                                        |
 | Move to line start or end                 | **Home/End** · with **Ctrl** or empty input, scroll the conversation                                           |
 | Suspend and return in a job-control shell | **Ctrl+Z** · `fg`                                                                                              |
-| Copy the last answer                      | `/copy` copies its Markdown: a chat reply, or the `/ask` or `/compose` result on screen                        |
+| Copy an answer, code or the conversation  | `/copy` · `/copy 2` the one before · `/copy code` the last code block · `/copy all` the conversation           |
 | Inspect citations and usage               | **Ctrl+O** · `/read 1` previews · `/open 1` opens in the system editor                                         |
 | Start fresh or return to a chat           | `/new` · **Ctrl+R** or `/sessions`                                                                             |
 | Stop a reply or retry it                  | **Esc** · `/resume`                                                                                            |
@@ -70,7 +70,15 @@ Outside chat, use `ata account [provider]`, `ata account --json` (numbers instea
 | Stop and send the next waiting message    | **Ctrl+N**                                                                                                     |
 | See commands or exit                      | `/` · **Ctrl+D** or `/quit` · **Ctrl+C** twice within two seconds on empty input                               |
 
-`/copy` leaves out the question and the source list. Over SSH or without a desktop clipboard, ata can only ask your terminal to copy, so paste to check.
+`/copy` copies the Markdown as it was written: a chat reply, or the `/ask` or `/compose` result on screen, without the question and the source list. Answers and code blocks are counted from the end, so `/copy 2` is the answer before the last and `/copy code 2` the code block before the last. Copied code is the text between the fences, with its tabs and indentation. `/copy all` quotes each question and adds each answer. Every copy reports its number of characters. Over SSH or without a desktop clipboard, ata can only ask your terminal to copy, so paste to check. If no clipboard works, or the text is too long for the terminal, ata saves it to `copied/last.md` in its private folder (readable only by you, replaced by the next copy) and shows the path.
+
+`/copy`는 답변을 원문 그대로 복사합니다. 답변과 코드 블록은 끝에서부터 셉니다. `/copy 2`는 마지막 앞의 답변, `/copy code`는 마지막 코드 블록, `/copy code 2`는 그 앞 블록, `/copy all`은 대화 전체입니다. 복사할 때마다 글자 수를 알려 줍니다. 클립보드를 쓸 수 없거나 터미널로 보내기에 너무 길면 비공개 폴더의 `copied/last.md`에 저장하고 경로를 보여 줍니다.
+
+### Reading answers
+
+Code blocks have a frame, a language label and syntax colors for dark and light terminals. Indentation is kept, a tab is three columns wide, and a line too long for the screen continues under its own indentation after a `┆` mark. Links are terminal hyperlinks that carry the full address however the text wraps. Only `http` and `https` addresses open, and a user and password in an address are never written to the terminal. When a label names one host and leads to another, the label opens nothing and the real address follows it. Terminals without hyperlink support show the address as text. Lines break at spaces, in Korean too, and a table that cannot fit without cutting words is shown as one record per row.
+
+코드 블록은 테두리와 언어 이름, 구문 색으로 표시하고 들여쓰기를 그대로 둡니다. 화면보다 긴 줄은 `┆` 표시 뒤에 같은 들여쓰기로 이어집니다. 링크는 줄이 바뀌어도 전체 주소로 열리는 터미널 하이퍼링크이며 `http`와 `https`만 엽니다. 이름이 가리키는 사이트와 실제 주소가 다르면 실제 주소를 함께 보여 줍니다. 하이퍼링크를 지원하지 않는 터미널에서는 주소를 글로 보여 줍니다. 줄은 띄어쓰기에서만 바뀌고, 너무 넓은 표는 행마다 항목: 값 형태로 보여 줍니다.
 
 ### Long conversations
 

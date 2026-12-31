@@ -1,18 +1,41 @@
-import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import {
+  getCapabilities,
+  setCapabilityOverrides,
+  sliceByColumn,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
 import chalk, { Chalk, type ColorSupportLevel } from "chalk";
 import wrap from "wrap-ansi";
 import { redact } from "../safety.ts";
 import type { Usage } from "../senpi.ts";
 import { citation, type Evidence } from "../vault.ts";
 
+// pi-tui would turn any address into a link as it is written. ata checks each
+// address and writes the link itself, so pi-tui is told never to.
+let hyperlinks: boolean | undefined;
+function terminalLinks() {
+  if (hyperlinks === undefined) {
+    hyperlinks = getCapabilities().hyperlinks;
+    setCapabilityOverrides({ hyperlinks: false });
+  }
+  return hyperlinks;
+}
+
 export function palette(
   light: boolean,
   level: ColorSupportLevel = process.env.NO_COLOR ? 0 : chalk.level,
+  links?: boolean,
 ) {
+  const supported = terminalLinks();
   const paint = new Chalk({ level });
   const c = (dark: string, pale: string) => paint.hex(light ? pale : dark);
   return {
     paint,
+    light,
+    // Whether this terminal opens OSC 8 hyperlinks.
+    links: links ?? supported,
     ink: c("#e4e4e2", "#1e1d1e"),
     quiet: c("#a0a0a0", "#636364"),
     mist: c("#77797b", "#76777a"),
@@ -23,6 +46,8 @@ export function palette(
     warm: c("#efab99", "#953343"),
     edge: c("#ad374a", "#a32142"),
     user: paint.bgHex(light ? "#f6e9eb" : "#281a20"),
+    // The area behind a code block.
+    well: paint.bgHex(light ? "#f0efed" : "#25272a"),
     band: paint.bgHex(light ? "#f2e3e6" : "#321b22"),
     reflection: paint.hex("#a32142"),
   };
@@ -31,6 +56,59 @@ export type Colors = ReturnType<typeof palette>;
 export type Translate = (ko: string, en: string) => string;
 export const clipped = (value: string, width: number) => truncateToWidth(value, Math.max(0, width), "…");
 export const spaces = (n: number) => " ".repeat(Math.max(0, n));
+
+// pi-tui allows a row break before and after every Hangul syllable and middle
+// dot and before a mark that stands alone, so Korean words were cut and a full
+// stop could start a row. Each of these, and each space before such a mark,
+// gets a stand-in of the same width, length and kind that pi-tui keeps inside
+// a word. restore() puts the original characters back into the finished rows.
+// Not after a list, quote or heading marker: its space is part of the Markdown.
+const gap = (marks: string) =>
+  new RegExp(
+    String.raw`(?<=[^\s|])(?<!^[ \t>]*(?:[-+*>]|\d{1,9}[.)]|#{1,6})) +(?=[${marks}-]+(?=\s|$)|\[\d+\])`,
+    "gmu",
+  );
+const closing = String.raw`.,;:!?)\]}…–—/`;
+const gaps = { answer: gap(`${closing}·•`), line: gap(closing) };
+// In an answer a dot between spaces stays with the word before it. ata's own lines of
+// "a  ·  b  ·  c" keep breaking on either side of the dot, as their layout always did.
+export function unbreakable(text: string, kind: keyof typeof gaps = "answer") {
+  const free = (candidates: string[]) => candidates.find((spare) => !text.includes(spare));
+  const glue = free(["\u00a0", "\u2007", "\u202f"]);
+  const dot = free(["\u2e31", "\u2e33", "\u2027"]);
+  const glued = glue ? text.replace(gaps[kind], (run) => glue.repeat(run.length)) : text;
+  const held = dot ? glued.replaceAll("\u00b7", dot) : glued;
+  const used = new Set(text.match(/[\ua000-\ua48c]/g));
+  const back = new Map<string, string>();
+  const there = new Map<string, string>();
+  let next = 0xa000;
+  const swapped = held.replace(/[가-힣ㄱ-ㆎ]/g, (syllable) => {
+    let standIn = there.get(syllable);
+    while (!standIn && next <= 0xa48c) {
+      const spare = String.fromCharCode(next++);
+      if (used.has(spare)) continue;
+      standIn = spare;
+      there.set(syllable, spare);
+      back.set(spare, syllable);
+    }
+    return standIn ?? syllable;
+  });
+  if (swapped === text) return { text, restore: (row: string) => row };
+  return {
+    text: swapped,
+    restore(row: string) {
+      const spaced = glue ? row.replaceAll(glue, " ") : row;
+      const dotted = dot ? spaced.replaceAll(dot, "\u00b7") : spaced;
+      return back.size ? dotted.replace(/[\ua000-\ua48c]/g, (c) => back.get(c) ?? c) : dotted;
+    },
+  };
+}
+// One wrapping rule for every text ata writes: break at spaces, never inside a
+// Korean word, and keep a closing mark with the word before it.
+export function wrapWords(text: string, width: number) {
+  const held = unbreakable(text, "line");
+  return wrapTextWithAnsi(held.text, width).map(held.restore);
+}
 export function ends(left: string, right: string, width: number) {
   const gap = width - visibleWidth(left) - visibleWidth(right);
   return gap > 1 ? left + spaces(gap) + right : clipped(left, width);
@@ -124,8 +202,7 @@ export function resultLines(
       }
     }
     if (expanded) {
-      for (const line of wrapTextWithAnsi(redact(citation(item)), width))
-        rows.push(`     ${p.quiet(line)}`);
+      for (const line of wrapWords(redact(citation(item)), width)) rows.push(`     ${p.quiet(line)}`);
       rows.push(`     ${p.mist(clipped(`sha256  ${item.digest}`, width))}`);
     }
     rows.push("");

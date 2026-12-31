@@ -15,9 +15,10 @@ import { type TestContext, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { TerminalScreen, TerminalSession } from "@earendil-works/pi-pty";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import type { Chat } from "../src/chat.ts";
 import { cover, hud, palette } from "../src/terminal/design.ts";
 import { highlights } from "../src/terminal/find.ts";
-import { conversation, show } from "../src/terminal/views.ts";
+import { conversation, help, show } from "../src/terminal/views.ts";
 import { draftClock, readingTime } from "./draft-clock.ts";
 import { fixture } from "./fixture.ts";
 import { provider } from "./provider.ts";
@@ -2609,4 +2610,431 @@ test("When another terminal changed the chat, the effort is saved and only the o
   assert.doesNotMatch(shown, /this session only/);
   await term.close();
   assert.match(await readFile(f.config, "utf8"), /^effort: low$/m);
+});
+
+// Answers as the terminal receives them: code, links and wrapping.
+const english = (_: string, en: string) => en;
+const korean = (ko: string) => ko;
+type Look = { light?: boolean; level?: 0 | 2 | 3; links?: boolean };
+const drawn = (text: string, width = 80, look: Look = {}) =>
+  show({ title: "T", text }, width, palette(!!look.light, look.level ?? 3, !!look.links), english);
+const grid = (rows: string[]) => rows.map((row) => stripTerminalSequences(row).trimEnd());
+const fence = "\x60\x60\x60";
+
+test("Code block: a labelled frame replaces the fence and keeps every indentation", () => {
+  const code = 'def greet(name):\n    if name:\n\treturn f"hi {name}"\n\n        deep = "한국어"';
+  for (const width of [50, 80, 120])
+    for (const light of [false, true])
+      for (const level of [0, 3] as const) {
+        const rows = grid(
+          drawn(`Before\n\n${fence}python title="x"\n${code}\n${fence}\n\nAfter`, width, {
+            light,
+            level,
+          }),
+        );
+        const top = rows.findIndex((row) => row.trim() === "╭─ python");
+        assert.ok(top > 0, rows.join("\n"));
+        const left = (rows[top] ?? "").indexOf("╭");
+        assert.deepEqual(
+          rows.slice(top + 1, top + 7).map((row) => row.slice(left)),
+          [...code.split("\n").map((line) => `│ ${line.replace("\t", "   ")}`.trimEnd()), "╰─"],
+        );
+        assert.ok(rows.every((row) => !row.includes("\x60")));
+      }
+  const bare = grid(drawn(`${fence}\n  two spaces\n${fence}`));
+  assert.ok(bare.some((row) => row.trim() === "╭─"));
+  assert.ok(bare.some((row) => row.endsWith("│   two spaces")));
+  const twice = grid(drawn(`${fence}sh\nls\n${fence}\n\n${fence}sh\nls\n${fence}`));
+  assert.equal(twice.filter((row) => row.trim() === "╭─ sh").length, 2);
+  assert.equal(twice.filter((row) => row.trim() === "│ ls").length, 2);
+  assert.equal(twice.filter((row) => row.trim() === "╰─").length, 2);
+});
+
+test("Code block: syntax colors follow the theme, and plain text stays plain", () => {
+  const line = "const answer = 'yes'; // why";
+  const row = (lang: string, look: Look = {}) =>
+    drawn(`${fence}${lang}\n${line}\n${fence}`, 80, look).find((text) => text.includes("const")) ?? "";
+  const colors = (text: string) =>
+    new Set(
+      text
+        .split("\x1b[")
+        .slice(1)
+        .map((part) => part.slice(0, part.indexOf("m")))
+        .filter((code) => code.startsWith("38;")),
+    );
+  const dark = row("ts");
+  const light = row("ts", { light: true });
+  // The frame, a keyword, a string and a comment each have their own color.
+  assert.ok(colors(dark).size >= 4, JSON.stringify(dark));
+  assert.ok(!dark.includes(line));
+  assert.notDeepEqual([...colors(dark)], [...colors(light)]);
+  assert.ok(dark.includes("\x1b[48;") && light.includes("\x1b[48;"));
+  for (const lang of ["nolang", ""]) assert.ok(row(lang).includes(line), JSON.stringify(row(lang)));
+  // An unknown language is not washed in a color of its own: it looks like a block without a language.
+  assert.deepEqual([...colors(row("nolang"))], [...colors(row(""))]);
+  const none = row("ts", { level: 0 });
+  assert.equal(none.replaceAll("\x1b[0m", ""), stripTerminalSequences(none));
+  assert.ok(none.includes(`│ ${line}`));
+});
+
+test("Code block: a long line wraps inside the frame under its own indentation", () => {
+  const call = `        result = compute(${Array.from({ length: 14 }, (_, i) => `argument_${i}`).join(", ")})`;
+  const note = `    # ${"한국어 주석은 폭이 두 칸입니다 ".repeat(8)}끝`;
+  for (const width of [50, 80, 120]) {
+    const raw = drawn(`${fence}python\nif ok:\n${call}\n${note}\n    done()\n${fence}`, width);
+    assert.ok(raw.every((row) => visibleWidth(row) <= width));
+    const rows = grid(raw);
+    const left = (rows.find((row) => row.includes("╭─")) ?? "").indexOf("╭");
+    let at = rows.findIndex((row) => row.slice(left) === "│ if ok:") + 1;
+    for (const [line, indent] of [
+      [call, 8],
+      [note, 4],
+    ] as const) {
+      const parts = [(rows[at] ?? "").slice(left + 2)];
+      assert.ok((rows[at] ?? "").slice(left).startsWith(`│ ${" ".repeat(indent)}`), rows[at]);
+      for (at++; (rows[at] ?? "").slice(left).startsWith("┆ "); at++) {
+        const rest = (rows[at] ?? "").slice(left + 2);
+        assert.match(rest, new RegExp(`^ {${indent}}\\S`), rest);
+        parts.push(rest);
+      }
+      assert.ok(parts.length > 1, String(width));
+      assert.equal(parts.join("").replace(/\s/g, ""), line.replace(/\s/g, ""));
+    }
+    assert.equal((rows[at] ?? "").slice(left), "│     done()");
+    assert.equal((rows[at + 1] ?? "").slice(left), "╰─");
+  }
+});
+
+test("Code block: every moment of a streaming answer shows a whole frame and never a fence", () => {
+  const full = `Run this:\n\n${fence}sh\nnpm install\n  npm test\n${fence}\n\nThen:\n\n~~~\nexit\n~~~\n\nDone.`;
+  for (let end = 1; end <= full.length; end++) {
+    const rows = grid(
+      conversation({ turns: [] }, "Question", full.slice(0, end), false, 60, palette(false, 3), english),
+    ).map((row) => row.trim());
+    const state = `${end}: ${JSON.stringify(full.slice(0, end))}\n${rows.join("\n")}`;
+    assert.ok(
+      rows.every((row) => !/[\x60~]/.test(row)),
+      state,
+    );
+    const tops = rows.filter((row) => row.startsWith("╭─"));
+    assert.equal(tops.length, rows.filter((row) => row === "╰─").length, state);
+    assert.ok(
+      tops.every((row) => row === "╭─ sh" || row === "╭─"),
+      state,
+    );
+    if (end > full.indexOf("npm install") + 11) assert.ok(rows.includes("│ npm install"), state);
+  }
+});
+
+test("Code block: a folded answer never draws its fold notice as code", () => {
+  const rest = Array.from({ length: 14 }, (_, i) => `line ${i}`).join("\n");
+  for (const [text, expected] of [
+    [`Intro\n\n${fence}python\n${rest}\n${fence}`, ["Intro", "", "… +15 lines (Ctrl+O to expand)"]],
+    [
+      `${fence}python\nfirst = 1\n  second = 2\n${rest}\n${fence}`,
+      ["╭─ python", "│ first = 1", "│   second = 2", "╰─", "", "… +15 lines (Ctrl+O to expand)"],
+    ],
+    [`> ${fence}sh\n> ls\n> ${rest.replaceAll("\n", "\n> ")}\n> ${fence}`, null],
+  ] as const) {
+    const turn = { query: "Q", at: 1, sources: [], reply: { content: [{ type: "text", text }] } };
+    const chat = { turns: [turn] } as unknown as Chat;
+    const rows = grid(conversation(chat, "", "", false, 80, palette(false, 3), english)).map((row) =>
+      row.trim(),
+    );
+    const notice = rows.findIndex((row) => row.startsWith("… +"));
+    assert.ok(notice > 0, rows.join("\n"));
+    assert.equal(
+      rows.filter((row) => row.includes("╭─")).length,
+      rows.filter((row) => row.includes("╰─")).length,
+    );
+    assert.ok(
+      rows.slice(0, notice).some((row) => row.includes("╰─")) || !rows.some((row) => row.includes("╭─")),
+    );
+    if (expected) assert.deepEqual(rows.slice(notice - expected.length + 1, notice + 1), expected);
+    const open = grid(conversation(chat, "", "", true, 80, palette(false, 3), english)).map((row) =>
+      row.trim(),
+    );
+    assert.ok(open.some((row) => row.endsWith("line 13")));
+  }
+});
+
+// Each hyperlink a row writes: its address and the text it covers. A row never leaves one open.
+function hyperlinks(rows: string[]) {
+  const found: { url: string; text: string }[] = [];
+  for (const row of rows) {
+    const [, ...parts] = row.split("\x1b]8;");
+    let open: { url: string; text: string } | undefined;
+    for (const part of parts) {
+      const end = part.indexOf("\x1b\\");
+      assert.ok(end >= 0, JSON.stringify(row));
+      const url = part.slice(part.indexOf(";") + 1, end);
+      if (open) found.push(open);
+      open = url ? { url, text: stripTerminalSequences(part.slice(end + 2)) } : undefined;
+    }
+    assert.equal(open, undefined, JSON.stringify(row));
+  }
+  return found;
+}
+// Nothing but colors and hyperlinks may reach the terminal.
+function sequences(rows: string[]) {
+  return rows
+    .join("\n")
+    .split("\x1b")
+    .slice(1)
+    .map((part) =>
+      part.startsWith("[")
+        ? part.slice(0, part.indexOf("m") + 1)
+        : part.startsWith("\\")
+          ? ""
+          : part.slice(0, 12),
+    )
+    .filter((part) => part && !/^\[[\d;]*m$/.test(part) && !part.startsWith("]8;"));
+}
+
+test("Links: every wrapped row carries the whole address, and plain terminals print it", () => {
+  const url = "https://example.com/docs/install/every-platform?from=ata&step=1#verify";
+  const label = "the complete installation guide for every platform";
+  const text = `Before you start, read [${label}](${url}) today.`;
+  for (const width of [50, 80, 120]) {
+    const rows = drawn(text, width, { links: true });
+    assert.ok(rows.every((row) => visibleWidth(row) <= width));
+    const links = hyperlinks(rows);
+    assert.ok(links.length > (width === 50 ? 1 : 0), String(width));
+    assert.ok(links.every((link) => link.url === url));
+    assert.equal(links.map((link) => link.text.trim()).join(" "), label);
+    assert.ok(!grid(rows).join("\n").includes("example.com"));
+    assert.deepEqual(sequences(rows), []);
+    const plain = drawn(text, width);
+    assert.ok(plain.every((row) => !row.includes("\x1b]")));
+    assert.ok(
+      grid(plain)
+        .map((row) => row.trim())
+        .join("")
+        .includes(`(${url})`),
+    );
+  }
+  for (const written of ["https://example.com/a?b=c", "<https://example.com/a?b=c>"])
+    assert.deepEqual(hyperlinks(drawn(`See ${written} now`, 80, { links: true })), [
+      { url: "https://example.com/a?b=c", text: "https://example.com/a?b=c" },
+    ]);
+});
+
+test("Links: only web addresses open, and a label naming another host shows where it really goes", () => {
+  for (const href of [
+    "mailto:a@example.com",
+    "file:///etc/hosts",
+    "javascript:alert(1)",
+    "ftp://example.com/x",
+    "./notes/Plan.md",
+    "#top",
+  ]) {
+    const rows = drawn(`See [label](${href}) now.`, 80, { links: true });
+    assert.ok(
+      rows.every((row) => !row.includes("\x1b]")),
+      href,
+    );
+    assert.ok(grid(rows).join("\n").includes(`label (${href})`), href);
+  }
+  for (const [label, href] of [
+    ["https://bank.example/login", "https://evil.example/login"],
+    ["bank.example", "https://evil.example/x"],
+    ["www.bank.example/login", "http://bank.example.evil.example/login"],
+    ["https://bank.example", "https://bank.example@evil.example/"],
+  ] as const) {
+    const rows = drawn(`Sign in at [${label}](${href}) please.`, 120, { links: true });
+    assert.ok(grid(rows).join("\n").includes(`${label} (${href})`), href);
+    // The label opens nothing. The real address is the link.
+    const links = hyperlinks(rows);
+    assert.deepEqual(
+      links.map((link) => link.text),
+      [href],
+    );
+    assert.equal(new URL(links[0]?.url ?? "").hostname, new URL(href).hostname);
+  }
+  for (const [label, href] of [
+    ["bank.example", "https://www.bank.example/x"],
+    ["https://bank.example", "https://bank.example/deep/path"],
+    ["README.md", "https://github.com/o/r/blob/main/README.md"],
+    ["the docs", "https://docs.example/x"],
+    ["v1.2", "https://example.com/releases"],
+  ] as const) {
+    const rows = drawn(`Open [${label}](${href}) now.`, 120, { links: true });
+    assert.deepEqual(hyperlinks(rows), [{ url: href, text: label }]);
+    assert.ok(!grid(rows).join("\n").includes("("), label);
+  }
+  const twice = drawn("First [here](https://one.example/a), then [here](https://two.example/b).", 80, {
+    links: true,
+  });
+  assert.deepEqual(hyperlinks(twice), [
+    { url: "https://one.example/a", text: "here" },
+    { url: "https://two.example/b", text: "here" },
+  ]);
+});
+
+test("Links: a look-alike host is also shown in its plain form", () => {
+  // The first letter of the address is Cyrillic.
+  const rows = drawn("Go to [apple.com](https://\u0430pple.com/id) now.", 100, { links: true });
+  assert.ok(grid(rows).join("\n").includes("apple.com (https://\u0430pple.com/id → xn--pple-43d.com)"));
+  assert.deepEqual(
+    hyperlinks(rows).map((link) => link.url),
+    ["https://xn--pple-43d.com/id"],
+  );
+});
+
+test("Links: control characters and passwords in an address never reach the terminal", () => {
+  const unsafe = /[\p{Cc}\p{Cf}]/u;
+  for (const bad of [
+    "\x1b]8;;https://evil.example\x07",
+    "\x07",
+    "\u009d8;;x\u009c",
+    "\u202e",
+    "\x1b[31m",
+    "\x00",
+  ])
+    for (const text of [
+      `[a](https://example.com/${bad}x)`,
+      `[a](<https://example.com/${bad}x>)`,
+      `https://example.com/${bad}x`,
+      `<https://example.com/${bad}x>`,
+    ])
+      for (const links of [true, false]) {
+        const rows = drawn(text, 80, { links });
+        assert.deepEqual(sequences(rows), [], JSON.stringify(text));
+        assert.ok(
+          grid(rows).every((row) => !unsafe.test(row)),
+          JSON.stringify(text),
+        );
+        for (const { url } of hyperlinks(rows)) {
+          assert.match(url, /^https:\/\/example\.com\/[\x21-\x7e]*$/);
+        }
+      }
+  const secret = "hunter2secret";
+  for (const scheme of ["https", "HTTPS", "http"])
+    for (const address of [`${scheme}://user:${secret}@host.example/x`])
+      for (const text of [`[site](${address})`, address, `<${address}>`, `[${address}](${address})`])
+        for (const links of [true, false]) {
+          const rows = drawn(`Open ${text} now.`, 100, { links });
+          assert.ok(!rows.join("\n").includes(secret), text);
+          assert.ok(!rows.join("\n").includes("user:"), text);
+          for (const { url } of hyperlinks(rows))
+            assert.equal(url, `${scheme.toLowerCase()}://host.example/x`);
+          if (!links || !text.startsWith("[site]"))
+            assert.ok(grid(rows).join("\n").includes("[redacted]@host.example/x"), text);
+        }
+});
+
+test("Links: tables, lists, headings and Korean keep each address whole", () => {
+  const url = "https://example.com/documentation/page";
+  const label = "the long documentation page title";
+  for (const text of [
+    `| Name | Link |\n| --- | --- |\n| Alpha | [${label}](${url}) |`,
+    `- item one\n- see [${label}](${url}) for more`,
+    `## Read [${label}](${url})`,
+    `> quoted [${label}](${url}) text`,
+  ]) {
+    const rows = drawn(text, 50, { links: true });
+    assert.ok(rows.every((row) => visibleWidth(row) <= 50));
+    const links = hyperlinks(rows);
+    assert.ok(links.length > 0 && links.every((link) => link.url === url), text);
+    assert.equal(links.map((link) => link.text.trim()).join(" "), label, text);
+    assert.deepEqual(sequences(rows), []);
+  }
+  const address = "https://ko.wikipedia.org/wiki/한국어";
+  const rows = drawn(`자세한 내용은 [한국어 위키백과의 아주 긴 문서 제목입니다](${address}) 참고.`, 40, {
+    links: true,
+  });
+  const links = hyperlinks(rows);
+  assert.ok(links.length > 1);
+  assert.ok(links.every((link) => link.url === new URL(address).href));
+  assert.equal(
+    links.map((link) => link.text.trim()).join(" "),
+    "한국어 위키백과의 아주 긴 문서 제목입니다",
+  );
+});
+
+const sentence =
+  "이것은 인용한 노트에 대한 답입니다. 다음 문장도 띄어쓰기에서만 줄을 바꿉니다 (괄호 포함), 쉼표 뒤에서도 같습니다 · 가운뎃점 앞에서는 바꾸지 않습니다 [1]. Mixed English words stay whole, too! 끝 . This one breaks at spaces only (also in brackets), after commas too · never before the dot or a citation [1], in 한·일 or A·B / C – D.";
+// A row begins with a word, never with the mark that closes or separates the words before it.
+const leading = /^(?:[.,;:!?)\]}…]|[·/–—-](?:\s|$)|\[\d+\])/;
+function wholeWords(rows: string[], source: string, state: string) {
+  const words = new Set(source.split(/[\s|]+/));
+  for (const row of rows) {
+    const content = row.trim().replace(/^(?:[-│>] )+/, "");
+    assert.doesNotMatch(content, leading, state);
+    for (const word of content.split(/\s+/).filter(Boolean))
+      assert.ok(words.has(word), `${state}: ${word}`);
+  }
+}
+
+test("Wrapping: Korean breaks only at spaces and punctuation never starts a row", () => {
+  for (let width = 30; width <= 120; width += width < 60 ? 1 : 7)
+    for (const body of [
+      sentence,
+      `- ${sentence}`,
+      `> ${sentence}`,
+      `**굵게** ${sentence}`,
+      `1. \x60code\x60 ${sentence}`,
+    ]) {
+      const raw = drawn(body, width);
+      assert.ok(raw.every((row) => visibleWidth(row) <= width));
+      const rows = grid(raw)
+        .slice(4)
+        .map((row) => row.trim().replace(/^1\. /, ""));
+      wholeWords(rows, `굵게 code ${sentence}`, `${width} ${body.slice(0, 6)}`);
+    }
+  // Only a word longer than the row is cut.
+  for (const word of ["가".repeat(70), "x".repeat(140), `${"한글English".repeat(12)}😀`]) {
+    const raw = drawn(`앞 ${word} 뒤`, 50);
+    assert.ok(raw.every((row) => visibleWidth(row) <= 50));
+    assert.equal(grid(raw).slice(4).join("").replace(/\s/g, ""), `앞${word}뒤`);
+  }
+});
+
+test("Wrapping: a table that fits breaks cells at spaces, and one that cannot becomes records", () => {
+  const fits =
+    "| 이름 | 설명 |\n| --- | --- |\n| 첫째 항목 | 띄어쓰기에서만 줄을 바꾸는 긴 설명 문장입니다 그리고 계속 이어집니다. |\n| Second | English words wrap at spaces only, never inside. |";
+  for (const width of [50, 64, 80]) {
+    const raw = drawn(fits, width);
+    assert.ok(raw.every((row) => visibleWidth(row) <= width));
+    const rows = grid(raw).filter((row) => row.includes("│"));
+    assert.ok(rows.length > 3, String(width));
+    wholeWords(
+      rows.flatMap((row) => row.split("│").slice(1, -1)),
+      fits,
+      String(width),
+    );
+  }
+  const wide =
+    "| Name | Language | Description |\n| --- | :-: | --- |\n| Alpha | English | internationalization considerations |\n| 베타 | 한국어 | 띄어쓰기에서만 줄을 **바꿉니다** |";
+  for (const width of [30, 40]) {
+    const raw = drawn(`Before\n\n${wide}\n\nAfter`, width);
+    assert.ok(raw.every((row) => visibleWidth(row) <= width));
+    const rows = grid(raw);
+    const text = rows.join("\n");
+    assert.doesNotMatch(text, /[┌│└|]|---|\*/);
+    assert.match(
+      text,
+      /Name: Alpha\s+Language: English\s+Description:\s+internationalization\s+considerations/,
+    );
+    assert.match(
+      text,
+      /Name: 베타\s+Language: 한국어\s+Description:\s+띄어쓰기에서만\s+줄을\s+바꿉니다/,
+    );
+    wholeWords(
+      rows.slice(4),
+      `Before After Name: Language: Description: ${wide}`.replaceAll("*", ""),
+      String(width),
+    );
+  }
+  assert.match(grid(drawn(wide, 120)).join("\n"), /┌[\s\S]*│ Alpha[\s\S]*└/);
+});
+
+test("Wrapping: /help never starts a row with closing punctuation at any width", () => {
+  for (const t of [english, korean])
+    for (const width of [50, 80, 120]) {
+      const raw = show(help(t), width, palette(false, 3), t);
+      assert.ok(raw.every((row) => visibleWidth(row) <= width));
+      for (const row of grid(raw))
+        assert.doesNotMatch(row.trim().replace(/^- /, ""), leading, `${width}: ${row}`);
+    }
 });

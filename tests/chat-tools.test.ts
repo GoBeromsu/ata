@@ -134,6 +134,30 @@ test("Search paragraphs: ordinary pairs keep one blank line, including ports and
   }
 });
 
+test("Search fragments: a link in brackets and a scheme in capitals stay masked", () => {
+  for (const [left, right] of [
+    ["db (https:", "//user:pa55word99@host.example/x) end."],
+    ["db (http:/", "/user:pa55word99@host.example/x) end."],
+    ["[db](HTTPS:", "//user:pa55word99@host.example/x)"],
+  ] as const) {
+    let raw = "";
+    const speech = chatSpeech((chunk) => {
+      raw += chunk;
+      assert.doesNotMatch(preview(raw), /pa55|word99/);
+    });
+    speech.write(left);
+    speech.tool();
+    speech.write(right);
+    assert.equal(redact(speech.finish()), redact(left + right));
+  }
+  for (const typed of [
+    "db HTTPS://user:pa55",
+    "Https://user.name:pa55word99",
+    "see (HTTP://u:pa55word99",
+  ])
+    assert.doesNotMatch(preview(typed), /pa55|word99/, typed);
+});
+
 test("Search fragments: every URL and Slack split stays masked, even across two searches", () => {
   for (const secret of [
     "https://user.name:pa55word99@host.example/x",

@@ -5313,3 +5313,174 @@ test("A browser that cannot open leaves the manual link and the unanswered quest
   assert.doesNotMatch(cancelled, /login\.fixture\.invalid/);
   await term.close();
 });
+
+const fence = "\x60\x60\x60";
+const counted = (text: string) => Array.from(text).length.toLocaleString("en-US");
+
+test("/copy 2, /copy code and /copy all take the stored text and report its length", async (t) => {
+  const f = await provider(t);
+  const board = await clipboard(f);
+  const term = await launch(t, { root: f.root, env: board.env }, chatArgs, {
+    node: board.node,
+    cols: 50,
+  });
+  await term.see(empty);
+  await term.enter("/copy code");
+  await term.see(/No code block in this conversation/);
+  const long = `    value = "${"wrapped ".repeat(12)}end"`;
+  const answers = [
+    `One\n\n${fence}sh\necho one\n${fence}`,
+    `Two\n\n${fence}python\ndef two():\n${long}\n${fence}\n\nthen\n\n${fence}\n  plain block\n\ttabbed\n${fence}`,
+    `Three ${"word ".repeat(260)}last`,
+  ];
+  for (const [i, answer] of answers.entries()) {
+    f.behavior.answer = answer;
+    await term.enter(`Question ${i + 1}\nsecond line`);
+    // The second answer is longer than twelve lines and folds.
+    await term.see([/echo one/, /\+10 lines/, /word\s+last/][i] ?? empty);
+    await term.see(empty);
+  }
+  const blocks = ["echo one", `def two():\n${long}`, "  plain block\n\ttabbed"];
+  const all = answers.map((answer, i) => `> Question ${i + 1}\n> second line\n\n${answer}`).join("\n\n");
+  for (const [command, shown, copied] of [
+    ["/copy", `Copied the last answer\\. ${counted(answers[2] ?? "")} characters`, answers[2]],
+    ["/copy 2", `Copied answer 2 from the end\\. ${counted(answers[1] ?? "")} characters`, answers[1]],
+    ["/copy 3", `Copied answer 3 from the end\\. ${counted(answers[0] ?? "")} characters`, answers[0]],
+    ["/copy 4", "This conversation has 3 answers", answers[0]],
+    ["/copy code", `Copied the last code block\\. ${counted(blocks[2] ?? "")} characters`, blocks[2]],
+    [
+      "/copy code 2",
+      `Copied code block 2 from the end\\. ${counted(blocks[1] ?? "")} characters`,
+      blocks[1],
+    ],
+    [
+      "/copy code 3",
+      `Copied code block 3 from the end\\. ${counted(blocks[0] ?? "")} characters`,
+      blocks[0],
+    ],
+    ["/copy code 4", "This conversation has 3 code blocks", blocks[0]],
+    ["/copy all", `Copied the conversation\\. ${counted(all)} characters`, all],
+    ["/copy everything", "\\/copy code", all],
+    ["/copy 0", "\\/copy code", all],
+  ] as const) {
+    await term.enter(command);
+    await term.see(new RegExp(`${shown.replaceAll(" ", "\\s+")}[\\s\\S]*Type your message`));
+    assert.equal(await board.read(), copied, command);
+  }
+  assert.match(counted(answers[2] ?? ""), /^1,\d{3}$/);
+  await term.close();
+  assert.equal(f.requests.length, 3);
+  const [saved] = await sessions(f.ws, AbortSignal.timeout(5000));
+  assert.ok(saved);
+  assert.doesNotMatch(await readFile(saved.path, "utf8"), /\/copy/);
+});
+
+test("/copy without a working clipboard keeps the text in a private file and shows where", async (t) => {
+  const f = await provider(t);
+  const { env, node } = await clipboard(f, false);
+  const term = await launch(t, { root: f.root, env }, [...chatArgs, "--lang", "ko"], {
+    node,
+    cols: 120,
+  });
+  const answer = `항구 준비 완료\n\n${fence}sh\nmake harbor\n${fence}`;
+  f.behavior.answer = answer;
+  await term.see(ready);
+  await term.enter("질문");
+  await term.see(done(/make harbor/));
+  const file = join(f.ws.state, "copied", "last.md");
+  for (const [command, text] of [
+    ["/copy", answer],
+    ["/copy code", "make harbor"],
+    ["/copy all", `> 질문\n\n${answer}`],
+  ] as const) {
+    await term.enter(command);
+    const screen = await term.see(
+      done(new RegExp(`복사하지 못했습니다[\\s\\S]*${counted(text)}자를\\s+파일에\\s+저장했습니다`)),
+    );
+    assert.doesNotMatch(screen, /복사했습니다|Clipboard unavailable/);
+    assert.match(screen, /클립보드를\s+사용할\s+수\s+없습니다\.\s+[\d,]+자를/);
+    assert.ok(screen.replace(/\s+/g, "").includes(file), screen);
+    assert.equal(await readFile(file, "utf8"), text);
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    assert.equal((await stat(dirname(file))).mode & 0o777, 0o700);
+  }
+  assert.deepEqual(await readdir(dirname(file)), ["last.md"]);
+  await term.close();
+  assert.equal(f.requests.length, 1);
+});
+
+test("/copy over SSH keeps an answer that is too long for the terminal in the private file", async (t) => {
+  const f = await provider(t);
+  const board = await clipboard(f);
+  f.behavior.answer = "long words ".repeat(7000).trim();
+  const ssh = { ...board.env, SSH_TTY: "/dev/stub" };
+  const term = await launch(t, { root: f.root, env: ssh }, chatArgs, { node: board.node, cols: 120 });
+  await term.see(empty);
+  await term.enter("Question");
+  await term.see(/long words[\s\S]*Type your message/);
+  await term.enter("/copy");
+  const file = join(f.ws.state, "copied", "last.md");
+  const screen = await term.see(/Too long for your terminal[\s\S]*Saved 76,999 characters to/);
+  assert.ok(screen.replace(/\s+/g, "").includes(file), screen);
+  assert.equal(await readFile(file, "utf8"), f.behavior.answer);
+  await term.close();
+});
+
+test("/copy completes its argument with Tab and lists the forms in help", async (t) => {
+  const term = await launch(t, await provider(t), chatArgs);
+  await term.see(empty);
+  term.send("/copy c");
+  await term.see(/Tab complete[\s\S]*│ › \/copy c +│/);
+  term.send("\t");
+  await term.see(/│ › \/copy code +│/);
+  term.send("\x03");
+  await term.see(empty);
+  term.send("/copy a");
+  await term.see(/│ › \/copy a +│/);
+  term.send("\t");
+  await term.see(/│ › \/copy all +│/);
+  term.send("\x03");
+  await term.see(empty);
+  await term.close();
+  for (const t of [(_: string, en: string) => en, (ko: string) => ko]) {
+    const copy = commands(t).find((command) => command.name === "copy");
+    assert.ok(copy?.argumentHint);
+    assert.equal(copy.requiresArguments, false);
+    assert.deepEqual(
+      (await copy.getArgumentCompletions?.(""))?.map((item) => item.value),
+      ["2", "code", "all"],
+    );
+    assert.match(help(t).text ?? "", /\/copy \S*2\S* \| code \| all/);
+  }
+});
+
+test("Source selection: a wrapped code line and a link copy as they were written", async (t) => {
+  const f = await provider(t);
+  const { env, node, read } = await clipboard(f);
+  const linked = { ...env, TERM_PROGRAM: "vscode" };
+  const term = await launch(t, { root: f.root, env: linked }, chatArgs, { node, cols: 50, rows: 28 });
+  const code = `if ready:\n    total = add(${Array.from({ length: 8 }, (_, i) => `value_${i}`).join(", ")})\n    done()`;
+  const link = "Read [the guide](https://example.com/guide?x=1) first. END";
+  f.behavior.answer = `${link}\n\n${fence}python\n${code}\n${fence}`;
+  await term.see(empty);
+  await term.enter("Example");
+  const grid = (await term.see(/done\(\)[\s\S]*Type your message/)).split("\n");
+  assert.ok(term.bytes().includes("\x1b]8;;https://example.com/guide?x=1\x1b\\"));
+  assert.ok(grid.some((row) => row.includes("┆ ")));
+  assert.ok(grid.every((row) => !row.includes("example.com")));
+  const point = (str: string, last = false) => {
+    const y = grid.findIndex((row) => row.includes(str));
+    assert.notEqual(y, -1, str);
+    const row = grid[y] ?? "";
+    return `${visibleWidth(row.slice(0, row.indexOf(str))) + (last ? str.length : 1)};${y + 1}`;
+  };
+  for (const [from, to, source] of [
+    [point("if ready"), point("done()", true), code],
+    [point("Read"), point("END", true), link],
+  ] as const) {
+    term.send(`\x1b[<0;${from}M\x1b[<32;${to}M\x1b[<0;${to}m`);
+    await term.see(new RegExp(`Copied ${source.length} characters|Original source`));
+    assert.equal(await read(), source);
+  }
+  await term.close();
+});

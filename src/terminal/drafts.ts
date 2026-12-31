@@ -37,13 +37,20 @@ export function composerKey(ws: Workspace) {
   return hash(ws.vault ? currentScope(ws).project : process.cwd());
 }
 
-export async function composerFolder(ws: Workspace, child: "composer" | "prompts") {
+export async function composerFolder(ws: Workspace, child: "composer" | "prompts" | "copied") {
   const state = ws.vault
     ? await privateFolder(ws)
     : await subdirectory(await directory(ws.home), "workspaces/chat");
   const path = await subdirectory(state, child);
   if ((await lstat(path)).mode & 0o077) throw new UserError("Expected a private draft directory.");
   return path;
+}
+
+// Where a copy goes when no clipboard takes it: one private file, replaced by the next copy.
+export async function keepCopy(ws: Workspace, text: string) {
+  const file = join(await composerFolder(ws, "copied"), "last.md");
+  await replaceOwned(file, text);
+  return file;
 }
 
 // Writers never reuse a name. An empty exit cannot erase another terminal's work.

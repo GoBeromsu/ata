@@ -7,7 +7,7 @@ import type { Request } from "./senpi.ts";
 export function preview(raw: string) {
   return redact(
     clean(raw)
-      .replace(/(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|https?:\/\/)\S*$/g, "")
+      .replace(/(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|https?:\/\/)\S*$/gi, "")
       .replace(/token\s*[:=]\s*\d[\d., \t]*$/i, "token: ")
       .replace(/-+BEGIN [^-\n]*$/, ""),
   );
@@ -23,7 +23,8 @@ export function paragraphBreak(text: string, delta: string) {
   if (!preview(joined).startsWith(visible)) return "";
   // preview holds even a harmless URL until the next whitespace. A URL
   // with an unfinished user:password@ field must still stay together.
-  if (/^https?:\/?$/iu.test(tail)) return "";
+  // The scheme can follow a bracket or a quote, as in "(https:".
+  if (/https?:\/?$/iu.test(tail)) return "";
   if (/^https?:\/\//iu.test(tail)) {
     const token = tail + delta.split(/\s/u, 1)[0];
     if (redact(token) !== token) return "";

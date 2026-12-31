@@ -13,7 +13,6 @@ import {
   stripTerminalSequences,
   VStack,
   visibleWidth,
-  wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import wordWrap from "wrap-ansi";
 import { accountView, type Destination } from "../account-display.ts";
@@ -74,8 +73,18 @@ import { passage, readNote } from "../vault.ts";
 import { accountMenu } from "./accounts.ts";
 import { type Panel, prompt, signIn } from "./choose.ts";
 import { closestProvider, privateLogin, resolveCommand, startsText } from "./commands.ts";
-import { clipped, cover, ends, hud, margin, palette, spaces, type Translate } from "./design.ts";
-import { type Draft, safe, saveDraft, takeDraft } from "./drafts.ts";
+import {
+  clipped,
+  cover,
+  ends,
+  hud,
+  margin,
+  palette,
+  spaces,
+  type Translate,
+  wrapWords,
+} from "./design.ts";
+import { type Draft, keepCopy, safe, saveDraft, takeDraft } from "./drafts.ts";
 import { ChatScreen, composerInput, draftEnter, edit, pasteGuard, viewportKeys } from "./editor.ts";
 import { finder } from "./find.ts";
 import {
@@ -94,8 +103,10 @@ import { tab } from "./tab.ts";
 import { anchorView } from "./transcript.ts";
 import {
   browserPage,
+  codeBlocks,
   commands,
   conversation,
+  conversationText,
   heldPage,
   help,
   interviewPage,
@@ -758,11 +769,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (managingAccounts && !panel) return wrap([p.quiet(t("계정 확인 중", "Checking accounts"))]);
       if ((panel || notice) && !exitWarning) {
         const text = visibleWidth(notice) > w ? notice.replace("  ·  ", "\n") : notice;
-        const rows = text ? wrapTextWithAnsi(text, w).map((s) => p.ink(s)) : [];
+        const rows = text ? wrapWords(text, w).map((s) => p.ink(s)) : [];
         if (room.expansion) rows.unshift(p.accent(room.expansion));
         if (loginLink) {
           rows.push(
-            ...wrapTextWithAnsi(
+            ...wrapWords(
               p.warm(
                 t(
                   "Ctrl+B 브라우저 열기   Ctrl+Y 링크 복사   Ctrl+U 전체 링크",
@@ -864,7 +875,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
             clipped(t("준비가 끝나면 Enter를 다시 누르세요.", "Press Enter again when ready."), w),
           ),
         );
-      if (reminder && !exitWarning) rows.push(...wrapTextWithAnsi(p.accent(reminder), w));
+      if (reminder && !exitWarning) rows.push(...wrapWords(p.accent(reminder), w));
       if (
         !status &&
         !reminder &&
@@ -876,7 +887,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         !room.chat.id
       )
         rows.push(
-          ...wrapTextWithAnsi(
+          ...wrapWords(
             p.quiet(
               t(
                 "/login 입력 후 Enter로 계정을 연결하세요.",
@@ -920,7 +931,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
                     `${count} · 입력을 비우고 Enter로 순서대로 전송`,
                     `${count}. Clear input, then Enter to continue in order.`,
                   );
-          rows.push(...wrapTextWithAnsi(hint, w).map((line) => p.quiet(line)));
+          rows.push(...wrapWords(hint, w).map((line) => p.quiet(line)));
         }
       }
       const wait = room.countdown;
@@ -930,7 +941,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
           ? t("Enter 대기열 추가", "Enter queues")
           : t("Enter 즉시", "Enter now");
         rows.push(
-          ...wrapTextWithAnsi(
+          ...wrapWords(
             t(
               `${cause} · ${wait.seconds}초 후 재시도 (${wait.attempt}/3) · ${action} · Esc 취소`,
               `${cause}. Trying again in ${wait.seconds}s (${wait.attempt} of 3) · ${action} · Esc cancel`,
@@ -942,7 +953,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       const active = !!room.stop || !!busy;
       if (room.buildingIndex) {
         rows.push(
-          ...wrapTextWithAnsi(
+          ...wrapWords(
             t(
               "이 대화의 첫 검색 때 색인을 만듭니다.",
               "The first search in this chat builds the index.",
@@ -1342,26 +1353,79 @@ export async function terminal(options: Options, signal: AbortSignal) {
       `${name} applies to this session only. ${reason}`,
     );
 
-  function copyAnswer() {
-    const turn = room.chat.turns.at(-1);
-    const text = page?.job ? page.text : turn && replyText(turn.reply);
-    if (!text) {
-      message = t("아직 복사할 답변이 없습니다.", "Nothing to copy yet.");
-      return refresh();
-    }
-    const behind = page && !page.job;
-    void copyText(text).then((result) => {
-      message =
-        result !== true
-          ? result
-          : behind
+  // /copy, /copy 2, /copy code and /copy all take the stored text, never the rows on screen.
+  // Answers and code blocks are counted from the end: 1 is the last one.
+  function copyAnswer(form: string) {
+    const [match, kind, digits] = /^(?:(code|all)\b\s*)?(\d*)$/.exec(form.toLowerCase()) ?? [];
+    const n = digits ? Number(digits) : 1;
+    const result = page?.job ? page.text : undefined;
+    const answers = room.chat.turns.map((turn) => replyText(turn.reply)).filter(Boolean);
+    const pick = <T>(rows: T[]) => rows.at(-n);
+    let text: string | undefined;
+    let done = "";
+    if (match === undefined || n < 1 || (kind === "all" && digits))
+      message = t(
+        "/copy, /copy 2, /copy code, /copy all 중에서 쓰세요.",
+        "Use /copy, /copy 2, /copy code or /copy all.",
+      );
+    else if (kind === "all") {
+      text = conversationText(room.chat);
+      done = t("대화 전체를 복사했습니다.", "Copied the conversation.");
+    } else if (kind === "code") {
+      const blocks = (result ? [result] : answers).flatMap(codeBlocks);
+      text = pick(blocks);
+      done =
+        n === 1
+          ? t("마지막 코드 블록을 복사했습니다.", "Copied the last code block.")
+          : t(`끝에서 ${n}번째 코드 블록을 복사했습니다.`, `Copied code block ${n} from the end.`);
+      if (text === undefined)
+        message = blocks.length
+          ? t(
+              `이 대화의 코드 블록은 ${blocks.length}개입니다.`,
+              `This conversation has ${blocks.length} code ${blocks.length === 1 ? "block" : "blocks"}.`,
+            )
+          : t("이 대화에는 코드 블록이 없습니다.", "No code block in this conversation.");
+    } else {
+      // Without a number, a result on screen (/ask, /compose) is the answer meant.
+      text = digits ? pick(answers) : (result ?? (page?.job ? undefined : answers.at(-1)));
+      done =
+        n > 1
+          ? t(`끝에서 ${n}번째 답변을 복사했습니다.`, `Copied answer ${n} from the end.`)
+          : page && !page.job
             ? t("마지막 대화 답변을 복사했습니다.", "Copied the last chat answer.")
             : t("마지막 답변을 복사했습니다.", "Copied the last answer.");
+      if (text === undefined && digits && answers.length)
+        message = t(
+          `이 대화의 답변은 ${answers.length}개입니다.`,
+          `This conversation has ${answers.length} ${answers.length === 1 ? "answer" : "answers"}.`,
+        );
+    }
+    if (!text) {
+      message ||= t("아직 복사할 답변이 없습니다.", "Nothing to copy yet.");
+      return refresh();
+    }
+    const size = letters(text);
+    void copyText(text, true).then((outcome) => {
+      message = outcome !== true ? outcome : `${done} ${t(`${size}자.`, `${size} characters.`)}`;
       if (!exiting) refresh();
     });
   }
+  const letters = (text: string) => Array.from(text).length.toLocaleString("en-US");
 
-  async function copyText(text: string): Promise<true | string> {
+  // keep: a copy asked for with /copy is never lost. Without a clipboard it goes to a private file.
+  async function copyText(text: string, keep = false): Promise<true | string> {
+    const kept = async (problem: string) => {
+      if (!keep) return problem;
+      try {
+        const file = await keepCopy(scope, text);
+        const size = letters(text);
+        const reason = problem.trim().replace(/(?<![.!?])$/, ".");
+        return `${reason} ${t(`${size}자를 파일에 저장했습니다: ${file}`, `Saved ${size} characters to ${file}`)}`;
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        return problem;
+      }
+    };
     const { env, platform } = process;
     // Here Senpi can only ask the terminal to copy, and no terminal confirms that it did.
     const unconfirmed =
@@ -1373,9 +1437,11 @@ export async function terminal(options: Options, signal: AbortSignal) {
       await copyToClipboard(text);
       // Senpi sends a terminal at most 100,000 base64 characters.
       if (unconfirmed && Buffer.byteLength(text) > 75_000)
-        return t(
-          "너무 길어 터미널로 보내지 못했습니다. 원격 컴퓨터의 클립보드를 확인하세요.",
-          "Too long for your terminal. Check the remote clipboard.",
+        return kept(
+          t(
+            "너무 길어 터미널로 보내지 못했습니다. 원격 컴퓨터의 클립보드를 확인하세요.",
+            "Too long for your terminal. Check the remote clipboard.",
+          ),
         );
       return unconfirmed
         ? t(
@@ -1385,7 +1451,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
         : true;
     } catch (error) {
       const reason = error instanceof Error ? error.message : "";
-      return `${t("복사하지 못했습니다.", "Copy failed.")} ${reason}`;
+      return kept(`${t("복사하지 못했습니다.", "Copy failed.")} ${localized(reason, t)}`);
     }
   }
 
@@ -2290,7 +2356,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       if (question && !scope.config.model) restoreText(room, raw);
       return asideChat(question);
     }
-    if (/^\/copy(?:\s|$)/i.test(value)) return copyAnswer();
+    if (/^\/copy(?:\s|$)/i.test(value)) return copyAnswer(value.slice(5).trim());
     if (/^\/find(?:\s|$)/i.test(value)) {
       home();
       search = finder(value.slice(5).trim(), scroll, t);

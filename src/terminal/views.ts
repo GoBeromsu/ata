@@ -1,9 +1,12 @@
+import { highlightCode, initTheme } from "@code-yeongyu/senpi";
 import {
   copyLineSources,
   deferLineSources,
   Markdown,
   type SelectList,
   type SlashCommand,
+  sliceByColumn,
+  stripTerminalSequences,
   visibleWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
@@ -14,6 +17,7 @@ import type { Receipt, Source } from "../capture.ts";
 import { activePending, type Chat, needsRecovery } from "../chat.ts";
 import { sourceNumbers } from "../chat-references.ts";
 import type { Difference, DraftDetail, draftList, Failure, openSearch } from "../commands.ts";
+import { replyText } from "../context.ts";
 import { koreanError } from "../error-language.ts";
 import type { ChangePreview, HistoryEntry } from "../history.ts";
 import { interview } from "../profile.ts";
@@ -34,8 +38,10 @@ import {
   resultLines,
   spaces,
   type Translate,
+  unbreakable,
+  wrapWords,
 } from "./design.ts";
-import { plainSources, sourceBlock, transformedSources } from "./selection.ts";
+import { answerSources, type Edit, type Frame, plainSources, sourceBlock } from "./selection.ts";
 import { hardBreaks, layouts, ranges } from "./transcript.ts";
 
 export type Block = { label: string; lines: string[]; mark?: "-" | "+" };
@@ -96,7 +102,7 @@ export function commands(t: Translate): SlashCommand[] {
     ["versions", "", "ata가 바꾼 이력", "Changes ata made"],
     ["restore", "number or ID", "노트 변경 되돌리기 미리보기", "Preview undoing a note change"],
     ["audit", "", "ata 밖에서 바뀐 노트 점검", "Check edits made outside ata"],
-    ["copy", "", "마지막 답변 복사", "Copy the last answer"],
+    ["copy", "[2 | code | all]", "답변, 코드, 대화 복사", "Copy an answer, code or the chat"],
     ["find", "words", "대화에서 찾기", "Find in this chat"],
     ["compact", "", "이전 대화 요약", "Summarize earlier turns"],
     ["summary", "", "모델용 요약 보기", "Open the model summary"],
@@ -131,11 +137,34 @@ export function commands(t: Translate): SlashCommand[] {
     id: "ID",
     folder: "폴더",
   };
+  // What Tab offers after a command.
+  const choices: Record<string, [value: string, ko: string, en: string][]> = {
+    copy: [
+      ["2", "끝에서 두 번째 답변", "The answer before the last"],
+      [
+        "code",
+        "마지막 코드 블록 · code 2 는 그 앞 블록",
+        "The last code block · code 2 is the one before",
+      ],
+      ["all", "대화 전체", "The whole conversation"],
+    ],
+  };
   return catalog.map(([name, hint, ko, en]) => ({
     name,
     description: t(ko, en),
     argumentHint: hint ? t(hints[hint] ?? hint, hint) : undefined,
-    requiresArguments: !!hint,
+    // A hint in brackets is optional.
+    requiresArguments: !!hint && !hint.startsWith("["),
+    getArgumentCompletions: choices[name]
+      ? (prefix: string) =>
+          (choices[name] ?? [])
+            .filter(([value]) => value.startsWith(prefix.trim().toLowerCase()))
+            .map(([value, korean, english]) => ({
+              value,
+              label: value,
+              description: t(korean, english),
+            }))
+      : undefined,
   }));
 }
 
@@ -273,6 +302,10 @@ function sections(t: Translate) {
     t(
       "빈 입력란에서 Ctrl+F 또는 /find 로 대화 검색, Enter 이전, ↑ 다음, Esc 맨 아래. Ctrl+O로 긴 글을 펼칩니다. 일반 대화는 인용 없이도 이어집니다. 필요할 때만 노트를 검색합니다. 출처를 확인하려면 /ask를 쓰세요.",
       "Ctrl+F on empty input or /find searches this chat. Enter older, ↑ newer, Esc bottom. Ctrl+O expands long messages. Chat needs no citations. Notes are searched only when needed. Use /ask for checked sources.",
+    ),
+    t(
+      "/copy 는 마지막 답변, /copy 2 는 그 앞 답변, /copy code 는 마지막 코드 블록(code 2 는 그 앞), /copy all 은 대화 전체를 원문대로 복사하고 글자 수를 알려 줍니다. 클립보드를 쓸 수 없으면 비공개 파일에 저장하고 경로를 보여 줍니다. 링크는 터미널이 지원하면 전체 주소로 열리며, 이름이 다른 사이트를 가리키면 실제 주소를 함께 보여 줍니다.",
+      "/copy takes the last answer, /copy 2 the one before, /copy code the last code block (code 2 the one before) and /copy all the conversation, as written, and reports the number of characters. Without a clipboard the text goes to a private file whose path is shown. Links open with their full address where the terminal supports it. A label that names another site is followed by the real address.",
     ),
     t(
       "답변 중 Enter로 최대 20개까지 대기합니다. ↑로 마지막 메시지 수정, Alt+↑↓로 선택, Enter 수정, Del 삭제, Ctrl+↑↓ 순서 변경, Ctrl+N 다음 메시지 바로 전송. Ctrl+Shift+↑/↓로 질문 사이를 이동합니다.",
@@ -414,20 +447,300 @@ export function browserPage(result: AsideResult, t: Translate): Page {
   return { title: "Aside", text: result.text, details: `/aside exec --session ${result.id} <prompt>` };
 }
 
-function bodyLines(body: string, w: number, p: Colors) {
+// Every fenced block of a Markdown text: its lines as written and where they are.
+function fences(text: string) {
+  const blocks: { from: number; to: number; lines: string[]; open?: boolean }[] = [];
+  let open: { closes: RegExp; strip: RegExp; from: number; lines: string[] } | undefined;
+  const lines = text.split("\n");
+  for (const [i, line] of lines.entries()) {
+    if (open) {
+      const body = line.replace(open.strip, "");
+      if (!open.closes.test(body)) open.lines.push(body);
+      else {
+        blocks.push({ from: open.from, to: i + 1, lines: open.lines });
+        open = undefined;
+      }
+      continue;
+    }
+    const start = /^((?:[ \t]*>)*)([ \t]*)(\x60{3,}|~{3,})(.*)$/.exec(line);
+    const [, quotes = "", indent = "", mark = "", info = ""] = start ?? [];
+    if (!start || (mark.startsWith("\x60") && info.includes("\x60"))) continue;
+    const depth = quotes.split(">").length - 1;
+    const strip = new RegExp(`^(?:[ \\t]*> ?){${depth}}[ \\t]{0,${indent.length}}`);
+    const closes = new RegExp(`^ {0,3}${mark[0]}{${mark.length},}[ \\t]*$`);
+    open = { closes, strip, from: i, lines: [] };
+  }
+  if (open) blocks.push({ from: open.from, to: lines.length, lines: open.lines, open: true });
+  return blocks;
+}
+// What /copy code offers: the text between the fences, byte for byte.
+export const codeBlocks = (text: string) => fences(text).map((block) => block.lines.join("\n"));
+
+// pi-tui shrinks a table that is too wide until words are cut. Such a table is
+// written as one record per row, which reads at any width.
+function* records(text: string, width: number, links: boolean) {
+  if (!text.includes("|")) return;
+  const rule = /^ {0,3}\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+  const cells = (row: string) =>
+    row
+      .trim()
+      .replace(/^\|/, "")
+      .replace(/(?<!\\)\|$/, "")
+      .split(/(?<!\\)\|/)
+      .map((cell) => cell.trim().replaceAll("\\|", "|"));
+  // The widest word pi-tui will draw for a cell, as it counts it.
+  const word = (cell: string) =>
+    Math.min(
+      30,
+      Math.max(
+        0,
+        ...cell
+          .replace(/!?\[([^\]]*)\]\(([^)\s]*)[^)]*\)/g, links ? "$1" : "$1 ($2)")
+          .replace(/\*\*|__|~~|[*\x60]/g, "")
+          .split(/\s+/)
+          .map((part) => visibleWidth(part)),
+      ),
+    );
+  const lines = text.split("\n");
+  const starts = [0];
+  for (const line of lines) starts.push((starts.at(-1) ?? 0) + line.length + 1);
+  const fenced = fences(text);
+  for (let i = 0; i < lines.length - 1; i++) {
+    const block = fenced.find((row) => i >= row.from && i < row.to);
+    if (block) {
+      i = block.to - 1;
+      continue;
+    }
+    const head = lines[i] ?? "";
+    if (!head.includes("|") || !rule.test(lines[i + 1] ?? "")) continue;
+    const names = cells(head);
+    if (names.length !== cells(lines[i + 1] ?? "").length) continue;
+    let end = i + 2;
+    while (end < lines.length && lines[end]?.trim() && lines[end]?.includes("|")) end++;
+    const rows = lines.slice(i + 2, end).map(cells);
+    const indent = /^ */.exec(head)?.[0] ?? "";
+    const room = width - indent.length - 3 * names.length - 1;
+    const widest = names.map((name, n) =>
+      Math.max(word(name), ...rows.map((row) => word(row[n] ?? ""))),
+    );
+    if (room >= names.length && widest.reduce((a, b) => a + Math.max(1, b), 0) <= room) continue;
+    yield {
+      start: starts[i] ?? 0,
+      end: (starts[end - 1] ?? 0) + (lines[end - 1]?.length ?? 0),
+      text: rows
+        .map((row) =>
+          names
+            .map((name, n) => {
+              const label = !name || /[*_\x60[]/.test(name) ? name : `**${name}**`;
+              return `${indent}${label ? `${label}: ` : ""}${row[n] || "—"}`;
+            })
+            .join("  \n"),
+        )
+        .join("\n\n"),
+    };
+    i = end - 1;
+  }
+}
+
+// The text pi-tui draws, and how its positions relate to the source.
+function prepare(source: string, width: number, links: boolean) {
+  const edits: Edit[] = [];
+  let text = "";
   // CommonMark needs a boundary between bold punctuation and a Korean suffix.
+  const seam = /\*\*[^*\n]*[\p{P}\p{S}]\*\*(?=[가-힣])/gu;
+  function keep(from: number, to: number) {
+    const part = source.slice(from, to);
+    let last = 0;
+    for (const found of part.matchAll(seam)) {
+      const end = found.index + found[0].length;
+      text += `${part.slice(last, end)}\ufeff`;
+      edits.push({ at: text.length - 1, length: 1, start: from + end, end: from + end });
+      last = end;
+    }
+    text += part.slice(last);
+  }
+  let cursor = 0;
+  for (const table of records(source, width, links)) {
+    keep(cursor, table.start);
+    const written = table.text.replace(seam, "$&\ufeff");
+    edits.push({ at: text.length, length: written.length, start: table.start, end: table.end });
+    text += written;
+    cursor = table.end;
+  }
+  keep(cursor, source.length);
+  return { ...unbreakable(text), edits };
+}
+
+// What ata writes into a row besides colors. A held link waits for its
+// address, which pi-tui hands over only after the link text. A note carries
+// that address and never reaches the terminal.
+const OPEN = "\x1b]8;;";
+const END = "\x1b\\";
+const HELD = `${OPEN}ata:`;
+const NOTE = "\x1b]7717;";
+const BEL = "\x07";
+const FIRST = "│ ";
+const CONTINUED = "┆ ";
+
+// The address a terminal may open: http or https, never with a user part.
+function web(address: string) {
+  if (!/^https?:\/\//i.test(address) || !URL.canParse(address)) return;
+  const url = new URL(address);
+  url.username = "";
+  url.password = "";
+  return url;
+}
+const site = (url: URL) => url.hostname.replace(/^www\./, "");
+// The host a label claims to lead to, when the label is an address or a bare domain.
+function claimed(label: string) {
+  const text = label.trim();
+  const address = /^https?:\/\//i.test(text)
+    ? text
+    : /^[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.\p{L}{2,}(?:[:/?#]\S*)?$/u.test(text)
+      ? `https://${text}`
+      : "";
+  return URL.canParse(address) ? site(new URL(address)) : undefined;
+}
+
+// Senpi colors code with its own dark or light theme, and washes a language
+// it does not know in one color. Such text stays plain.
+let themed: boolean | undefined;
+function colored(code: string, lang: string | undefined, p: Colors) {
+  const plain = code.split("\n").map((line) => p.ink(line));
+  if (!lang || p.paint.level < 2) return plain;
+  if (themed !== p.light) {
+    initTheme(p.light ? "light" : "dark");
+    themed = p.light;
+  }
+  const lines = highlightCode(code, lang);
+  const wash = highlightCode(code);
+  return lines.every((line, i) => line === wash[i]) ? plain : lines.map((line) => p.ink(line));
+}
+
+// Links are resolved once every row is known: the address of a held link
+// follows its text, possibly on a later row.
+function linked(rows: string[]) {
+  if (!rows.some((row) => row.includes(HELD))) return rows;
+  type Slot = { label: string; url?: string };
+  const waiting = new Map<string, Slot[]>();
+  const parts = rows.map((row) => {
+    const pieces: (string | Slot)[] = [];
+    let rest = row;
+    for (;;) {
+      const held = rest.indexOf(HELD);
+      const note = rest.indexOf(NOTE);
+      if (note >= 0 && (held < 0 || note < held)) {
+        const end = rest.indexOf(BEL, note);
+        const [label = "", url = ""] = rest
+          .slice(note + NOTE.length, end)
+          .split(";")
+          .map(decodeURIComponent);
+        for (const slot of waiting.get(label) ?? []) slot.url = url;
+        waiting.delete(label);
+        pieces.push(rest.slice(0, note));
+        rest = rest.slice(end + 1);
+      } else if (held >= 0) {
+        const end = rest.indexOf(END, held);
+        const slot = { label: decodeURIComponent(rest.slice(held + HELD.length, end)) };
+        waiting.set(slot.label, [...(waiting.get(slot.label) ?? []), slot]);
+        pieces.push(rest.slice(0, held), slot);
+        rest = rest.slice(end + END.length);
+      } else break;
+    }
+    pieces.push(rest);
+    return pieces;
+  });
+  return parts.map((pieces) => {
+    let row = "";
+    let dropped = false;
+    for (const piece of pieces) {
+      if (typeof piece === "string") {
+        row += dropped ? piece.replace(OPEN + END, "") : piece;
+        dropped = false;
+        continue;
+      }
+      // Without a note the label is the address itself.
+      const url = piece.url ?? web(piece.label)?.href;
+      if (url) row += OPEN + url + END;
+      dropped = !url;
+    }
+    return row;
+  });
+}
+
+type Wrapped = Map<string, { line: string; lead: number; texts: string[] }>;
+function bodyLines(body: string, w: number, p: Colors) {
   const source = redact(body);
-  const text = new Markdown(
-    source.replace(/(\*\*[^*\n]*[\p{P}\p{S}]\*\*)(?=[가-힣])/gu, "$1\ufeff"),
+  const { text, restore, edits } = prepare(source, w, p.links);
+  const wrapped: Wrapped = new Map();
+  // A code line wider than the frame continues under its own indentation.
+  function hang(line: string) {
+    const room = Math.max(4, w - FIRST.length);
+    if (visibleWidth(line) <= room) return line;
+    const plain = stripTerminalSequences(line);
+    const indent = visibleWidth(/^ */.exec(plain)?.[0] ?? "");
+    const lead = Math.min(indent, Math.floor(room / 2));
+    // pi-tui keeps a space that carries a color at the start of a continued row.
+    const rows = wrapTextWithAnsi(
+      sliceByColumn(line, indent, visibleWidth(line) - indent),
+      room - lead,
+    ).map((row, i) => {
+      const text = stripTerminalSequences(row);
+      const blank = i ? text.length - text.trimStart().length : 0;
+      return blank ? sliceByColumn(row, blank, visibleWidth(row) - blank) : row;
+    });
+    const texts = rows.map((row) => stripTerminalSequences(row));
+    const shown = rows.map((row, i) => `${i ? CONTINUED : ""}${spaces(lead)}${row}`);
+    wrapped.set(shown.map((row) => stripTerminalSequences(row)).join("\n"), {
+      line: plain,
+      lead,
+      texts,
+    });
+    return shown.join("\n");
+  }
+  let label = "";
+  let framed = false;
+  const raw = new Markdown(
+    text,
     0,
     0,
     {
       heading: p.sail.bold,
-      link: p.ink.underline,
-      linkUrl: p.quiet,
+      link(shown) {
+        label = restore(stripTerminalSequences(shown));
+        const styled = p.ink.underline(shown);
+        return p.links ? HELD + encodeURIComponent(label) + END + styled + OPEN + END : styled;
+      },
+      // pi-tui passes " (address)" when the label is not the address itself.
+      linkUrl(suffix) {
+        if (!p.links) return p.quiet(suffix);
+        const written = suffix.slice(2, -1);
+        const url = web(restore(written));
+        const host = claimed(label);
+        const honest =
+          url && !(host && host !== site(url) && !url.pathname.endsWith(`/${label.trim()}`));
+        const note = `${NOTE}${encodeURIComponent(label)};${honest ? encodeURIComponent(url.href) : ""}${BEL}`;
+        if (honest) return note;
+        if (!url) return note + p.quiet(suffix);
+        // The label names another host: the label opens nothing and the real address is shown.
+        const at = /^[a-z]+:\/\/(?:[^/?#@]*@)?/i.exec(written)?.[0].length ?? 0;
+        const name = /^[^/:?#]*/.exec(written.slice(at))?.[0] ?? "";
+        const address =
+          p.quiet(written.slice(0, at)) + p.warm.bold(name) + p.quiet(written.slice(at + name.length));
+        const real = url.hostname === restore(name).toLowerCase() ? "" : p.warm(` → ${url.hostname}`);
+        return `${note}${p.quiet(" (")}${OPEN}${url.href}${END}${address}${OPEN}${END}${real}${p.quiet(")")}`;
+      },
       code: p.warm,
       codeBlock: p.ink,
-      codeBlockBorder: p.line,
+      // Called with the opening fence and then with the closing one.
+      codeBlockBorder(fence) {
+        framed = !framed;
+        const language = fence.slice(3).trim().split(/\s+/)[0];
+        return framed ? `╭─${language ? ` ${clipped(language, w - 3)}` : ""}` : "╰─";
+      },
+      // Plain text: pi-tui matches a code row to its source line by this length.
+      codeBlockIndent: FIRST,
+      highlightCode: (code, lang) => colored(code, lang?.trim().split(/\s+/)[0], p).map(hang),
       quote: p.quiet,
       quoteBorder: p.line,
       hr: p.line,
@@ -438,26 +751,29 @@ function bodyLines(body: string, w: number, p: Colors) {
       underline: p.paint.underline,
     },
     { color: p.ink },
-    {
-      transform(value, width) {
-        if (!/[가-힣]/.test(value) || /[\x60~|]/.test(value)) return value;
-        return value
-          .split("\n")
-          .map((line) =>
-            /^[가-힣a-z0-9]/i.test(line) && !/[*_<>\\]|\]\(/.test(line)
-              ? wrap(line.replace(/ (?=\[\d+\])/g, "\u00a0"), Math.max(1, width), {
-                  hard: true,
-                }).replace(/\u00a0(?=\[\d+\])/g, " ")
-              : line,
-          )
-          .join("\n");
-      },
-    },
-  );
+  ).render(w);
 
-  const raw = text.render(w);
-  const lines = raw.map((line) => line.replaceAll("\ufeff", ""));
-  transformedSources(source, raw, lines);
+  const lines = linked(raw.map((row) => restore(row.replaceAll("\ufeff", ""))));
+  // Color each frame ata drew: a top row, code rows and a bottom row in one column.
+  const frames: Frame[] = [];
+  for (let top = 0; top < lines.length; top++) {
+    const indent = /^( *)╭─/.exec(stripTerminalSequences(lines[top] ?? ""))?.[1]?.length;
+    if (indent === undefined) continue;
+    const inner = (row: number) => stripTerminalSequences(lines[row] ?? "").slice(indent);
+    let bottom = top + 1;
+    while (inner(bottom).startsWith(FIRST) || inner(bottom).startsWith(CONTINUED)) bottom++;
+    if (!inner(bottom).startsWith("╰─")) continue;
+    for (let row = top; row <= bottom; row++) {
+      const mark = inner(row).slice(0, row === top || row === bottom ? 2 : 1);
+      const rest = (lines[row] ?? "").slice((lines[row] ?? "").indexOf(mark) + mark.length);
+      // The mark of a continued line is brighter than the frame, so a wrap is not read as a new line.
+      const tone = mark === CONTINUED[0] ? p.quiet : p.mist;
+      lines[row] = spaces(indent) + p.well(tone(mark) + (row === top ? p.quiet(rest) : rest));
+    }
+    frames.push({ top, bottom, indent });
+    top = bottom;
+  }
+  answerSources(raw, lines, { source, edits, frames, wrapped });
   return lines;
 }
 // A fixed mark leads every row of literal text, so the text cannot pose as a label.
@@ -471,16 +787,15 @@ function literal(text: string, width: number) {
 
 export function show(page: Page, width: number, p: Colors, t: Translate) {
   return inset(width, (w) => {
-    const rows = ["", "", ...wrapTextWithAnsi(redact(page.title), w).map((line) => p.ink.bold(line))];
-    if (page.caption)
-      rows.push(...wrapTextWithAnsi(redact(page.caption), w).map((line) => p.quiet(line)));
+    const rows = ["", "", ...wrapWords(redact(page.title), w).map((line) => p.ink.bold(line))];
+    if (page.caption) rows.push(...wrapWords(redact(page.caption), w).map((line) => p.quiet(line)));
     if (page.warning)
       for (const line of wrap(redact(page.warning), Math.max(1, w), { hard: true }).split("\n"))
         rows.push(p.warm(line));
     rows.push("");
     if (page.text) rows.push(...bodyLines(page.text, w, p), "");
     for (const block of page.blocks ?? []) {
-      rows.push(...wrapTextWithAnsi(redact(block.label), w).map((line) => p.sail.bold(line)));
+      rows.push(...wrapWords(redact(block.label), w).map((line) => p.sail.bold(line)));
       const mark = block.mark ? p.accent(`${block.mark} `) : p.line("│ ");
       const tone = block.mark === "-" ? p.quiet : p.ink;
       const lines = block.lines.flatMap((line) => literal(line, w - 2));
@@ -499,7 +814,7 @@ export function show(page: Page, width: number, p: Colors, t: Translate) {
       for (const [n, line] of literal(row.label, w - 5).entries())
         rows.push((n ? "     " : lead) + p.ink(line));
       if (row.detail)
-        for (const line of wrapTextWithAnsi(redact(row.detail), Math.max(1, w - 5)))
+        for (const line of wrapWords(redact(row.detail), Math.max(1, w - 5)))
           rows.push(`     ${p.quiet(line)}`);
       rows.push("");
     }
@@ -528,13 +843,18 @@ export function show(page: Page, width: number, p: Colors, t: Translate) {
           : undefined,
       ];
       for (const value of evidence)
-        if (value) rows.push(...wrapTextWithAnsi(redact(value), w).map((line) => p.quiet(line)));
+        if (value) rows.push(...wrapWords(redact(value), w).map((line) => p.quiet(line)));
     }
     for (const note of page.notes ?? [])
-      rows.push(...wrapTextWithAnsi(redact(note), w).map((line) => p.quiet(line)));
+      rows.push(...wrapWords(redact(note), w).map((line) => p.quiet(line)));
     return rows;
   });
 }
+
+// While an answer arrives, a fence line that is still being written would
+// show as backticks and then as half a label. It appears once its line is complete.
+const settled = (live: string) =>
+  live.replace(/(^|\n) {0,3}(?:\x60{1,2}|~{1,2}|(?:\x60{3,}|~{3,})[^\n]*)$/, "$1");
 
 const frames = new WeakMap<
   Chat,
@@ -563,6 +883,24 @@ const rendered = new WeakMap<
     notice?: string;
   }
 >();
+
+// Answered and unanswered questions in the order they were asked.
+function inOrder(chat: Chat, pending = activePending(chat)) {
+  return [...chat.turns, ...pending].sort(
+    (a, b) =>
+      ("position" in a ? (a.position ?? a.at) : a.at) - ("position" in b ? (b.position ?? b.at) : b.at),
+  );
+}
+// The conversation as text for /copy all: each question quoted, each answer as it was written.
+export function conversationText(chat: Chat) {
+  return inOrder(chat)
+    .map((turn) => {
+      const question = redact(turn.query).replace(/^/gm, "> ").replace(/ +$/gm, "");
+      const answer = "reply" in turn ? replyText(turn.reply) : turn.fragment;
+      return answer ? `${question}\n\n${answer}` : question;
+    })
+    .join("\n\n");
+}
 
 export function conversation(
   chat: Chat,
@@ -609,14 +947,18 @@ export function conversation(
   function finish() {
     for (; ready < rows.length; ready++) rows[ready] = pad(rows[ready] ?? "");
   }
-  function fold(text: string) {
+  function fold(text: string, markdown = false) {
     if (expanded) return text;
     const lines = text.split("\n");
     const n = lines.length - 3;
     if (activeTurn && lines.length > 12) folded.add(activeTurn);
-    return lines.length <= 12
-      ? text
-      : `${lines.slice(0, 3).join("\n")}\n${t(`… +${n}줄 (Ctrl+O 펼치기)`, `… +${n} lines (Ctrl+O to expand)`)}`;
+    if (lines.length <= 12) return text;
+    const kept = lines.slice(0, 3);
+    // A code block left open by the cut would draw the notice as code.
+    const cut = markdown ? fences(kept.join("\n")).find((block) => block.open) : undefined;
+    if (cut?.lines.length) kept.push((kept[cut.from] ?? "").replace(/(\x60{3,}|~{3,}).*$/, "$1"));
+    else if (cut) kept.length = cut.from;
+    return `${kept.join("\n")}\n${t(`… +${n}줄 (Ctrl+O 펼치기)`, `… +${n} lines (Ctrl+O to expand)`)}`;
   }
   function user(question: string) {
     const lines: string[] = [];
@@ -643,10 +985,7 @@ export function conversation(
     rows.push("");
   }
   const pending = activePending(chat);
-  const ordered = [...chat.turns, ...pending].sort(
-    (a, b) =>
-      ("position" in a ? (a.position ?? a.at) : a.at) - ("position" in b ? (b.position ?? b.at) : b.at),
-  );
+  const ordered = inOrder(chat, pending);
   const summary = chat.summary;
   const remembered = summary
     ? ordered.filter((turn) => "reply" in turn || (turn.stopped && turn.cancelled && turn.origin))
@@ -673,7 +1012,7 @@ export function conversation(
             `Turns ${n} are now summarized for the model. You can still read them above.`,
           );
     rows.push(
-      ...wrapTextWithAnsi(notice, w).map((line) => p.accent(line)),
+      ...wrapWords(notice, w).map((line) => p.accent(line)),
       p.quiet(t("/summary 요약 보기", "/summary to open")),
       "",
     );
@@ -719,7 +1058,7 @@ export function conversation(
     const begin = rows.length;
     user(turn.query);
     if (!("reply" in turn)) {
-      if (turn.fragment) answer(turn.fragment);
+      if (turn.fragment) answer(turn.id === activeId ? settled(turn.fragment) : turn.fragment);
       for (const row of boundaries) breaks.add(row);
       if (turn.id === activeId) continue;
       const hint = turn.cancelled
@@ -737,19 +1076,19 @@ export function conversation(
                   `Interrupted${turn.cause ? `: ${reason(turn.cause, t)}` : ""}. /resume to try again.`,
                 )
               : t("응답 없음 · /resume 으로 재시도", "No reply · /resume to try again");
-      for (const line of wrapTextWithAnsi(hint, w - 3)) rows.push(`   ${p.quiet(line)}`);
+      for (const line of wrapWords(hint, w - 3)) rows.push(`   ${p.quiet(line)}`);
       rows.push("");
       if (turn === boundary) divider();
       continue;
     }
-    const body = turn.reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
-    answer(fold(body));
+    const body = replyText(turn.reply);
+    answer(fold(body, true));
     const cited = sourceNumbers(body, turn.sourceStarts);
     for (const [i, ref] of turn.sources.entries()) {
       if (!cited.has(i + 1)) continue;
       rows.push(`   ${p.accent(`[${i + 1}]`)} ${p.quiet(clipped(redact(ref.title), w - 10))}`);
       if (expanded)
-        for (const line of wrapTextWithAnsi(redact(citation({ ...ref, text: "" })), w - 6))
+        for (const line of wrapWords(redact(citation({ ...ref, text: "" })), w - 6))
           rows.push(`      ${p.mist(line)}`);
     }
     if (turn.searchIssue) {
@@ -760,13 +1099,13 @@ export function conversation(
         storage: t("저장 공간이 부족해 검색하지 못했습니다.", "Search failed: disk full."),
         index: t("노트 색인을 만들지 못했습니다.", "Could not build the note index."),
       }[turn.searchIssue];
-      rows.push(...wrapTextWithAnsi(reason, w - 3).map((line) => `   ${p.warm(line)}`));
+      rows.push(...wrapWords(reason, w - 3).map((line) => `   ${p.warm(line)}`));
     } else if (turn.partial)
       rows.push(
         `   ${p.warm(t("일부 노트만 검색했습니다.", "Search covered only part of this folder."))}`,
       );
     const o = turn.omissions;
-    if (notice) rows.push(...wrapTextWithAnsi(notice, w).map((line) => p.warm(line)), "");
+    if (notice) rows.push(...wrapWords(notice, w).map((line) => p.warm(line)), "");
     if (o && (o.failed || o.invalid || (notice && o.compressed.length))) {
       const notice = o.failure
         ? failureText(o.failure, t)
@@ -778,13 +1117,13 @@ export function conversation(
           : o.invalid
             ? t("이전 요약은 더 이상 사용하지 않습니다.", "The previous summary is no longer in use.")
             : "";
-      if (notice) rows.push(...wrapTextWithAnsi(notice, w).map((line) => p.warm(line)), "");
+      if (notice) rows.push(...wrapWords(notice, w).map((line) => p.warm(line)), "");
       for (const id of o.compressed) {
         const index = chat.turns.findIndex((row) => row.turnId === id);
         const n = chat.turns[index]?.query.split("\n").length ?? 0;
         if (n > 12)
           rows.push(
-            ...wrapTextWithAnsi(
+            ...wrapWords(
               t(
                 `${index + 1}번째 대화의 ${n}줄은 모델에 발췌만 보냅니다.`,
                 `Your ${n}-line paste from turn ${index + 1} is now an excerpt for the model.`,
@@ -800,7 +1139,7 @@ export function conversation(
         `문맥 · 압축 ${o.compressed.length} · 생략 ${o.omitted} · 권한 제외 ${o.restricted}`,
         `Context · compressed ${o.compressed.length} · omitted ${o.omitted} · restricted ${o.restricted}`,
       );
-      for (const line of wrapTextWithAnsi(label, w - 3)) rows.push(`   ${p.warm(line)}`);
+      for (const line of wrapWords(label, w - 3)) rows.push(`   ${p.warm(line)}`);
     }
     if (expanded && turn.usage) {
       const usage = turn.usage;
@@ -811,7 +1150,7 @@ export function conversation(
           `요청 모델 ${turn.reply.model} · 응답 모델 미확인`,
           `Requested ${turn.reply.model} · served model unverified`,
         );
-      for (const line of wrapTextWithAnsi(
+      for (const line of wrapWords(
         `${redact(label)}   ${formatUsage(usage, t)}   ${t(`모델 ${usage.calls}회 · 도구 ${usage.tools}회`, `${usage.calls} ${usage.calls === 1 ? "call" : "calls"} · ${usage.tools} ${usage.tools === 1 ? "tool" : "tools"}`)}`,
         w - 3,
       ))
@@ -837,7 +1176,7 @@ export function conversation(
   const restricted = (chat.restricted ?? 0) + (chat.backgroundRestricted ?? 0);
   if (restricted)
     rows.push(
-      ...wrapTextWithAnsi(
+      ...wrapWords(
         t(
           `접근 권한으로 대화 ${restricted}개를 제외했지만 이후 답변에는 그 내용이 남아 있을 수 있습니다.`,
           `Restricted turns: ${restricted}. Later answers may still mention them.`,
@@ -847,7 +1186,7 @@ export function conversation(
     );
   if (!activeId && (draft || (!pending.length && chat.pending))) {
     user(draft || chat.pending || "");
-    if (live) answer(live);
+    if (live) answer(settled(live));
     else if (!draft)
       rows.push(`   ${p.quiet(t("미완료   /resume 으로 재시도", "No reply   /resume to retry"))}`, "");
   }

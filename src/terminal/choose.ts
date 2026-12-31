@@ -5,11 +5,10 @@ import {
   matchesKey,
   SelectList,
   type SelectListTheme,
-  wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { clean, redact, UserError } from "../safety.ts";
 import type { Interaction } from "../senpi.ts";
-import { type Colors, clipped, type Translate } from "./design.ts";
+import { type Colors, clipped, type Translate, wrapWords } from "./design.ts";
 import { loginEvents } from "./library.ts";
 
 type Choice = { value: string; label: string; description?: string; body?: string };
@@ -128,7 +127,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
           : "";
         shown = list?.getSelectedItem()?.value;
         return [
-          ...wrapTextWithAnsi(p.ink.bold(redact(title)), w),
+          ...wrapWords(p.ink.bold(redact(title)), w),
           ...(fixed ? [] : input.render(w)),
           "",
           ...(loading ? [p.quiet(t("대화 본문 불러오는 중…", "Loading messages…"))] : []),
@@ -136,7 +135,7 @@ export function prompt(t: Translate, theme: SelectListTheme, mount: (panel?: Pan
             ? [p.quiet(t("일치하는 항목이 없습니다.", "No matches"))]
             : (list?.render(w) ?? [])),
           "",
-          ...(details ?? []).flatMap((line) => wrapTextWithAnsi(p.quiet(redact(line)), w)),
+          ...(details ?? []).flatMap((line) => wrapWords(p.quiet(redact(line)), w)),
           p.quiet(clipped(info, w)),
           ...(tips ? [p.quiet(clipped(tips, w))] : []),
         ];

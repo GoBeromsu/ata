@@ -180,7 +180,8 @@ export function composerInput(
         ...listTheme,
         renderRow: ({ primary, description, isSelected }) => {
           const p = colors();
-          const label = `/${primary.replace(/^\//, "")}`;
+          // A command gets its slash. A choice after a command is shown as typed.
+          const label = argument ? primary : `/${primary.replace(/^\//, "")}`;
           return (
             (isSelected ? p.accent("› ") + p.ink.bold(label) : p.quiet(`  ${label}`)) +
             p.quiet(description ?? "")
@@ -190,6 +191,7 @@ export function composerInput(
     },
     { paddingX: 0, autocompleteMaxVisible: 5 },
   );
+  let argument = false;
   const order = new Map(catalog.map(({ name }, i) => [name, i]));
   const provider = new CombinedAutocompleteProvider(
     catalog.map((c) => ({
@@ -206,7 +208,10 @@ export function composerInput(
   editor.setAutocompleteProvider({
     triggerCharacters: ["/"],
     async getSuggestions(lines, line, col, opts) {
-      if (line !== 0 || !/^\/[a-z]*$/i.test(lines[0] ?? "")) return null;
+      // Command names, and the choices of a command that offers some.
+      const command = /^\/([a-z]+) \S*$/i.exec(lines[0] ?? "")?.[1]?.toLowerCase();
+      argument = catalog.some((c) => c.name === command && c.getArgumentCompletions);
+      if (line !== 0 || !(argument || /^\/[a-z]*$/i.test(lines[0] ?? ""))) return null;
       const result = await provider.getSuggestions(lines, line, col, { ...opts, force: false });
       if (result?.prefix === "/") {
         result.items.sort(

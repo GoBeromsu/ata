@@ -785,6 +785,13 @@ const messages = new Map<string, string>([
   ],
 ]);
 const patterns: readonly [RegExp, string][] = [
+  // Reasons Senpi gives when it cannot copy.
+  [
+    /^Clipboard unavailable: text exceeds the OSC 52 size limit$/,
+    "터미널로 보내기에는 글이 너무 깁니다.",
+  ],
+  [/^Clipboard unavailable: install (.+)$/, "클립보드를 사용할 수 없습니다. 필요한 프로그램: $1"],
+  [/^Clipboard unavailable$/, "클립보드를 사용할 수 없습니다."],
   [/^(.*)Unclosed template frontmatter\.$/, "$1템플릿 속성 영역이 닫히지 않았습니다."],
   [/^(.*)Malformed template frontmatter\.$/, "$1템플릿 속성 형식이 올바르지 않습니다."],
   [/^(.+): Template default conflict: (.+)$/, "$1: 템플릿 기본값 충돌: $2"],
