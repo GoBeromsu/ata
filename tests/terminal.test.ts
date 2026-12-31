@@ -1167,9 +1167,12 @@ test("Reply flow: Esc retains visible partial text in order and marks it stopped
 test("Reply flow: Esc returns all three waiting messages before the draft without sending", async (t) => {
   const f = await provider(t);
   f.behavior.mode = "stall";
+  const started = Promise.withResolvers<void>();
+  f.behavior.onStart = started.resolve;
   const term = await launch(t, f, ["--model", "fixture/fixture"]);
   await term.enter("First question");
   await term.see(/Queue a message/);
+  await requestStarted(started.promise, "Esc with three waiting messages");
   for (const text of ["one", "two", "three"]) await term.enter(text);
   await term.see(/↳ 1 +one[\s\S]*↳ 2 +two[\s\S]*↳ 3 +three[\s\S]*Queue a message/);
   term.send("draft");
