@@ -247,8 +247,8 @@ function sections(t: Translate) {
       "Wheel: three rows. Drag more than one cell to copy the source. Clicks and double-clicks do not copy. For native selection, drag with Fn in Terminal.app, Option in iTerm2, Option in VS Code after enabling terminal.integrated.macOptionClickForcesSelection, or usually Shift elsewhere.",
     ),
     t(
-      "빈 입력란에서 Ctrl+F 또는 /find 로 대화 검색, Enter 이전, ↑ 다음, Esc 맨 아래. Ctrl+O로 긴 글을 펼칩니다. 일반 대화는 인용 없이도 이어집니다. 노트가 필요할 때만 검색합니다. 출처를 확인하려면 /ask를 쓰세요.",
-      "Ctrl+F on empty input or /find searches this chat. Enter older, ↑ newer, Esc bottom. Ctrl+O expands long messages. Chat needs no citations. Notes are searched only when needed. Use /ask for checked sources.",
+      "빈 입력란에서 Ctrl+F 또는 /find 로 대화 검색, Enter 이전, ↑ 다음, Esc 맨 아래. Ctrl+O로 긴 글을 펼칩니다. 일반 대화는 인용 없이도 이어집니다. 노트가 필요할 때만 검색합니다. 출처를 확인하려면 /ask를 쓰세요. Esc로 멈추면 다음 질문에 직전 질문과 표시된 답변을 중단 표시와 함께 보냅니다.",
+      "Ctrl+F on empty input or /find searches this chat. Enter older, ↑ newer, Esc bottom. Ctrl+O expands long messages. Chat needs no citations. Notes are searched only when needed. Use /ask for checked sources. After Esc the next question includes the previous question and visible reply, marked as stopped.",
     ),
     t(
       "답변 중 Enter로 최대 20개까지 대기합니다. ↑로 마지막 메시지 수정, Alt+↑↓로 선택, Enter 수정, Del 삭제, Ctrl+↑↓ 순서 변경, Ctrl+N 다음 메시지 바로 전송. Ctrl+Shift+↑/↓로 질문 사이를 이동합니다.",

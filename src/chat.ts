@@ -61,7 +61,13 @@ type Details = {
   thinking?: Effort;
 };
 export type Turn = Exchange & Details & { readonly sessionId?: string };
+export class EscStop extends DOMException {
+  constructor() {
+    super("Stopped by user", "AbortError");
+  }
+}
 export type PendingTurn = {
+  stopped?: boolean;
   usage?: Usage;
   id: string;
   query: string;
@@ -393,6 +399,7 @@ export async function readConversation(
         row.supersedes = data.supersedes;
         row.failureCode = data.failureCode;
         row.cancelled = data.cancelled;
+        row.stopped = data.stopped;
         row.review = data.review;
         row.revision = data.revision;
         row.cause = data.cause;
@@ -578,7 +585,25 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
     const background = hasProtectedContent(chat) ? undefined : hooks.background?.at(-1);
     const parent =
       hooks.parent ?? (background && { id: background.sessionId, binding: background.binding });
-    const conversation = chat.binding ?? (background && parent?.binding);
+    const lastPending = activePending(chat).findLast((p) => p !== row);
+    const stopped =
+      !retry &&
+      lastPending?.stopped &&
+      lastPending.cancelled &&
+      lastPending.fragment &&
+      lastPending.origin &&
+      lastPending.binding &&
+      lastPending.at >= (previous?.at ?? 0) &&
+      authorized(ws, lastPending)
+        ? {
+            query: lastPending.query,
+            text: lastPending.fragment,
+            at: lastPending.at,
+            origin: lastPending.origin,
+            binding: lastPending.binding,
+          }
+        : undefined;
+    const conversation = chat.binding ?? (background && parent?.binding) ?? stopped?.binding;
     const predecessor = chat.unanswered?.findLast((p) => p !== row && p.binding);
     const sessionId = chat.id ?? previous?.sessionId ?? predecessor?.sessionId ?? randomUUID();
     if (side && row) row.sessionId = sessionId;
@@ -592,6 +617,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         {
           mode: side ? "side" : "chat",
           memory,
+          stopped,
           query,
           model,
           items,
@@ -608,7 +634,12 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
           },
           thinking,
           admission: {
-            anchor: hooks.queued && !conversation ? predecessor?.binding : undefined,
+            anchor:
+              stopped && conversation !== stopped.binding
+                ? stopped.binding
+                : hooks.queued && !conversation
+                  ? predecessor?.binding
+                  : undefined,
             resume: !!retry,
             denied: retry?.denied || !!refused,
             refused,
@@ -616,7 +647,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
               observed = binding;
               key = usingKey;
             },
-            continues: hasProtectedContent(chat, hooks.background),
+            continues: !!stopped || hasProtectedContent(chat, hooks.background),
             backgroundSessionId: background && parent?.id,
             confirmed: hooks.confirmed,
             expected: retry ? retry.binding : conversation,
@@ -725,6 +756,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       if (signal.aborted) {
         if (row && signal.reason?.name === "AbortError") {
           row.cancelled = true;
+          row.stopped = signal.reason instanceof EscStop;
           record();
         }
         throw signal.reason;

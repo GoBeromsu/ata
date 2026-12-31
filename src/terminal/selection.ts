@@ -5,6 +5,7 @@ import {
   stripTerminalSequences,
 } from "@earendil-works/pi-tui";
 import { getLineSources, setLineSources } from "@earendil-works/pi-tui/dist/selection-source.js";
+import type { SourceRange } from "@earendil-works/pi-tui/dist/source-ranges.js";
 
 export function sourceBlock(rows: string[], begin: number) {
   const block = rows.slice(begin);
@@ -43,8 +44,37 @@ export class ChatTerminal extends ProcessTerminal {
 // pi-tui marks transformed Markdown as renderedFallback. ata's Korean
 // wrapper inserts newlines which aren't part of the original text.
 export function transformedSources(text: string, raw: string[], lines: string[]) {
-  if (getLineSources(raw)?.[0]?.renderedFallback) plainSources(text, lines);
-  else copyLineSources(raw, lines);
+  const first = getLineSources(raw)?.[0];
+  if (first?.renderedFallback) return plainSources(text, lines);
+  if (!first?.document.text.includes("\ufeff")) return copyLineSources(raw, lines);
+  // The Markdown parser needs a boundary after bold punctuation. Neither
+  // the drawn row nor the original text contains that synthetic UTF-16 unit.
+  const source = first.document.text;
+  const positions = Array.from(source.matchAll(/\ufeff/g), (m) => m.index);
+  const at = (offset: number) => offset - positions.filter((i) => i < offset).length;
+  const range = ({ start, end }: SourceRange) => ({ start: at(start), end: at(end) });
+  const resolved = first.document.resolveLines?.() ?? getLineSources(raw);
+  const original = resolved?.find((row) => row)?.document;
+  if (!original) return;
+  const document = {
+    text: source.replaceAll("\ufeff", ""),
+    enclosures: original.enclosures.map((e) => ({ ...range(e), content: range(e.content) })),
+  };
+  setLineSources(
+    lines,
+    resolved?.map((row) => {
+      if (!row) return row;
+      let removed = 0;
+      const spans = row.ranges.spans.map((span) => {
+        const offset = span.offset - removed;
+        const source = span.source && range(span.source);
+        const length = span.linear && source ? source.end - source.start : span.length;
+        removed += span.length - length;
+        return { ...span, offset, length, source };
+      });
+      return { ...row, document, ranges: { length: row.ranges.length - removed, spans } };
+    }) ?? [],
+  );
 }
 
 // ata wraps the question itself. Give pi-tui the exact UTF-16 source

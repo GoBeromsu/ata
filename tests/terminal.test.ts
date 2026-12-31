@@ -755,7 +755,7 @@ test("Queue policy: a concurrent terminal lock returns the question to the edito
   await term.close();
 });
 
-test("Reply flow: Esc retains partial text in order across reopen and outside model history", async (t) => {
+test("Reply flow: Esc retains visible partial text in order and marks it stopped for the model", async (t) => {
   const f = await provider(t);
   f.behavior.mode = "partial";
   f.behavior.pieces = ["First paragraph\n\n", "Next paragraph\n\n", "Last paragraph\n"];
@@ -771,7 +771,12 @@ test("Reply flow: Esc retains partial text in order across reopen and outside mo
     /First question[\s\S]*Last paragraph[\s\S]*Stopped[\s\S]*Later question[\s\S]*Later answer/;
   await term.see(order);
   assert.equal(f.requests.length, 2);
-  assert.doesNotMatch(JSON.stringify(f.requests[1]), /First question|paragraph/);
+  const sent = JSON.stringify(f.requests[1]);
+  assert.match(
+    sent,
+    /First question.*First paragraph.*Next paragraph.*Last paragraph.*stopped.*Later question/i,
+  );
+  assert.equal(sent.match(/First question/g)?.length, 1);
   await term.close();
   const next = await launch(t, f, ["-c"], 120, 36);
   assert.doesNotMatch(await next.see(order), /\/resume turn /);

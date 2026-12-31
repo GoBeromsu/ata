@@ -31,6 +31,7 @@ import {
   activePending,
   type Chat,
   compactChat,
+  EscStop,
   hasProtectedContent,
   needsRecovery,
   nextEffort,
@@ -1112,7 +1113,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
               `${count} waiting messages are back in the input.`,
             );
           }
-          room.stop.abort();
+          room.stop.abort(isEscape ? new EscStop() : undefined);
           return refresh();
         }
       }

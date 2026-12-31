@@ -110,7 +110,9 @@ During a reply, **Enter** queues up to 20 messages, oldest first. In the queue, 
 
 After a failure or restart the queue pauses. **Enter** on the unchanged failed question retries that turn, even after reopening the chat. A successful retry continues the queue. With empty input, **Enter** sends the next message and continues in order. Editing a note does not stop the queue; a change to the project, access rules or account does.
 
-Stopped and interrupted replies stay beside their questions, including after reopening a main chat. `/resume` retries an unanswered question (`/resume turn <id>` selects a specific one). Fragments are not saved to notes, and `/copy` still uses the last completed answer.
+Stopped and interrupted replies stay beside their questions, including after reopening a main chat. After **Esc**, the next question includes the previous question and the text you saw, marked as stopped. `/resume` retries the original question instead (`/resume turn <id>` selects a specific one). Fragments are not saved to notes, and `/copy` still uses the last completed answer.
+
+**Esc**로 답변을 멈춘 뒤 새 질문을 보내면, 직전 질문과 화면에 나온 답변을 중단 표시와 함께 모델에 보냅니다. `/resume`은 원래 질문을 다시 시도합니다.
 
 Chat replies stream even after a search. A valid source number links to that answer's result. Unknown numbers are plain text. `/ask`, `/compose`, `/verify` and `/research` still check sources. `/save` marks a chat answer with no valid reference as **Answer without a checked source**. Existing `SOUL.md` files are not rewritten; an older profile may still ask for supporting sources.
 

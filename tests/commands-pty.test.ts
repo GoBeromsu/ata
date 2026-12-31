@@ -1790,6 +1790,34 @@ async function clipboard(f: Awaited<ReturnType<typeof provider>>, works = true) 
   return { env, node: ["--import", block], read: () => readFile(file, "utf8") };
 }
 
+for (const mode of ["whole", "after", "wrapped"]) {
+  test(`Bold Korean selection: ${mode} respects original positions`, async (t) => {
+    const f = await provider(t);
+    const { env, node, read } = await clipboard(f);
+    const term = await launch(t, { root: f.root, env }, chatArgs, {
+      node,
+      cols: mode === "wrapped" ? 50 : 120,
+    });
+    const source = `가시작 **개념(Concept)**은 ${mode === "wrapped" ? "아주 길게 이어지는 문장이라 다음 줄에도 표시됩니다. " : ""}나다라마바사 끝표시`;
+    f.behavior.answer = source;
+    await term.see(empty);
+    await term.enter("Korean");
+    const grid = (await term.see(/끝표시[\s\S]*Type your message/)).split("\n");
+    const point = (word: string, last: boolean) => {
+      const y = grid.findIndex((line) => line.includes(word));
+      assert.ok(y >= 0);
+      const line = grid[y] ?? "";
+      return `${visibleWidth(line.slice(0, line.indexOf(word))) + (last ? visibleWidth(word) : 1)};${y + 1}`;
+    };
+    const start = point(mode === "after" ? "나다라마바사" : "가시작", false);
+    const end = point(mode === "after" ? "나다라마바사" : "끝표시", true);
+    term.send(`\x1b[<0;${start}M\x1b[<32;${end}M\x1b[<0;${end}m`);
+    await term.see(/Copied|Original source/);
+    assert.equal(await read(), mode === "after" ? "나다라마바사" : source);
+    await term.close();
+  });
+}
+
 test("Long review: a plain drag copies only the selection through the stubbed clipboard", async (t) => {
   const f = await provider(t);
   const { env, node, read } = await clipboard(f);

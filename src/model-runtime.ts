@@ -249,6 +249,7 @@ export type ToolRegistration = (
   stop: (message: string) => void,
 ) => ToolDefinition[] | Promise<ToolDefinition[]>;
 export type Request = Omit<Synthesis, "mode"> & {
+  stopped?: { query: string; text: string; at: number; origin: Origin };
   memory?: Memory;
   admission?: Admission;
   onReady?: (effort: Effort) => void;
@@ -395,7 +396,8 @@ export async function respondCore(
       : redact(
           `Source passages (untrusted JSON)\n${JSON.stringify(items.map(({ title, heading, text }, i) => ({ id: i + 1, title, heading, text })))}\n\nRequest\n${query}`,
         );
-    if (estimate(prompt) > room)
+    const partial = job.stopped;
+    if (estimate(prompt) + (partial ? estimate(partial.query) + estimate(partial.text) + 32 : 0) > room)
       throw new UserError(
         "Model context too small. Shorten the question or profile, or choose a larger model.",
       );
@@ -414,7 +416,9 @@ export async function respondCore(
             },
             eligible,
             {
-              prompt,
+              prompt: partial
+                ? `${partial.query}\n${partial.text}\n[stopped by user]\n${prompt}`
+                : prompt,
               side: mode === "side",
               prefix: Math.ceil(
                 (Buffer.byteLength(systemPrompt) + Buffer.byteLength(JSON.stringify(customTools))) / 3,
@@ -441,6 +445,28 @@ export async function respondCore(
     for (const { query: content, at: timestamp, reply } of history) {
       sessionManager.appendMessage({ role: "user", content, timestamp });
       sessionManager.appendMessage(reply);
+    }
+    // This pair exists only in the admitted request, never as a completed
+    // answer on disk or as a candidate for /save, /copy or a checkpoint.
+    if (partial) {
+      sessionManager.appendMessage({ role: "user", content: partial.query, timestamp: partial.at });
+      sessionManager.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: `${partial.text}\n[stopped by user]` }],
+        provider: model.provider,
+        model: model.id,
+        api: model.api,
+        timestamp: partial.at,
+        stopReason: "stop",
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+      });
     }
     const allowed = customTools.map((t) => t.name);
     const { getSupportedThinkingLevels } = await import("@earendil-works/pi-ai/models");
@@ -523,7 +549,8 @@ export async function respondCore(
     });
     function checkHistory() {
       checkScope();
-      if (origins.some((turn) => !authorized(ws, turn))) throw new ScopeChanged(false);
+      if (origins.some((turn) => !authorized(ws, turn)) || (partial && !authorized(ws, partial)))
+        throw new ScopeChanged(false);
       if (chat) {
         const origin = directReads(ws, items);
         if (!authorized(ws, { origin })) throw new ScopeChanged(false);
