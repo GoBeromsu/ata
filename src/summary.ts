@@ -1,5 +1,6 @@
 import { generateSummaryWithUsage, type ModelRuntime } from "@code-yeongyu/senpi";
 import { z } from "zod";
+import { summaryText } from "./chat-references.ts";
 import type { Workspace } from "./config.ts";
 import { authorized, type History, replyText } from "./context.ts";
 import type { Reply, Usage } from "./model-runtime.ts";
@@ -58,9 +59,7 @@ export function summaryCopy(text: string, room: number, projected: (text: string
 const fingerprint = (turns: History[]) =>
   hash(JSON.stringify(turns.map((turn) => [turn.turnId, turn.at, turn.query, replyText(turn.reply)])));
 function sanitize(text: string) {
-  return redact(text)
-    .replace(/\[\d+\]/g, "")
-    .trim();
+  return redact(text).trim();
 }
 export function verified(ws: Workspace, turns: History[], data: unknown) {
   if (!data) return;
@@ -187,7 +186,7 @@ export async function summarize(job: SummaryJob, turns: History[], previous?: Su
         });
       });
       check();
-      text = sanitize(result.text);
+      text = sanitize(summaryText(result.text, `${prior ?? ""}\n${batch.join("\n")}`));
       if (!text || text.length > maxSummary) {
         memory.failure = text ? "length" : "empty";
         return;

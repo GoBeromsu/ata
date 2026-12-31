@@ -14,8 +14,16 @@ import {
   type Refusal,
   restartedKey,
 } from "./auth.ts";
+import { sourceNumbers } from "./chat-references.ts";
 import type { Workspace } from "./config.ts";
-import { authorized, currentScope, type Omissions, type Origin, selectHistory } from "./context.ts";
+import {
+  authorized,
+  currentScope,
+  type History,
+  type Omissions,
+  type Origin,
+  selectHistory,
+} from "./context.ts";
 import { sessions } from "./conversation-list.ts";
 import {
   answerQuestion,
@@ -85,6 +93,7 @@ export type PendingTurn = {
   revision?: string;
 };
 export type Chat = {
+  backgroundRestricted?: number;
   title?: string;
   summaryDelay?: SummaryDelay;
   summary?: Summary;
@@ -114,13 +123,47 @@ type Hooks = RetryHooks & {
   resumeId?: string;
   signal: AbortSignal;
   thinking?: Effort;
-  onText?: (delta: string) => void;
+  onText?: (delta: string, visible: string) => void;
   onProgress?: (stage: string) => void;
-  background?: (Exchange & Pick<Turn, "binding" | "sessionId" | "origin">)[];
+  background?: ConversationRow[];
 };
 
-export function hasProtectedContent(chat: Chat, background?: readonly Exchange[]) {
-  return !!(chat.turns.length || chat.restricted || background?.length);
+export function hasProtectedContent(chat: Chat, background?: readonly History[]) {
+  return !!(
+    chat.turns.length ||
+    chat.restricted ||
+    background?.length ||
+    chat.unanswered?.some((p) => p.stopped && p.cancelled && p.origin && p.binding)
+  );
+}
+
+type ConversationRow = History & Pick<Turn, "binding" | "sessionId">;
+// Open questions are not completed answers. Only an explicit user stop
+// becomes part of model history, using the safe text actually displayed.
+export function conversationRows(chat: Chat, omit?: string): ConversationRow[] {
+  const rows: ConversationRow[] = [...chat.turns];
+  for (const row of activePending(chat)) {
+    if (row.id === omit || !row.stopped || !row.cancelled || !row.origin || !row.binding || !row.model)
+      continue;
+    rows.push({
+      query: row.query,
+      at: row.position ?? row.at,
+      turnId: row.id,
+      origin: row.origin,
+      binding: row.binding,
+      sessionId: chat.id ?? row.sessionId,
+      reply: {
+        stopped: true,
+        provider: row.model.split("/")[0] ?? "",
+        content: [{ type: "text", text: `${row.fragment ?? ""}\n[stopped by user]` }],
+      },
+    });
+  }
+  return rows.sort((a, b) => a.at - b.at);
+}
+
+function stoppedBindings(rows: ConversationRow[]) {
+  return rows.flatMap((row) => ("stopped" in row.reply && row.binding ? [row.binding] : []));
 }
 
 export function needsRecovery(row: PendingTurn) {
@@ -189,7 +232,7 @@ function recordAttempt(
   chat: Chat,
   { query: _, at: __, fragment: _text, origin: _origin, ...attempt }: PendingTurn,
 ) {
-  sm.appendCustomEntry("ata-attempt", attempt);
+  sm.appendCustomEntry("ata-attempt", attempt.stopped ? { ...attempt, origin: _origin } : attempt);
   chat.leaf = sm.getLeafId();
 }
 
@@ -236,7 +279,7 @@ export function refreshHistory(ws: Workspace, chat: Chat) {
   chat.restricted = (chat.restricted ?? 0) - (prior?.size ?? 0) + held.size;
   hidden.set(chat, held);
   chat.turns = visible;
-  if (chat.summary && !verified(ws, visible, chat.summary)) {
+  if (chat.summary && !verified(ws, conversationRows(chat), chat.summary)) {
     chat.summaryInvalid = true;
     chat.summary = undefined;
   }
@@ -293,20 +336,21 @@ export async function compactChat(ws: Workspace, chat: Chat, signal: AbortSignal
       const base = await runtime(signal);
       if (!base.getPhysicalModel(provider, modelId))
         throw new UserError("Choose a physical model with /model before sending.");
+      refreshHistory(ws, chat);
+      const turns = conversationRows(chat).filter(
+        (turn) => turn.reply.provider === provider && authorized(ws, turn),
+      );
+      if (!turns.length) return false;
+      const stopped = stoppedBindings(turns);
       const credentials = await admit(
         base,
         { home: ws.home, provider, signal, sessionId: id },
-        { expected: chat.binding, continues: true },
+        { expected: chat.binding ?? stopped.at(-1), stopped, continues: true },
       );
       if (!credentials) return false;
       const rt = await runtime(signal, undefined, credentials);
       const model = rt.getPhysicalModel(provider, modelId);
       if (!model) return false;
-      refreshHistory(ws, chat);
-      const turns = chat.turns.filter(
-        (turn) => turn.reply.provider === provider && authorized(ws, turn),
-      );
-      if (!turns.length) return false;
       const memory = sessionMemory(chat, sm);
       try {
         await selectHistory({ ws, runtime: rt, model, choice, signal, memory, check }, turns, {
@@ -417,6 +461,7 @@ export async function readConversation(
         row.failureCode = data.failureCode;
         row.cancelled = data.cancelled;
         row.stopped = data.stopped;
+        if (data.stopped && data.origin) row.origin = data.origin;
         row.review = data.review;
         row.revision = data.revision;
         row.cause = data.cause;
@@ -455,12 +500,13 @@ export async function readConversation(
   chat.leaf = entries.at(-1)?.id;
   refreshHistory(ws, chat);
   if (saved) {
-    chat.summary = verified(ws, chat.turns, saved);
+    chat.summary = verified(ws, conversationRows(chat), saved);
     chat.summaryInvalid = !chat.summary;
   }
   for (const row of unanswered) {
-    if (row.fragment && !authorized(ws, row)) {
+    if ((row.fragment || row.stopped) && !authorized(ws, row)) {
       row.fragment = undefined;
+      row.origin = undefined;
       chat.restricted = (chat.restricted ?? 0) + 1;
     }
   }
@@ -599,28 +645,14 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
     const meta: Details = { sources: [], turnId: row?.id, omissions };
     const memory = sessionMemory(chat, sm);
     meta.usage = row?.usage;
-    const background = hasProtectedContent(chat) ? undefined : hooks.background?.at(-1);
+    const own = conversationRows(chat, row?.id);
+    const stopped = stoppedBindings(own);
+    const background =
+      chat.turns.length || chat.restricted || stopped.length ? undefined : hooks.background?.at(-1);
     const parent =
       hooks.parent ?? (background && { id: background.sessionId, binding: background.binding });
-    const lastPending = activePending(chat).findLast((p) => p !== row);
-    const stopped =
-      !retry &&
-      lastPending?.stopped &&
-      lastPending.cancelled &&
-      lastPending.fragment &&
-      lastPending.origin &&
-      lastPending.binding &&
-      lastPending.at >= (previous?.at ?? 0) &&
-      authorized(ws, lastPending)
-        ? {
-            query: lastPending.query,
-            text: lastPending.fragment,
-            at: lastPending.at,
-            origin: lastPending.origin,
-            binding: lastPending.binding,
-          }
-        : undefined;
-    const conversation = chat.binding ?? (background && parent?.binding) ?? stopped?.binding;
+    const conversation =
+      chat.binding ?? (background && (parent?.binding ?? background.binding)) ?? stopped.at(-1);
     const predecessor = chat.unanswered?.findLast((p) => p !== row && p.binding);
     const sessionId = chat.id ?? previous?.sessionId ?? predecessor?.sessionId ?? randomUUID();
     if (side && row) row.sessionId = sessionId;
@@ -634,13 +666,12 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         {
           mode: side ? "side" : "chat",
           memory,
-          stopped,
           query,
           model,
           items,
           signal,
           sessionId,
-          history: [...(hooks.background ?? []), ...chat.turns],
+          history: [...(hooks.background ?? []), ...own],
           scope: { project, revision, access },
           omissions,
           onOrigin(origin) {
@@ -651,12 +682,10 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
           },
           thinking,
           admission: {
-            anchor:
-              stopped && conversation !== stopped.binding
-                ? stopped.binding
-                : hooks.queued && !conversation
-                  ? predecessor?.binding
-                  : undefined,
+            stopped,
+            parentStops: hooks.background ? stoppedBindings(hooks.background) : undefined,
+            parentId: parent?.id,
+            anchor: hooks.queued && !conversation ? predecessor?.binding : undefined,
             resume: !!retry,
             denied: retry?.denied || !!refused,
             refused,
@@ -664,7 +693,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
               observed = binding;
               key = usingKey;
             },
-            continues: !!stopped || hasProtectedContent(chat, hooks.background),
+            continues: !!(own.length || chat.restricted || hooks.background?.length),
             backgroundSessionId: background && parent?.id,
             confirmed: hooks.confirmed,
             expected: retry ? retry.binding : conversation,
@@ -713,7 +742,7 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
             row.origin = meta.origin;
             row.cancelled = false;
             shown = safe;
-            hooks.onText?.(text);
+            hooks.onText?.(text, safe);
           },
           onUsage: (usage) => {
             meta.usage = combined(meta.usage, usage);
@@ -732,9 +761,14 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
         hooks,
       );
       signal.throwIfAborted();
-      const cited = new Set([...replyText(reply).matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
+      const cited = sourceNumbers(replyText(reply));
       if (items.some((_, i) => cited.has(i + 1))) meta.sources = items.map(({ text: _, ...ref }) => ref);
       if (!authorized(ws, meta)) throw new ScopeChanged(false);
+      if (side)
+        chat.backgroundRestricted = Math.max(
+          chat.backgroundRestricted ?? 0,
+          omissions.restricted - (chat.restricted ?? 0),
+        );
       if (sm) {
         if (omissions.invalid) memory.save?.();
         chat.compactUsage = undefined;
@@ -773,7 +807,8 @@ export async function converse(ws: Workspace, chat: Chat, input: string, hooks: 
       if (signal.aborted) {
         if (row && signal.reason?.name === "AbortError") {
           row.cancelled = true;
-          row.stopped = signal.reason instanceof EscStop;
+          row.stopped = signal.reason instanceof EscStop && !!row.binding && !!meta.origin;
+          if (row.stopped && !row.fragment) row.origin = meta.origin;
           record();
         }
         throw signal.reason;

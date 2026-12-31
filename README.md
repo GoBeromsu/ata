@@ -74,7 +74,7 @@ Outside chat, use `ata account [provider]`, `ata account --json` (numbers instea
 
 ### Long conversations
 
-Chat remembers what you and the assistant said, not the notes a tool returned. Editing, moving, renaming or deleting a note does not change that conversation. A side chat receives the same conversation, including answers about notes, without the tool results. While a path is excluded, ata leaves out answers that read it directly, not subsequent answers.
+Chat remembers what you and the assistant said, not the notes a tool returned. Editing, moving, renaming or deleting a note does not change that conversation. Side chats receive the conversation without tool results. While a path is excluded, ata leaves out answers that read it directly. Later answers can still mention the same information.
 
 일반 대화에서는 인용이 필수가 아닙니다. 노트가 필요할 때만 검색하며, 이전 검색 결과를 다음 질문에 붙이지 않습니다. 노트를 수정·이동·삭제하거나 이름을 바꿔도 대화와 요약은 그대로입니다. 별도 대화에도 노트에 관한 답변을 공유합니다. 경로를 제외한 동안에는 해당 노트를 직접 읽은 답변만 빼고 이후 답변은 유지합니다.
 
@@ -116,11 +116,11 @@ During a reply, **Enter** queues up to 20 messages, oldest first. In the queue, 
 
 After a failure or restart the queue pauses. **Enter** on the unchanged failed question retries that turn, even after reopening the chat. A successful retry continues the queue. With empty input, **Enter** sends the next message and continues in order. Editing a note does not stop the queue; a change to the project, access rules or account does.
 
-Stopped and interrupted replies stay beside their questions, including after reopening a main chat. After **Esc**, the next question includes the previous question and the text you saw, marked as stopped. `/resume` retries the original question instead (`/resume turn <id>` selects a specific one). Fragments are not saved to notes, and `/copy` still uses the last completed answer.
+**Esc** and **Ctrl+C** stop a reply. The question and visible text stay in order, marked as stopped, in later conversation, side chats and summaries, including after reopening. `/resume` retries the original question instead (`/resume turn <id>` selects a specific one). Its answer replaces the stopped part. Fragments are not saved to notes, and `/copy` still uses the last completed answer.
 
-**Esc**로 답변을 멈춘 뒤 새 질문을 보내면, 직전 질문과 화면에 나온 답변을 중단 표시와 함께 모델에 보냅니다. `/resume`은 원래 질문을 다시 시도합니다.
+**Esc** 또는 **Ctrl+C**로 멈추면 질문과 화면에 나온 답변은 중단 표시와 함께 이후 대화와 별도 대화, 요약에 남습니다. `/resume`으로 다시 시도하면 새 답변이 중단된 부분을 대신합니다.
 
-Chat replies stream even after a search. A valid source number links to that answer's result. Unknown numbers are plain text. `/ask`, `/compose`, `/verify` and `/research` still check sources. `/save` marks a chat answer with no valid reference as **Answer without a checked source**. Existing `SOUL.md` files are not rewritten; an older profile may still ask for supporting sources.
+Chat keeps the text before and after a search. If a lookup fails, the model can still answer. Repeated or exhausted lookups end the search, not the conversation. A source number in prose links to a result from that answer. Unknown numbers and brackets in code, links and footnotes are not sources. `/ask`, `/compose`, `/verify` and `/research` still check sources. `/save` labels answers without checked sources. Existing `SOUL.md` and `USER.md` files are not rewritten; older profiles may still request sources or links.
 
 Before showing reply text, chat and `ata -p` retry temporary network errors, timeouts, rate limits and server errors up to three times. Each attempt has its own time limit and account check. **Continue this chat** covers automatic retries of this question only, with the same credential. The waits are 2, 4 and 8 seconds unless the server specifies a delay (minimum one second). Above 60 seconds, ata shows the local retry time instead of retrying. During the countdown **Esc** cancels and **Enter** with empty input retries now. `ata -p` prints one stderr line per retry. Sign-in refusals, rejected models and malformed requests are not retried automatically.
 

@@ -351,6 +351,9 @@ export function restartedKey(refused?: Refusal) {
 }
 export type Admission = {
   anchor?: Binding;
+  stopped?: readonly Binding[];
+  parentStops?: readonly Binding[];
+  parentId?: string;
   refused?: Refusal;
   observe?: (binding: Binding, key: boolean) => void;
   backgroundSessionId?: string;
@@ -365,7 +368,7 @@ export type Admission = {
 
 // A mismatch takes precedence over missing proof, even on a confirmed resend.
 function checkContinuity(admission: Admission, current: Binding, oauth: boolean) {
-  const bindings = [];
+  const bindings: (Binding | undefined)[] = [...(admission.stopped ?? [])];
   if (admission.resume) bindings.push(admission.expected);
   if (admission.continues) bindings.push(admission.resume ? admission.conversation : admission.expected);
   let unverified = false;
@@ -660,6 +663,16 @@ export async function admit(
       credential?.type === "oauth",
     );
   checkContinuity(admission, comparison, credential?.type === "oauth");
+  if (admission.parentStops?.length) {
+    const parent = admission.parentId
+      ? { ...binding, ...identify(resolved, `${admission.parentId}:${provider}:`) }
+      : comparison;
+    checkContinuity(
+      { stopped: admission.parentStops, confirmed: admission.confirmed },
+      parent,
+      credential?.type === "oauth",
+    );
+  }
   if (changed) throw new AdmissionFailure("screen_changed", changed === "first");
   const refused = admission.refused;
   const prior =

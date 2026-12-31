@@ -30,7 +30,8 @@ export type Origin = {
   readonly revision: string;
   readonly paths: readonly string[];
 };
-export type History = Exchange & {
+export type History = Omit<Exchange, "reply"> & {
+  reply: Reply | { stopped: true; provider: string; content: Reply["content"] };
   turnId?: string;
   sources?: Omit<Evidence, "text">[];
   origin?: Origin;
@@ -150,7 +151,7 @@ export function directReads(ws: Workspace, items: readonly Source[]): Origin {
   return { project, revision, paths: paths(items) };
 }
 
-export function replyText(reply: Reply) {
+export function replyText(reply: Pick<Reply, "content">) {
   return reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
 }
 

@@ -32,6 +32,7 @@ import {
   activePending,
   type Chat,
   compactChat,
+  conversationRows,
   EscStop,
   hasProtectedContent,
   needsRecovery,
@@ -43,6 +44,7 @@ import {
   setPendingEffort,
   waitingQuestion,
 } from "../chat.ts";
+import { sourceNumbers } from "../chat-references.ts";
 import { failure, openKnowledge, openSearch, searchMode } from "../commands.ts";
 import {
   conversationOnly,
@@ -325,7 +327,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
   type Room = {
     chat: Chat;
     savedText?: string;
-    background?: Chat["turns"];
+    background?: ReturnType<typeof conversationRows>;
     parent?: Pick<Chat, "binding" | "id">;
     sideRefusals?: Map<string, Recovery>;
     deferred?: () => void;
@@ -621,10 +623,12 @@ export async function terminal(options: Options, signal: AbortSignal) {
     const turn = room.chat.turns.findLast((row) => row.sources.length);
     if (!turn) return;
     const answer = turn.reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("");
-    const first = Array.from(answer.matchAll(/\[(\d+)\]/g)).find(
-      (m) => turn.sources[Number(m[1]) - 1],
-    )?.[1];
-    return { sources: turn.sources, first };
+    const ids = sourceNumbers(answer);
+    const sources = turn.sources.map((source, i) => (ids.has(i + 1) ? source : undefined));
+    const first = Array.from(ids)
+      .find((n) => sources[n - 1])
+      ?.toString();
+    return first ? { sources, first } : undefined;
   }
 
   function hint() {
@@ -1168,7 +1172,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
               `${count} waiting messages are back in the input.`,
             );
           }
-          room.stop.abort(isEscape ? new EscStop() : undefined);
+          room.stop.abort(new EscStop());
           return refresh();
         }
       }
@@ -1848,8 +1852,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
             signal: s,
             thinking: level,
             background: target.background,
-            onText: (delta) => {
-              target.stream += delta;
+            onText: (_delta, visible) => {
+              target.stream = visible;
               if (room === target && !scroll.isFollowingEnd) newOutput = true;
               refresh();
             },
@@ -1968,8 +1972,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (!side || (room === thread && question && !side.stop))
       side = {
-        chat: { turns: [] },
-        background: thread.chat.turns.slice(),
+        chat: { turns: [], backgroundRestricted: thread.chat.restricted },
+        background: conversationRows(thread.chat),
         queue: side?.queue ?? new Outbox(),
         sideRefusals: new Map(),
         parent: { id: thread.chat.id, binding: thread.chat.binding },
@@ -2462,7 +2466,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return submit(`/${result}`, s);
     }
     if (cmd === "compact") {
-      if (options.local || (!thread.chat.turns.length && !thread.chat.restricted)) {
+      if (options.local || !hasProtectedContent(thread.chat)) {
         message = t("요약할 대화가 없습니다.", "Nothing to summarize.");
         return;
       }
@@ -2476,7 +2480,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       return;
     }
     if (cmd === "summary") {
-      const value = verified(scope, thread.chat.turns, thread.chat.summary);
+      const value = verified(scope, conversationRows(thread.chat), thread.chat.summary);
       if (!value || value.model !== scope.config.model) {
         message = t("사용 가능한 요약이 없습니다.", "No summary available.");
         return;

@@ -12,6 +12,7 @@ import { type AsideResult, asideDocs } from "../aside.ts";
 import { type AuditItem, type AuditReport, formatFindings } from "../audit.ts";
 import type { Receipt, Source } from "../capture.ts";
 import { activePending, type Chat, needsRecovery } from "../chat.ts";
+import { sourceNumbers } from "../chat-references.ts";
 import type { Difference, DraftDetail, draftList, Failure, openSearch } from "../commands.ts";
 import { koreanError } from "../error-language.ts";
 import type { ChangePreview, HistoryEntry } from "../history.ts";
@@ -270,16 +271,16 @@ function sections(t: Translate) {
       "Wheel: three rows. Drag more than one cell to copy the source. Clicks and double-clicks do not copy. For native selection, drag with Fn in Terminal.app, Option in iTerm2, Option in VS Code after enabling terminal.integrated.macOptionClickForcesSelection, or usually Shift elsewhere.",
     ),
     t(
-      "빈 입력란에서 Ctrl+F 또는 /find 로 대화 검색, Enter 이전, ↑ 다음, Esc 맨 아래. Ctrl+O로 긴 글을 펼칩니다. 일반 대화는 인용 없이도 이어집니다. 노트가 필요할 때만 검색합니다. 출처를 확인하려면 /ask를 쓰세요. Esc로 멈추면 다음 질문에 직전 질문과 표시된 답변을 중단 표시와 함께 보냅니다.",
-      "Ctrl+F on empty input or /find searches this chat. Enter older, ↑ newer, Esc bottom. Ctrl+O expands long messages. Chat needs no citations. Notes are searched only when needed. Use /ask for checked sources. After Esc the next question includes the previous question and visible reply, marked as stopped.",
+      "빈 입력란에서 Ctrl+F 또는 /find 로 대화 검색, Enter 이전, ↑ 다음, Esc 맨 아래. Ctrl+O로 긴 글을 펼칩니다. 일반 대화는 인용 없이도 이어집니다. 필요할 때만 노트를 검색합니다. 출처를 확인하려면 /ask를 쓰세요.",
+      "Ctrl+F on empty input or /find searches this chat. Enter older, ↑ newer, Esc bottom. Ctrl+O expands long messages. Chat needs no citations. Notes are searched only when needed. Use /ask for checked sources.",
     ),
     t(
       "답변 중 Enter로 최대 20개까지 대기합니다. ↑로 마지막 메시지 수정, Alt+↑↓로 선택, Enter 수정, Del 삭제, Ctrl+↑↓ 순서 변경, Ctrl+N 다음 메시지 바로 전송. Ctrl+Shift+↑/↓로 질문 사이를 이동합니다.",
       "Enter queues up to 20 messages. ↑ edits the last. Alt+↑/↓ opens the queue: Enter edits, Del removes and Ctrl+↑/↓ moves. Ctrl+N stops and sends the next message. Ctrl+Shift+↑/↓ jumps between prompts.",
     ),
     t(
-      "Esc로 중단하면 대기 메시지가 입력창으로 돌아옵니다. 노트 기반 답변은 출처 확인 후에만 남습니다. /resume 으로 다시 시도하세요. 재시도에 성공하거나 빈 입력창에서 Enter를 누르면 순서대로 전송합니다. 재시도 대기 중 빈 입력창에서 Enter는 즉시 재시도, Esc는 취소입니다. 제한 시간은 시도마다 적용됩니다.",
-      "Esc stops and restores waiting messages. Only checked note answers can be kept. /resume retries. A successful retry or Enter on empty input continues the queue in order. During backoff, Enter on empty input retries now and Esc cancels. The time limit applies per attempt.",
+      "Esc 또는 Ctrl+C로 답변을 멈추면 대기 메시지가 입력창으로 돌아옵니다. 질문과 표시된 답변은 중단 표시와 함께 대화에 남습니다. /resume 으로 다시 시도하세요. 재시도에 성공하거나 빈 입력창에서 Enter를 누르면 순서대로 전송합니다. 재시도 대기 중 빈 입력창에서 Enter는 즉시 재시도, Esc는 취소입니다. 제한 시간은 시도마다 적용됩니다.",
+      "Esc or Ctrl+C stops the reply and restores waiting messages. The question and visible text stay in the conversation, marked as stopped. /resume retries. A successful retry or Enter on empty input continues the queue in order. During backoff, Enter on empty input retries now and Esc cancels. The time limit applies per attempt.",
     ),
     t(
       "Home/End는 줄 처음과 끝으로 이동합니다. 입력이 비었거나 Ctrl을 함께 누르면 대화를 스크롤합니다.",
@@ -576,6 +577,7 @@ export function conversation(
     chat.pending,
     chat.unanswered,
     chat.restricted,
+    chat.backgroundRestricted,
   ]);
   const frame = frames.get(chat);
   if (
@@ -642,15 +644,18 @@ export function conversation(
       ("position" in a ? (a.position ?? a.at) : a.at) - ("position" in b ? (b.position ?? b.at) : b.at),
   );
   const summary = chat.summary;
+  const remembered = summary
+    ? ordered.filter((turn) => "reply" in turn || (turn.stopped && turn.cancelled && turn.origin))
+    : [];
   const boundary =
     summary &&
     (summary.lastId
-      ? chat.turns.find((row) => row.turnId === summary.lastId)
-      : chat.turns[summary.count - 1]);
+      ? remembered.find((row) => ("reply" in row ? row.turnId : row.id) === summary.lastId)
+      : remembered[summary.count - 1]);
   function divider() {
     if (!summary) return;
-    const ids = new Set(chat.turns.slice(0, summary.count));
-    const numbers = ordered.flatMap((turn, i) => ("reply" in turn && ids.has(turn) ? [i + 1] : []));
+    const ids = new Set(remembered.slice(0, summary.count));
+    const numbers = ordered.flatMap((turn, i) => (ids.has(turn) ? [i + 1] : []));
     const n = ranges(numbers);
     rows.push(p.line("─".repeat(w)));
     const notice =
@@ -730,11 +735,12 @@ export function conversation(
               : t("응답 없음 · /resume 으로 재시도", "No reply · /resume to try again");
       for (const line of wrapTextWithAnsi(hint, w - 3)) rows.push(`   ${p.quiet(line)}`);
       rows.push("");
+      if (turn === boundary) divider();
       continue;
     }
     const body = turn.reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
     answer(fold(body));
-    const cited = new Set([...body.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
+    const cited = sourceNumbers(body);
     for (const [i, ref] of turn.sources.entries()) {
       if (!cited.has(i + 1)) continue;
       rows.push(`   ${p.accent(`[${i + 1}]`)} ${p.quiet(clipped(redact(ref.title), w - 10))}`);
@@ -815,12 +821,13 @@ export function conversation(
     });
     if (turn === boundary) divider();
   }
-  if (chat.restricted)
+  const restricted = (chat.restricted ?? 0) + (chat.backgroundRestricted ?? 0);
+  if (restricted)
     rows.push(
       ...wrapTextWithAnsi(
         t(
-          `접근 권한으로 대화 ${chat.restricted}개를 제외했습니다.`,
-          `Restricted turns: ${chat.restricted}. Access rules prevent sharing them.`,
+          `접근 권한으로 대화 ${restricted}개를 제외했지만 이후 답변에는 그 내용이 남아 있을 수 있습니다.`,
+          `Restricted turns: ${restricted}. Later answers may still mention them.`,
         ),
         w,
       ).map((line) => p.warm(line)),

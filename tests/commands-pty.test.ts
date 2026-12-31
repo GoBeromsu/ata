@@ -4888,6 +4888,64 @@ for (const where of ["main", "side", "login"]) {
   });
 }
 
+test("Stopped history: Ctrl+C reaches the side snapshot and later main requests", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "partial";
+  f.behavior.pieces = ["visible Ctrl C text"];
+  const term = await launch(t, f, chatArgs);
+  await term.see(empty);
+  await term.enter("partial question");
+  await term.see(/visible Ctrl C text/);
+  term.send("\x03");
+  await term.see(/Stopped/);
+  f.behavior.mode = "answer";
+  f.behavior.answer = "Side answer";
+  await term.enter("/btw follow up");
+  await term.see(/Side answer/);
+  term.send("\x14");
+  await term.see(empty);
+  f.behavior.answer = "Main answer";
+  await term.enter("follow up again");
+  await term.see(/Main answer/);
+  assert.equal(f.requests.length, 3);
+  for (const packet of f.requests.slice(1))
+    assert.match(JSON.stringify(packet), /partial question.*visible Ctrl C text.*stopped by user/);
+  await term.close();
+});
+test("Stopped history: restart and confirm once with an unidentified account", async (t) => {
+  const f = await recovery(t, true);
+  await f.store();
+  const first = await f.start();
+  await first.see(empty);
+  await first.enter("Private history");
+  await first.see(answered);
+  f.behavior.mode = "partial";
+  f.behavior.pieces = ["Visible piece."];
+  await first.enter("Second");
+  await first.see(/Visible piece/);
+  first.send("\x1b");
+  await first.see(/Stopped/);
+  await first.close();
+  f.behavior.mode = "answer";
+  f.behavior.answer = "Confirmed once";
+  const term = await f.start(["-c"]);
+  await term.see(/Visible piece/);
+  await term.enter("Continue here");
+  await term.see(/Continue this chat/);
+  assert.equal(f.requests.length, 2);
+  term.send("\x1b[A");
+  await term.see(/→ Continue this chat/);
+  term.send("\r");
+  const grid = await term.see(/Confirmed once[\s\S]*Type your message|→ Keep the draft/);
+  assert.match(grid, /Confirmed once/);
+  assert.equal(f.requests.length, 3);
+  assert.match(
+    JSON.stringify(f.requests.at(-1)),
+    /Private history.*Visible piece.*stopped by user.*Continue here/,
+  );
+  await term.close();
+});
+
 test("Recovery: confirmation covers one message, keeping the draft and starting fresh share nothing", async (t) => {
   const f = await recovery(t, true);
   await f.store();

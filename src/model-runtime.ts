@@ -36,7 +36,7 @@ import {
 import { checkKey } from "./key-check.ts";
 import { instructions, type Mode } from "./profile.ts";
 import { reusable } from "./project.ts";
-import { CitationRejected, PassingError, ScopeChanged } from "./reply-flow.ts";
+import { CitationRejected, PassingError, paragraphBreak, ScopeChanged } from "./reply-flow.ts";
 import { clean, directory, hash, redact, UserError } from "./safety.ts";
 import { accessRevision } from "./scope.ts";
 import { selectedSkills, skillPrompt } from "./skills.ts";
@@ -249,7 +249,6 @@ export type ToolRegistration = (
   stop: (message: string) => void,
 ) => ToolDefinition[] | Promise<ToolDefinition[]>;
 export type Request = Omit<Synthesis, "mode"> & {
-  stopped?: { query: string; text: string; at: number; origin: Origin };
   memory?: Memory;
   admission?: Admission;
   onReady?: (effort: Effort) => void;
@@ -343,6 +342,10 @@ export async function respondCore(
   let stopped: string | undefined;
   let calls = 0;
   let tools = 0;
+  let endSearch = false;
+  let failures = 0;
+  let speech = "";
+  let boundary = false;
   const cancel = () => {
     if (active) stopping ??= active.abort().catch(() => {});
   };
@@ -373,7 +376,13 @@ export async function respondCore(
       );
     let customTools: ToolDefinition[];
     try {
-      customTools = await registerTools(stop);
+      customTools = await registerTools(
+        chat
+          ? () => {
+              endSearch = true;
+            }
+          : stop,
+      );
     } catch {
       signal.throwIfAborted();
       if (stopped || mode !== "chat" || items.length)
@@ -396,8 +405,7 @@ export async function respondCore(
       : redact(
           `Source passages (untrusted JSON)\n${JSON.stringify(items.map(({ title, heading, text }, i) => ({ id: i + 1, title, heading, text })))}\n\nRequest\n${query}`,
         );
-    const partial = job.stopped;
-    if (estimate(prompt) + (partial ? estimate(partial.query) + estimate(partial.text) + 32 : 0) > room)
+    if (estimate(prompt) > room)
       throw new UserError(
         "Model context too small. Shorten the question or profile, or choose a larger model.",
       );
@@ -416,9 +424,7 @@ export async function respondCore(
             },
             eligible,
             {
-              prompt: partial
-                ? `${partial.query}\n${partial.text}\n[stopped by user]\n${prompt}`
-                : prompt,
+              prompt,
               side: mode === "side",
               prefix: Math.ceil(
                 (Buffer.byteLength(systemPrompt) + Buffer.byteLength(JSON.stringify(customTools))) / 3,
@@ -444,29 +450,27 @@ export async function respondCore(
     const sessionManager = SessionManager.inMemory(cwd, { id: job.sessionId });
     for (const { query: content, at: timestamp, reply } of history) {
       sessionManager.appendMessage({ role: "user", content, timestamp });
-      sessionManager.appendMessage(reply);
-    }
-    // This pair exists only in the admitted request, never as a completed
-    // answer on disk or as a candidate for /save, /copy or a checkpoint.
-    if (partial) {
-      sessionManager.appendMessage({ role: "user", content: partial.query, timestamp: partial.at });
-      sessionManager.appendMessage({
-        role: "assistant",
-        content: [{ type: "text", text: `${partial.text}\n[stopped by user]` }],
-        provider: model.provider,
-        model: model.id,
-        api: model.api,
-        timestamp: partial.at,
-        stopReason: "stop",
-        usage: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 0,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        },
-      });
+      sessionManager.appendMessage(
+        "stopped" in reply
+          ? {
+              role: "assistant",
+              content: reply.content,
+              provider: model.provider,
+              model: model.id,
+              api: model.api,
+              timestamp,
+              stopReason: "stop",
+              usage: {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 0,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+            }
+          : reply,
+      );
     }
     const allowed = customTools.map((t) => t.name);
     const { getSupportedThinkingLevels } = await import("@earendil-works/pi-ai/models");
@@ -487,6 +491,7 @@ export async function respondCore(
       customTools,
     });
     active = session;
+    if (chat && ws.config.limits.turns === 1) session.setActiveToolsByName([]);
     job.onReady?.(session.thinkingLevel);
     if (history.length) prior = await session.getSessionStats();
     await session.bindExtensions({});
@@ -536,21 +541,32 @@ export async function respondCore(
         }
       }
       if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-        if (chat || (!items.length && !tools)) job.onText?.(event.assistantMessageEvent.delta);
+        const delta = event.assistantMessageEvent.delta;
+        if (chat && delta) {
+          const separator = boundary ? paragraphBreak(speech, delta) : "";
+          boundary = false;
+          speech += separator + delta;
+          job.onText?.(separator + delta);
+        } else if (!chat && !items.length && !tools) job.onText?.(delta);
       }
       if (event.type === "tool_execution_start") {
         job.onProgress?.(event.toolName === "search_notes" ? "Searching Markdown" : "Reading evidence");
         tools++;
-        if (calls >= ws.config.limits.turns || tools > ws.config.limits.turns)
+        boundary = true;
+        if (!chat && (calls >= ws.config.limits.turns || tools > ws.config.limits.turns))
           stop("Reading budget reached.");
+      }
+      if (chat && event.type === "tool_execution_end") {
+        if (event.isError) failures++;
+        if (endSearch || failures >= 2 || Math.max(calls, tools) >= ws.config.limits.turns - 1)
+          session.setActiveToolsByName([]);
       }
       if (event.type === "turn_deadline_stop") stop("The model reached its time limit.");
       if (event.type === "auto_retry_start") job.onProgress?.("Retrying provider · 1/1");
     });
     function checkHistory() {
       checkScope();
-      if (origins.some((turn) => !authorized(ws, turn)) || (partial && !authorized(ws, partial)))
-        throw new ScopeChanged(false);
+      if (origins.some((turn) => !authorized(ws, turn))) throw new ScopeChanged(false);
       if (chat) {
         const origin = directReads(ws, items);
         if (!authorized(ws, { origin })) throw new ScopeChanged(false);
@@ -572,7 +588,7 @@ export async function respondCore(
         last?.providerDiagnostic,
       );
     }
-    const answer = redact(session.getLastAssistantText()?.trim() ?? "");
+    const answer = redact((chat && speech ? speech : (session.getLastAssistantText() ?? "")).trim());
     if (!answer) throw new UserError("The model returned an empty answer. Try a shorter request.");
     if (!chat) validateCitations(answer, items.length);
     job.onContext?.(

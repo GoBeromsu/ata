@@ -13,6 +13,44 @@ export function preview(raw: string) {
   );
 }
 
+// Don't introduce a paragraph break inside a masked field, or while a
+// credential or its label can still be completed by the next model turn.
+export function paragraphBreak(text: string, delta: string) {
+  if (!text || /\s$/u.test(text) || /^\s/u.test(delta)) return "";
+  const tail = text.match(/\S+$/u)?.[0] ?? "";
+  if (!preview(text).endsWith(tail) || /[:=]$/u.test(text)) return "";
+  const joined = text + delta;
+  if (!preview(joined).startsWith(preview(text))) return "";
+  const word = tail.toLowerCase();
+  if (
+    [
+      "sk-",
+      "ghp_",
+      "gho_",
+      "ghu_",
+      "ghs_",
+      "ghr_",
+      "github_pat_",
+      "xox",
+      "akia",
+      "http",
+      "https",
+      "authorization",
+      "password",
+      "api_key",
+      "api-key",
+      "apikey",
+      "token",
+      "secret",
+      "bearer",
+      "access_token",
+      "refresh_token",
+    ].some((label) => label.startsWith(word))
+  )
+    return "";
+  return "\n\n";
+}
+
 export type Cause = "limit" | "server" | "timeout" | "network";
 export function reason(cause: Cause, t: (ko: string, en: string) => string) {
   return {

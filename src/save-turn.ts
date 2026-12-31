@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { capture, textSource } from "./capture.ts";
 import { checkSensitive } from "./capture-state.ts";
 import { type Chat, restoreChat } from "./chat.ts";
+import { sourceNumbers } from "./chat-references.ts";
 import type { Workspace } from "./config.ts";
 import { authorized, currentScope, replyText } from "./context.ts";
 import { checkFidelity } from "./fidelity.ts";
@@ -142,8 +143,12 @@ async function fresh(ws: Workspace, refs: Reference[]) {
 
 // The compose advisory check folds whitespace. Publication instead requires a literal
 // match, including short quotations, in the indicated original passage.
-function trace(text: string, query: string, sources: Awaited<ReturnType<typeof fresh>>) {
-  const ids = new Set([...text.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
+function trace(
+  text: string,
+  query: string,
+  evidence: { sources: Awaited<ReturnType<typeof fresh>>; ids: Set<number> },
+) {
+  const { sources, ids } = evidence;
   const references = sources
     .filter((s) => ids.has(s.id))
     .map(({ id, path, line, digest }) => ({ id, path, line, digest }));
@@ -199,10 +204,14 @@ async function review(ws: Workspace, input: SaveSelection, context: SaveContext)
     throw new UserError("Incomplete or redacted original.");
   const policy = await capturePolicy(data.ws);
   const sources = await fresh(data.ws, data.sources);
-  const plain = "chat" in input && !sources.length;
+  const ids =
+    "chat" in input
+      ? sourceNumbers(interpretation)
+      : new Set([...interpretation.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
+  const plain = "chat" in input && (!sources.length || !ids.size);
   const { quotes, references, valid } = plain
     ? { quotes: [], references: [], valid: true }
-    : trace(interpretation, userText, sources);
+    : trace(interpretation, userText, { sources, ids });
   const { servedModel: model, effort } = execution;
   const content = [
     "## User message",

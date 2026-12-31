@@ -62,6 +62,8 @@ export async function provider(
     html: false,
     cut: () => {},
     pieces: [] as string[],
+    beforeTool: "",
+    source: 1,
     stream: (_content: string): void => {
       throw new Error("No partial response");
     },
@@ -131,7 +133,7 @@ export async function provider(
               type: "function",
               function: search
                 ? { name: "search_notes", arguments: JSON.stringify({ query: "retrieval" }) }
-                : { name: "read_passage", arguments: JSON.stringify({ source: 1 }) },
+                : { name: "read_passage", arguments: JSON.stringify({ source: behavior.source }) },
             },
           ],
         }
@@ -147,6 +149,19 @@ export async function provider(
       return;
     }
     for (const data of [
+      ...(tool && behavior.beforeTool
+        ? [
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: "assistant", content: behavior.beforeTool },
+                  finish_reason: null,
+                },
+              ],
+            },
+          ]
+        : []),
       { choices: [{ index: 0, delta, finish_reason: null }] },
       {
         choices: [
