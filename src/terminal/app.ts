@@ -6,7 +6,6 @@ import {
   isKeyRepeat,
   Key,
   matchesKey,
-  ProcessTerminal,
   ScrollView,
   SelectList,
   type SelectListTheme,
@@ -81,6 +80,7 @@ import {
 import { openInEditor, openLogin, overSsh, shelf, trackMouse } from "./library.ts";
 import { navigator, prompts, rejection } from "./prompts.ts";
 import { Outbox } from "./queue.ts";
+import { ChatTerminal } from "./selection.ts";
 import { anchorView } from "./transcript.ts";
 import {
   browserPage,
@@ -208,16 +208,23 @@ export async function terminal(options: Options, signal: AbortSignal) {
     return noteSearch;
   }
   const projectName = () => access.project?.project.name;
-  const device = new ProcessTerminal({ onExternalStdoutWrite() {} });
+  const device = new ChatTerminal({ onExternalStdoutWrite() {} });
   const ui = new ChatScreen(device, true, state, {
     mouse: true,
     wheelScrollLines: 3,
-    copyOnSelect: true,
+    copyOnSelect: false,
     copySelection: async (text) => {
+      if (/^[\s\u2500-\u257f]+$/u.test(text)) return "";
       const result = await copyText(text);
-      return result === true && ko ? "선택한 내용을 복사했습니다." : result;
+      if (result !== true) return result;
+      const count = Array.from(text).length;
+      return t(
+        `${count}자 복사했습니다.`,
+        `Copied ${count} ${count === 1 ? "character" : "characters"}.`,
+      );
     },
   });
+  device.copyOnRelease = (enabled) => ui.setCopyOnSelect(enabled);
   let color = palette(process.env.ATA_THEME === "light");
   const listTheme: SelectListTheme = {
     selectedPrefix: (s) => color.accent(s),
@@ -735,12 +742,24 @@ export async function terminal(options: Options, signal: AbortSignal) {
         recent && model === `${recent.reply.provider}/${recent.reply.model}` ? recent : undefined;
       const n = room.chat.summary?.model === model ? room.chat.summary?.count : undefined;
       const missing = (last?.omissions?.omitted ?? 0) + (last?.omissions?.compressed.length ?? 0);
-      if (n || missing || last?.omissions?.restricted || room.chat.summaryInvalid) {
-        const label = n
+      if (
+        n ||
+        missing ||
+        last?.omissions?.restricted ||
+        room.chat.summaryInvalid ||
+        room.chat.compactUsage
+      ) {
+        const summaryLabel = n
           ? t(`대화 ${n}개 요약됨`, `${n} ${n === 1 ? "turn" : "turns"} summarized`)
           : missing
             ? t(`대화 ${missing}개 축약됨`, `${missing} turns shortened`)
-            : t("일부 대화 제외됨", "Some turns excluded");
+            : room.chat.compactUsage
+              ? t("요약 사용량", "Summary usage")
+              : t("일부 대화 제외됨", "Some turns excluded");
+        const label =
+          n && missing
+            ? t(`요약 ${n} · 축약 ${missing}`, `${n} summarized · ${missing} shortened`)
+            : summaryLabel;
         const usage = room.chat.compactUsage;
         rows.push(
           p.warm(
@@ -1223,8 +1242,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
       // Senpi sends a terminal at most 100,000 base64 characters.
       if (unconfirmed && Buffer.byteLength(text) > 75_000)
         return t(
-          "너무 길어 터미널로 보내지 못했습니다. 원격 컴퓨터에만 복사했습니다.",
-          "Too long for your terminal. Copied on the remote computer only.",
+          "너무 길어 터미널로 보내지 못했습니다. 원격 컴퓨터의 클립보드를 확인하세요.",
+          "Too long for your terminal. Check the remote clipboard.",
         );
       return unconfirmed
         ? t(
@@ -2289,7 +2308,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
     }
     if (cmd === "help") return navigate(help(t));
     if (cmd === "compact") {
-      if (options.local || !thread.chat.turns.length) {
+      if (options.local || (!thread.chat.turns.length && !thread.chat.restricted)) {
         message = t("요약할 대화가 없습니다.", "Nothing to summarize.");
         return;
       }

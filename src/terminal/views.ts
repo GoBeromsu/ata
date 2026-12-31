@@ -1,4 +1,6 @@
 import {
+  copyLineSources,
+  deferLineSources,
   Markdown,
   type SelectList,
   type SlashCommand,
@@ -11,6 +13,7 @@ import { type AuditItem, type AuditReport, formatFindings } from "../audit.ts";
 import type { Receipt, Source } from "../capture.ts";
 import { activePending, type Chat, needsRecovery } from "../chat.ts";
 import type { Difference, DraftDetail, draftList, Failure, openSearch } from "../commands.ts";
+import { maySendVersion } from "../context.ts";
 import type { ChangePreview, HistoryEntry } from "../history.ts";
 import { interview } from "../profile.ts";
 import type { Project } from "../project.ts";
@@ -31,6 +34,8 @@ import {
   spaces,
   type Translate,
 } from "./design.ts";
+import { contextLoss, versionNotice } from "./history-notices.ts";
+import { plainSources, sourceBlock, transformedSources } from "./selection.ts";
 import { hardBreaks, layouts, ranges } from "./transcript.ts";
 
 export type Block = { label: string; lines: string[]; mark?: "-" | "+" };
@@ -227,12 +232,12 @@ function sections(t: Translate) {
       "Above an estimated 80% of context, ata summarizes older turns. /compact also keeps recent turns. /summary opens the summary. Esc cancels. This uses tokens on the same model and account. After failure ata keeps the last valid summary and waits five turns, or use /compact to retry now.",
     ),
     t(
-      "휠은 세 줄씩 이동합니다. 드래그하면 선택한 글을 복사합니다. 터미널 자체 선택은 Terminal.app에서 Fn, iTerm2에서 Option, VS Code에서 terminal.integrated.macOptionClickForcesSelection을 켠 뒤 Option, 그 외에는 보통 Shift를 누르고 드래그하세요.",
-      "Wheel: three rows. Drag to copy. For native selection, drag with Fn in Terminal.app, Option in iTerm2, Option in VS Code after enabling terminal.integrated.macOptionClickForcesSelection, or usually Shift elsewhere.",
+      "휠은 세 줄씩 이동합니다. 한 칸을 넘어 드래그해 원문을 복사하세요. 클릭이나 더블클릭으로는 복사하지 않습니다. 터미널 자체 선택은 Terminal.app에서 Fn, iTerm2에서 Option, VS Code에서 terminal.integrated.macOptionClickForcesSelection을 켠 뒤 Option, 그 외에는 보통 Shift를 누르고 드래그하세요.",
+      "Wheel: three rows. Drag more than one cell to copy the source. Clicks and double-clicks do not copy. For native selection, drag with Fn in Terminal.app, Option in iTerm2, Option in VS Code after enabling terminal.integrated.macOptionClickForcesSelection, or usually Shift elsewhere.",
     ),
     t(
-      "빈 입력란에서 Ctrl+F 또는 /find 로 대화 검색, Enter 이전, ↑ 다음, Esc 맨 아래. Ctrl+O로 긴 글을 펼칩니다. 수정된 노트의 이전 버전에 근거한 대화는 화면에 남지만 모델에 보내지 않습니다.",
-      "Ctrl+F on empty input or /find searches this chat. Enter older, ↑ newer, Esc bottom. Ctrl+O expands long messages. Turns based on edited notes stay visible but are not sent to the model.",
+      "빈 입력란에서 Ctrl+F 또는 /find 로 대화 검색, Enter 이전, ↑ 다음, Esc 맨 아래. Ctrl+O로 긴 글을 펼칩니다. 수정·이동·삭제된 노트에 근거한 대화는 접근 권한이 있으면 화면에 남지만 모델에 보내지 않습니다. 별도 대화에 노트 기반 답변은 공유하지 않습니다.",
+      "Ctrl+F on empty input or /find searches this chat. Enter older, ↑ newer, Esc bottom. Ctrl+O expands long messages. Answers based on edited, moved or deleted notes stay visible while access allows, but are not sent. Side chats do not receive note-based answers.",
     ),
     t(
       "답변 중 Enter로 최대 20개까지 대기합니다. ↑로 마지막 메시지 수정, Alt+↑↓로 선택, Enter 수정, Del 삭제, Ctrl+↑↓ 순서 변경, Ctrl+N 다음 메시지 바로 전송. Ctrl+Shift+↑/↓로 질문 사이를 이동합니다.",
@@ -359,8 +364,9 @@ export function browserPage(result: AsideResult, t: Translate): Page {
 
 function bodyLines(body: string, w: number, p: Colors) {
   // CommonMark needs a boundary between bold punctuation and a Korean suffix.
+  const source = redact(body);
   const text = new Markdown(
-    redact(body).replace(/(\*\*[^*\n]*[\p{P}\p{S}]\*\*)(?=[가-힣])/gu, "$1\ufeff"),
+    source.replace(/(\*\*[^*\n]*[\p{P}\p{S}]\*\*)(?=[가-힣])/gu, "$1\ufeff"),
     0,
     0,
     {
@@ -397,7 +403,10 @@ function bodyLines(body: string, w: number, p: Colors) {
     },
   );
 
-  return text.render(w).map((line) => line.replaceAll("\ufeff", ""));
+  const raw = text.render(w);
+  const lines = raw.map((line) => line.replaceAll("\ufeff", ""));
+  transformedSources(source, raw, lines);
+  return lines;
 }
 // A fixed mark leads every row of literal text, so the text cannot pose as a label.
 function literal(text: string, width: number) {
@@ -498,6 +507,7 @@ const rendered = new WeakMap<
     expanded: boolean;
     rows: string[];
     breaks: number[];
+    folded: boolean;
     notice?: string;
   }
 >();
@@ -537,6 +547,8 @@ export function conversation(
   const w = Math.max(4, width - 2 * x);
   const rows: string[] = [""];
   const starts = new Map<string, number>();
+  const folded = new Set<string>();
+  let activeTurn: string | undefined;
   const breaks = new Set<number>();
   let boundaries: number[] = [];
   const pad = (line: string) => spaces(x) + clipped(line, w);
@@ -548,13 +560,16 @@ export function conversation(
     if (expanded) return text;
     const lines = text.split("\n");
     const n = lines.length - 3;
+    if (activeTurn && lines.length > 12) folded.add(activeTurn);
     return lines.length <= 12
       ? text
       : `${lines.slice(0, 3).join("\n")}\n${t(`… +${n}줄 (Ctrl+O 펼치기)`, `… +${n} lines (Ctrl+O to expand)`)}`;
   }
   function user(question: string) {
     const lines: string[] = [];
-    for (const source of fold(redact(question)).split("\n")) {
+    const text = fold(redact(question));
+    const begin = rows.length;
+    for (const source of text.split("\n")) {
       if (lines.length) boundaries.push(rows.length + lines.length);
       lines.push(...wrap(source, Math.max(1, w - 4), { hard: true }).split("\n"));
     }
@@ -562,12 +577,16 @@ export function conversation(
       const prefix = i === 0 ? p.accent.bold(" › ") : "   ";
       rows.push(p.user(prefix + p.ink(line) + spaces(w - 3 - visibleWidth(line))));
     }
+    plainSources(text, lines);
+    copyLineSources(lines, rows, begin, x + 3);
     rows.push("");
   }
   function answer(text: string) {
     const body = bodyLines(text, w - 3, p);
+    const begin = rows.length;
     for (const i of hardBreaks(text, body)) boundaries.push(rows.length + i);
     for (const line of body) rows.push(`   ${line}`);
+    copyLineSources(body, rows, begin, x + 3);
     rows.push("");
   }
   const pending = activePending(chat);
@@ -583,7 +602,9 @@ export function conversation(
       : chat.turns[summary.count - 1]);
   function divider() {
     if (!summary) return;
-    const ids = new Set(chat.turns.filter((turn) => !turn.editedNote).slice(0, summary.count));
+    const ids = new Set(
+      chat.turns.filter((turn) => !turn.version || maySendVersion(turn.version)).slice(0, summary.count),
+    );
     const numbers = ordered.flatMap((turn, i) => ("reply" in turn && ids.has(turn) ? [i + 1] : []));
     const n = ranges(numbers);
     rows.push(p.line("─".repeat(w)));
@@ -604,25 +625,35 @@ export function conversation(
     );
   }
   let previousEdit: string | undefined;
+  const explained = chat.turns.some((turn) => turn.omissions?.stale);
+  let previousLoss: string[] = [];
   for (const turn of ordered) {
     finish();
     const id = "reply" in turn ? turn.turnId : turn.id;
+    activeTurn = id;
     if (id) starts.set(id, rows.length);
     boundaries = [];
-    const edited = "reply" in turn ? turn.editedNote : undefined;
+    const edited = "reply" in turn ? versionNotice(turn.version, t, explained) : undefined;
     const showEdit = edited !== previousEdit ? edited : undefined;
     previousEdit = edited;
+    const loss = "reply" in turn ? contextLoss(turn.omissions, t) : [];
+    const added = loss.filter((reason) => !previousLoss.includes(reason));
+    previousLoss = loss;
+    const notice = [showEdit, ...added].join("\n");
     const cached = "reply" in turn && rendered.get(turn);
     if (
       cached &&
-      cached.notice === showEdit &&
+      cached.notice === notice &&
       cached.width === width &&
       cached.p === p &&
       cached.t === t &&
       cached.expanded === expanded
     ) {
       for (const offset of cached.breaks) breaks.add(rows.length + offset);
+      if (id && cached.folded) folded.add(id);
+      const start = rows.length;
       rows.push(...cached.rows);
+      deferLineSources([cached.rows], rows, start);
       ready = rows.length;
       if (turn === boundary) divider();
       continue;
@@ -665,15 +696,7 @@ export function conversation(
     }
     const body = turn.reply.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
     answer(fold(body));
-    if (showEdit)
-      for (const line of wrapTextWithAnsi(
-        t(
-          `${redact(showEdit)}의 이전 버전을 바탕으로 한 대화로, 모델에는 보내지 않습니다.`,
-          `Based on an earlier version of ${redact(showEdit)}. The model does not see these turns.`,
-        ),
-        w - 3,
-      ))
-        rows.push(`   ${p.warm(line)}`);
+    if (showEdit) for (const line of wrapTextWithAnsi(showEdit, w - 3)) rows.push(`   ${p.warm(line)}`);
     const cited = new Set([...body.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
     for (const [i, ref] of turn.sources.entries()) {
       if (!expanded && !cited.has(i + 1)) continue;
@@ -687,7 +710,9 @@ export function conversation(
         `   ${p.warm(t("일부 노트만 검색했습니다.", "Search covered only part of this folder."))}`,
       );
     const o = turn.omissions;
-    if (o && !o.deferred && (o.failed || o.invalid || o.omitted || o.compressed.length)) {
+    for (const message of added)
+      rows.push(...wrapTextWithAnsi(message, w).map((line) => p.warm(line)), "");
+    if (o && (o.failed || o.invalid || (added.length && o.compressed.length))) {
       const notice = o.failure
         ? failureText(o.failure, t)
         : o.failed
@@ -697,8 +722,8 @@ export function conversation(
             )
           : o.invalid
             ? t("이전 요약은 더 이상 사용하지 않습니다.", "The previous summary is no longer in use.")
-            : t("이전 대화를 줄였습니다.", "Earlier context was shortened.");
-      rows.push(...wrapTextWithAnsi(notice, w).map((line) => p.warm(line)), "");
+            : "";
+      if (notice) rows.push(...wrapTextWithAnsi(notice, w).map((line) => p.warm(line)), "");
       for (const id of o.compressed) {
         const index = chat.turns.findIndex((row) => row.turnId === id);
         const n = chat.turns[index]?.query.split("\n").length ?? 0;
@@ -741,14 +766,16 @@ export function conversation(
     if (turn.sources.length || expanded) rows.push("");
     finish();
     for (const row of boundaries) breaks.add(row);
+    const block = sourceBlock(rows, begin);
     rendered.set(turn, {
       width,
       p,
       t,
       expanded,
-      rows: rows.slice(begin),
+      rows: block,
+      folded: !!id && folded.has(id),
       breaks: boundaries.map((row) => row - begin),
-      notice: showEdit,
+      notice,
     });
     if (turn === boundary) divider();
   }
@@ -762,7 +789,7 @@ export function conversation(
   }
   finish();
   const lines = rows;
-  layouts.set(lines, { width, expanded, starts, breaks });
+  layouts.set(lines, { width, expanded, starts, breaks, folded });
   frames.set(chat, {
     pending: pendingKey,
     turns: chat.turns,

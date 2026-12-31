@@ -1,6 +1,6 @@
 import type { Workspace } from "./config.ts";
 import { hash, UserError } from "./safety.ts";
-import { noteStamp } from "./scope.ts";
+import { allowed, noteStamp } from "./scope.ts";
 import type { Exchange, Reply } from "./senpi.ts";
 import { type SummaryFailure, type SummaryJob, summarize, summaryCopy, verified } from "./summary.ts";
 import type { Evidence } from "./vault.ts";
@@ -36,6 +36,10 @@ export type History = Exchange & {
   origin?: Origin;
 };
 export type Omissions = {
+  stale?: number;
+  sideNotes?: boolean;
+  shortSummary?: boolean;
+  untracked?: boolean;
   failed?: boolean;
   failure?: SummaryFailure;
   deferred?: boolean;
@@ -109,6 +113,7 @@ export async function selectHistory(
     ? summaryCopy(summary.text, room - (shorten ? 0 : size(covered.length)) - 100, projected)
     : "";
   const extra = text ? projected(text) + 100 : 0;
+  omissions.shortSummary = !!summary && summary.text !== text;
   const selected = shorten
     ? budget(
         recent.filter((turn) => canSendHistory(ws, turn)),
@@ -130,8 +135,8 @@ export async function selectHistory(
 
 type Tracked = Pick<History, "origin" | "sources">;
 
-// Access and freshness are independent. A missing stamp means the path is
-// gone or inaccessible, not an edit whose original answer can be displayed.
+// A missing file cannot tell us its new name. Its last known path still
+// has to pass every current rule before we can even display the old text.
 export function historyAccess(ws: Workspace, turn: Tracked) {
   const scope = currentScope(ws);
   const origin = turn.origin;
@@ -141,13 +146,15 @@ export function historyAccess(ws: Workspace, turn: Tracked) {
     !(turn.sources ?? []).every((ref) => origin.notes.some((n) => n.path === ref.path))
   )
     return;
-  let edited: string | undefined;
+  const changes: string[] = [];
+  const missing: string[] = [];
   for (const n of origin.notes) {
+    if (!n.stamp || !allowed(ws, n.path)) return;
     const stamp = noteStamp(ws, n.path);
-    if (!stamp || !n.stamp) return;
-    if (stamp !== n.stamp) edited ??= n.path;
+    if (!stamp) missing.push(n.path);
+    else if (stamp !== n.stamp) changes.push(n.path);
   }
-  return { edited };
+  return { edited: changes[0] ?? missing[0], changes, missing };
 }
 
 // The policy for still-readable history. Never consulted for revoked access.

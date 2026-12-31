@@ -1,7 +1,7 @@
 import { generateSummaryWithUsage, type ModelRuntime } from "@code-yeongyu/senpi";
 import { z } from "zod";
 import type { Workspace } from "./config.ts";
-import { authorized, canSendHistory, type History, provenance, replyText } from "./context.ts";
+import { canSendHistory, type History, provenance, replyText } from "./context.ts";
 import type { Reply, Usage } from "./model-runtime.ts";
 import { hash, redact, UserError } from "./safety.ts";
 
@@ -76,7 +76,7 @@ export function verified(ws: Workspace, turns: History[], data: unknown) {
   const parsed = checkpoint.safeParse(data);
   if (!parsed.success) return;
   const value = parsed.data;
-  if (value.count > turns.length || sanitize(value.text) !== value.text || !authorized(ws, value))
+  if (value.count > turns.length || sanitize(value.text) !== value.text || !canSendHistory(ws, value))
     return;
   const prefix = turns.filter((turn) => canSendHistory(ws, turn)).slice(0, value.count);
   if (

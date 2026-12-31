@@ -41,7 +41,7 @@ import { instructions, type Mode } from "./profile.ts";
 import { reusable } from "./project.ts";
 import { CitationRejected, PassingError, ScopeChanged, SourceEdited } from "./reply-flow.ts";
 import { clean, directory, hash, redact, UserError } from "./safety.ts";
-import { accessRevision, noteStamp } from "./scope.ts";
+import { accessRevision } from "./scope.ts";
 import { selectedSkills, skillPrompt } from "./skills.ts";
 import { combined, type Memory } from "./summary.ts";
 import { loginEvents } from "./terminal/library.ts";
@@ -387,9 +387,13 @@ export async function respondCore(
       job.onProgress?.("Knowledge tools unavailable · Continuing without tools");
     }
     const omissions = job.omissions ?? { compressed: [], omitted: 0, restricted: 0, excerpts: 0 };
+    omissions.stale = 0;
     const eligible = (job.history ?? []).filter((turn) => {
       if (turn.reply.provider === provider && canSendHistory(ws, turn, mode === "side")) return true;
-      if (!historyAccess(ws, turn)) omissions.restricted++;
+      if (!turn.origin) omissions.untracked = true;
+      else if (!historyAccess(ws, turn)) omissions.restricted++;
+      else if (mode === "side" && turn.origin.notes.length) omissions.sideNotes = true;
+      else omissions.stale = (omissions.stale ?? 0) + 1;
       return false;
     });
     const latest = eligible.at(-1);
@@ -601,7 +605,7 @@ export async function respondCore(
     checkScope();
     if (job.onOrigin) {
       const originAtCompletion = provenance(ws, origins, items);
-      if (originAtCompletion.notes.some((n) => !noteStamp(ws, n.path))) throw new SourceEdited();
+      if (!historyAccess(ws, { origin: originAtCompletion })) throw new SourceEdited();
       job.onOrigin(originAtCompletion);
     }
     // Only a validated note answer may become a checkpoint while the session closes.

@@ -6,30 +6,45 @@ type Layout = {
   width: number;
   expanded: boolean;
   starts: Map<string, number>;
+  folded: Set<string>;
   breaks: Set<number>;
 };
 export const layouts = new WeakMap<string[], Layout>();
 
 export function anchorView(scroll: ScrollView, refresh: () => void) {
-  let prior: Layout | undefined;
+  let prior: string[] | undefined;
   return (rows: string[]) => {
     const next = layouts.get(rows);
     if (!next) return;
-    const before = prior;
-    prior = next;
-    if (
-      !before ||
-      scroll.isFollowingEnd ||
-      !scroll.scrollTop ||
-      (next.width === before.width && next.expanded === before.expanded)
-    )
-      return;
-    const anchor = Array.from(before.starts).findLast(([, row]) => row <= scroll.scrollTop);
+    const old = prior;
+    prior = rows;
+    if (!old || old === rows) return;
+    const before = layouts.get(old);
+    if (!before || (next.width === before.width && next.expanded === before.expanded)) return;
+    const bottom = scroll.isFollowingEnd;
+    if (bottom && (!next.expanded || before.expanded)) return;
+    const anchor = Array.from(before.starts).findLast(([id, row]) =>
+      bottom ? before.folded.has(id) && row >= scroll.scrollTop : row <= scroll.scrollTop,
+    );
     if (!anchor) return;
     const target = next.starts.get(anchor[0]);
     if (target === undefined) return;
+    let position = target;
+    if (next.width !== before.width) {
+      const marker = stripTerminalSequences(old[scroll.scrollTop] ?? "")
+        .trim()
+        .slice(0, 32);
+      const end = Array.from(next.starts.values()).find((row) => row > target) ?? rows.length;
+      if (marker)
+        for (let i = target; i < end; i++) {
+          if (stripTerminalSequences(rows[i] ?? "").includes(marker)) {
+            position = i;
+            break;
+          }
+        }
+    }
     scroll.updateLayout(rows.length, scroll.viewportHeight, refresh);
-    scroll.scrollTo(target, { disableFollow: true });
+    scroll.scrollTo(position, { disableFollow: true });
   };
 }
 

@@ -103,6 +103,7 @@ test("Long review: failed update preserves verified memory across restart and wa
   assert.equal(sums, 2);
   assert.equal(screen(c).match(/Could not summarize/g)?.length, 1);
   assert.doesNotMatch(screen(c), /Earlier context was shortened/);
+  assert.match(screen(c), /model receives extracts/);
   await converse(f.ws, c, `retry ${question}`, hooks());
   assert.equal(sums, 3);
   assert.doesNotMatch(JSON.stringify(failed), /MOONSTONE <\/previous-summary>/);

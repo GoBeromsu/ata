@@ -1800,8 +1800,58 @@ test("Long review: a plain drag copies only the selection through the stubbed cl
   term.send(`\x1b[<0;${x};${row + 1}M\x1b[<32;${x + 7};${row + 1}M\x1b[<0;${x + 7};${row + 1}m`);
   await term.see(/Copied/);
   assert.equal(await read(), "SELECTME");
+  await term.see(/Copied 8 characters/);
   await term.close();
 });
+
+for (const kind of ["code", "paragraph", "korean", "clicks", "failure"]) {
+  test(`Source selection: ${kind} uses only the intended source interval`, async (t) => {
+    const f = await provider(t);
+    const { env, node, read } = await clipboard(f, kind !== "failure");
+    const term = await launch(t, { root: f.root, env }, chatArgs, { node, cols: 50, rows: 28 });
+    const paragraph =
+      kind === "korean"
+        ? "Alpha, 오늘은 문장이 길어서 다음 줄로 넘어가도 원래대로 복사한다. END"
+        : "Alpha, then beta. The next few words will wrap over several lines without a hard break. END";
+    const code = "const first = 1;\n  const indented = 2;";
+    f.behavior.answer = kind === "korean" ? paragraph : `${paragraph}\n\n\`\`\`ts\n${code}\n\`\`\``;
+    await term.see(empty);
+    await term.enter("Example");
+    const grid = (
+      await term.see(
+        kind === "korean" ? /END[\s\S]*Type your message/ : /indented = 2;[\s\S]*Type your message/,
+      )
+    ).split("\n");
+    const point = (str: string, last = false) => {
+      const y = grid.findIndex((l) => l.includes(str));
+      assert.notEqual(y, -1);
+      const row = grid[y] ?? "";
+      return { x: visibleWidth(row.slice(0, row.indexOf(str))) + (last ? str.length : 1), y: y + 1 };
+    };
+    const a = point(kind === "code" ? "const first" : "Alpha");
+    const b = kind === "code" ? point("indented = 2;", true) : point("END", true);
+    const start = `\x1b[<0;${a.x};${a.y}M`;
+    if (kind === "clicks") {
+      const end = `\x1b[<0;${a.x};${a.y}m`;
+      term.send(`${(start + end).repeat(2)}${start}\x1b[<32;${a.x};${a.y}M${end}`);
+      term.send(`${start}\x1b[<32;${a.x + 1};${a.y}M\x1b[<0;${a.x + 1};${a.y}m`);
+      await term.enter("after clicks");
+      await term.see(/after clicks[\s\S]*indented = 2;[\s\S]*Type your message/);
+      await term.close();
+      assert.equal(await present(join(f.root, "clipboard.txt")), false);
+      return;
+    }
+    term.send(`${start}\x1b[<32;${b.x};${b.y}M\x1b[<0;${b.x};${b.y}m`);
+    if (kind === "failure") {
+      await term.see(/Copy failed/);
+      assert.doesNotMatch(term.bytes(), /Copied/);
+    } else {
+      await term.see(/Copied/);
+      assert.equal(await read(), kind === "code" ? code : paragraph);
+    }
+    await term.close();
+  });
+}
 
 test("Long review: /summary opens the saved text and /compact keeps a recent answer", async (t) => {
   const f = await provider(t);

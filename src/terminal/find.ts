@@ -1,4 +1,5 @@
 import {
+  copyLineSources,
   Input,
   Key,
   matchesKey,
@@ -58,6 +59,7 @@ export function highlights(rows: string[], query: string) {
       line = `${line.slice(0, span.start)}\x1b[7m${line.slice(span.start, span.end)}\x1b[27m${line.slice(span.end)}`;
     painted[row] = line;
   }
+  copyLineSources(rows, painted);
   return { rows: painted, matches: matches.reverse() };
 }
 
@@ -98,6 +100,7 @@ export function finder(query: string, scroll: ScrollView, t: Translate) {
       }
       if (!first) return result.rows;
       const output = result.rows.slice();
+      copyLineSources(result.rows, output);
       output[first.row] =
         output[first.row]?.replaceAll("\x1b[7m", "\x1b[1;7m").replaceAll("\x1b[27m", "\x1b[0m") ?? "";
       return output;

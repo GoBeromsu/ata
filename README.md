@@ -68,6 +68,12 @@ Outside chat, use `ata account [provider]`, `ata account --json` (numbers instea
 
 ### Long conversations
 
+If a note is edited, moved, renamed or deleted, ata keeps the affected answers on screen but does not send them to the model. Current access rules still apply to the last known path. A side conversation does not receive answers based on notes. The transcript explains when earlier turns are shortened or left out, even when a saved summary is also in use.
+
+노트를 수정하거나 이동·삭제하거나 이름을 바꿔도 관련 답변은 화면에 남습니다. 모델에는 보내지 않으며, 마지막 경로의 현재 접근 권한을 따릅니다. 별도 대화에는 노트를 바탕으로 한 답변을 보내지 않습니다. 요약과 함께 발췌하거나 생략한 대화가 있으면 해당 질문에 안내합니다.
+
+Drag across more than one cell to copy the original text, including code indentation. A click or double-click does not copy. A confirmed copy shows the character count. / 한 칸을 넘어 드래그하면 코드 들여쓰기를 포함한 원문을 복사합니다. 클릭이나 더블클릭으로는 복사하지 않으며, 복사가 확인되면 글자 수를 표시합니다.
+
 **Ctrl+O** expands messages over 12 lines and shows usage and context details. Folding does not shorten what you send. While reading earlier turns, **New output** means a reply has arrived below. Type to follow it. **Ctrl+F** still moves right when there is text in the editor.
 
 Drag to copy part of the conversation through the same clipboard path as `/copy`. For the terminal's own selection, drag with **Fn** in Terminal.app, **Option** in iTerm2, **Option** in VS Code after enabling `terminal.integrated.macOptionClickForcesSelection`, or usually **Shift** elsewhere.
@@ -118,15 +124,15 @@ Masked sign-in input never enters history. If a message looks like a secret, ata
 
 Type `/save` or `적어` as a standalone message to preview the latest completed answer or the current `/compose` draft. For an earlier turn, use **Ctrl+O** to find its ID and type `/save <turn-id>`. Check your words, the quoted passages and the agent's interpretation before choosing **Save**. Cancel is the default. A preview is not a fact check: matching a quote does not verify the model's conclusions.
 
-| In the terminal                                                                 | What it does                                                                       |
-| ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `/project create paper \| Research`                                             | Limit a project to the `Research` folder                                           |
-| `/project paper` · `/project off`                                               | Switch scope and start a new conversation                                          |
-| `/search --mode hybrid retrieval`                                               | Combine keyword and link results; inspect the methods with **Ctrl+O**              |
-| `/pin 1` · `/exclude 2` · `/style 3`                                            | Curate results by number in the selected project. Style examples are not evidence. |
-| `/audit` · `/drafts`                                                            | Inspect note issues or private drafts                                              |
-| `/drafts show 1` · `/drafts recover 1 --fields {"description":"Research note"}` | Review a draft and supply missing facts                                            |
-| `/versions` · `/restore 1`                                                      | Preview a previous version; `/undo` is for memory, not notes                       |
+| In the terminal | What it does |
+| --- | --- |
+| `/project create paper \| Research` | Limit a project to the `Research` folder |
+| `/project paper` · `/project off` | Switch scope and start a new conversation |
+| `/search --mode hybrid retrieval` | Combine keyword and link results; inspect the methods with **Ctrl+O** |
+| `/pin 1` · `/exclude 2` · `/style 3` | Curate results by number in the selected project. Style examples are not evidence. |
+| `/audit` · `/drafts` | Inspect note issues or private drafts |
+| `/drafts show 1` · `/drafts recover 1 --fields {"description":"Research note"}` | Review a draft and supply missing facts |
+| `/versions` · `/restore 1` | Preview a previous version; `/undo` is for memory, not notes |
 
 Use `ata project pair paper ~/code/paper` to associate a project with a code folder. Use `ata --project paper search "retrieval"` to select it explicitly. Pass the project by name on commands that write. `ata prefer nature.com --project paper` adds a preference for local ranking of public results. `--mode semantic` or `--embedding` opts in to the local server described below; `--local` disallows embedding requests.
 
@@ -153,13 +159,13 @@ By default `ata mcp` serves search and read. For a narrower connection, first re
 **Markdown templates.** After `ata init`, set `knowledge: {directory: Forms, rules: rules.yaml}` in the profile's `config.yaml`. These paths are relative to the saved vault. Switching the default vault clears this setting. Do not combine it with a private `capture` policy. Make both inputs visible to the active scope. For example, in `rules.yaml`:
 
 ```yaml
-types: { status: Text, rating: Number }
+types: {status: Text, rating: Number}
 templates:
   book:
     folder: Books
     properties:
-      status: { required: true, allowed: [reading, finished] }
-      rating: { required: true, min: 1, max: 5 }
+      status: {required: true, allowed: [reading, finished]}
+      rating: {required: true, min: 1, max: 5}
 ```
 
 Create `Forms/book.md` with YAML frontmatter `status: reading` and a `{{content}}` body. Defaults apply only to new notes. Supply missing values such as `rating` with `--fields '{"rating":4}'`. Other types are `List`, `Checkbox`, `Date`, `DateTime`, and `Tags`; `aliases` and `cssclasses` are lists and `tags` is a tag list. Use `ata --json lint` or `/audit` to inspect issues and template changes without editing notes. A link with no visible target may be outside the active scope. Edits of existing notes under these rules stay in private drafts for manual application because external editors need not respect the lock. Use `/save` on a `/verify` result to review the original evidence before saving.
@@ -183,12 +189,7 @@ One matching template can be selected automatically. Template layout is advisory
 **Optional embeddings.** Set `state/embedding.json` only if you trust a running local server. Replace the example model and dimension with the server's actual values:
 
 ```json
-{
-  "version": 1,
-  "endpoint": "http://127.0.0.1:11434/v1/embeddings",
-  "model": "local-name",
-  "dimensions": 768
-}
+{"version":1,"endpoint":"http://127.0.0.1:11434/v1/embeddings","model":"local-name","dimensions":768}
 ```
 
 Embedding requests send eligible text and the query to that server. A loopback address does not guarantee the server itself stays offline. ata does not download a model. Keyword and link search do not require one.
