@@ -5398,7 +5398,12 @@ test("/copy without a working clipboard keeps the text in a private file and sho
       done(new RegExp(`복사하지 못했습니다[\\s\\S]*${counted(text)}자를\\s+파일에\\s+저장했습니다`)),
     );
     assert.doesNotMatch(screen, /복사했습니다|Clipboard unavailable/);
-    assert.match(screen, /클립보드를\s+사용할\s+수\s+없습니다\.\s+[\d,]+자를/);
+    assert.match(
+      screen,
+      process.platform === "linux"
+        ? /클립보드를\s+사용할\s+수\s+없습니다\.\s+필요한\s+프로그램:\s+`[\s\S]+\.\s+[\d,]+자를/
+        : /클립보드를\s+사용할\s+수\s+없습니다\.\s+[\d,]+자를/,
+    );
     assert.ok(screen.replace(/\s+/g, "").includes(file), screen);
     assert.equal(await readFile(file, "utf8"), text);
     assert.equal((await stat(file)).mode & 0o777, 0o600);
