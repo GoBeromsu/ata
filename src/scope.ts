@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
 import type { Workspace } from "./config.ts";
-import { relativeName, UserError } from "./safety.ts";
+import { hash, relativeName, UserError } from "./safety.ts";
 
 export type PathRules = {
   readonly allow?: readonly string[];
@@ -22,6 +22,12 @@ export function withScope(ws: Scoped, scope: Scope | (() => Scope)): Workspace {
   const current = typeof scope === "function" ? scope : () => scope;
   const scoped: Scoped = { ...ws, [grants]: [...(ws[grants] ?? []), current] };
   return scoped;
+}
+
+// Compare the rules themselves, never the timestamps of the notes they protect.
+export function accessRevision(ws: Scoped, revision: string) {
+  const rules = (ws[grants] ?? []).map((current) => current());
+  return rules.length ? hash(JSON.stringify([revision, rules])) : revision;
 }
 
 export function allowed(ws: Scoped, path: string) {
@@ -83,6 +89,7 @@ export function requireNote(ws: Workspace, path: string) {
 // Do not descend into hidden trees, links, or folders outside the vault.
 export async function* inventory(ws: Workspace, signal?: AbortSignal) {
   const pending = [""];
+  const folders = new Set<string>();
   while (pending.length) {
     signal?.throwIfAborted();
     const parent = pending.pop();
@@ -97,7 +104,7 @@ export async function* inventory(ws: Workspace, signal?: AbortSignal) {
       if (entry.isDirectory()) {
         if (relativeName(path) && join(ws.vault, path) !== ws.home) pending.push(path);
       } else if (markdown(path)) {
-        yield { path, stamp: noteStamp(ws, path) };
+        yield { path, stamp: noteStamp(ws, path, folders) };
       }
     }
   }

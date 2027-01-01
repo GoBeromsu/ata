@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@code-yeongyu/senpi";
+import { AdmissionFailure } from "../src/auth.ts";
 import { type Chat, converse, pendingTurn, restoreChat, withChatScope } from "../src/chat.ts";
 import { withScope } from "../src/scope.ts";
 import { palette } from "../src/terminal/design.ts";
@@ -29,8 +30,15 @@ test("Legacy sessions remain readable but untracked history cannot enter a proje
   const ws = withChatScope(f.ws, () => ({ project: "new", revision: "2" }));
   const restricted = await restoreChat(ws, sm.getSessionId(), options().signal);
   assert.equal(restricted.turns.length, 0);
+  assert.equal(restricted.restricted, 1);
   f.behavior.answer = "fresh";
-  await converse(ws, restricted, "new query", options());
+  await assert.rejects(
+    converse(ws, restricted, "new query", options()),
+    (error) => error instanceof AdmissionFailure && error.code === "account_unverified",
+  );
+  assert.equal(f.requests.length, 1);
+  await converse(ws, restricted, "new query", { ...options(), confirmed: true });
+  assert.equal(f.requests.length, 2);
   assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /OLD_/);
 });
 
@@ -71,7 +79,7 @@ test("Thirteen completed turns and long Korean input survive restart with rules 
   assert.equal(f.requests.length, 15);
 });
 
-test("Oversized history uses a linked local extract, not another model call or a rewritten turn", async (t) => {
+test("Refused summarization uses a linked local extract without rewriting a turn", async (t) => {
   const f = await provider(t);
   f.behavior.answer = "기억";
   const chat: Chat = { turns: [] };
@@ -79,8 +87,11 @@ test("Oversized history uses a linked local extract, not another model call or a
   const first = await converse(f.ws, chat, long, options());
   assert.ok(first.turnId && chat.id);
   const followup = "나".repeat(6000);
+  f.behavior.onStart = () => {
+    f.behavior.mode = f.requests.length === 2 ? "expired" : "answer";
+  };
   const result = await converse(f.ws, chat, followup, options());
-  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests.length, 3);
   const sent = JSON.stringify(f.requests.at(-1));
   assert.ok(sent.includes(followup));
   assert.ok(sent.includes(first.turnId));
@@ -88,7 +99,11 @@ test("Oversized history uses a linked local extract, not another model call or a
   assert.ok(!sent.includes(long));
   assert.deepEqual(result.omissions?.compressed, [first.turnId]);
   assert.equal(result.execution?.effort, "default");
-  assert.match(screen(chat), /compressed 1/);
+  assert.match(screen(chat), /Could not summarize/);
+  assert.match(
+    conversation(chat, "", "", true, 80, palette(false, 0), (_, en) => en).join("\n"),
+    /compressed 1/,
+  );
   assert.equal((await restoreChat(f.ws, chat.id, options().signal)).turns[0]?.query, long);
 });
 
@@ -112,10 +127,11 @@ test("Rule overflow sends nothing and both unanswered IDs remain independently s
   const second = restored.unanswered?.[1];
   assert.ok(second);
   assert.equal(pendingTurn(restored, second.id).query, "둘째 질문");
-  assert.ok(screen(restored).includes(`/resume turn ${second.id}`));
+  assert.match(screen(restored), /첫 질문[\s\S]*\/resume[\s\S]*둘째 질문[\s\S]*\/resume/);
+  assert.ok(!screen(restored).includes(second.id));
 });
 
-test("Revocation filters excerpts, uncited derivatives and restored history before replay", async (t) => {
+test("Revocation hides only the direct reader, including on restore", async (t) => {
   const f = await provider(t);
   let exclude: string[] = [];
   const ws = withScope(f.ws, () => ({ project: { exclude } }));
@@ -126,25 +142,31 @@ test("Revocation filters excerpts, uncited derivatives and restored history befo
   assert.ok(chat.id);
   f.behavior.answer = "SENSITIVE_DERIVED";
   await converse(ws, chat, "follow-up", options());
-  assert.match(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE/);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE/);
   f.behavior.answer = "safe";
   const background = chat.turns;
   await converse(ws, { turns: [] }, "aside", { ...options(), background });
-  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /SENSITIVE|PRIVATE_PASSAGE/);
+  assert.match(JSON.stringify(f.requests.at(-1)), /SENSITIVE_RESULT.*SENSITIVE_DERIVED/);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE/);
   exclude = ["Evidence.md"];
   const live = await converse(ws, chat, "next", options());
-  assert.equal(live.omissions?.restricted, 2);
-  assert.doesNotMatch(screen(chat), /SENSITIVE|Learning/);
+  assert.equal(live.omissions?.restricted, 1);
+  assert.doesNotMatch(screen(chat), /SENSITIVE_RESULT|SENSITIVE_QUERY|Learning/);
+  assert.match(screen(chat), /SENSITIVE_DERIVED/);
   const restored = await restoreChat(ws, chat.id, options().signal);
   assert.deepEqual(
     restored.turns.map((turn) => turn.query),
-    ["next"],
+    ["follow-up", "next"],
   );
   await converse(ws, restored, "last", options());
-  assert.doesNotMatch(JSON.stringify(f.requests.slice(-2)), /SENSITIVE|PRIVATE_PASSAGE|Evidence\.md/);
+  assert.doesNotMatch(
+    JSON.stringify(f.requests.slice(-2)),
+    /SENSITIVE_RESULT|SENSITIVE_QUERY|PRIVATE_PASSAGE|Evidence\.md/,
+  );
+  for (const packet of f.requests.slice(-2)) assert.match(JSON.stringify(packet), /SENSITIVE_DERIVED/);
 });
 
-test("A changed note removes the live excerpt, and switching projects requires a new chat", async (t) => {
+test("A changed note keeps the answer, and switching projects requires a new chat", async (t) => {
   const f = await provider(t);
   let project = "alpha";
   const ws = withChatScope(f.ws, () => ({ project, revision: "1" }));
@@ -156,8 +178,9 @@ test("A changed note removes the live excerpt, and switching projects requires a
   await writeFile(join(ws.vault, "Evidence.md"), "replaced");
   f.behavior.answer = "answer";
   const next = await converse(ws, chat, "next", options());
-  assert.equal(next.omissions?.excerpts, 1);
-  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /SENSITIVE|PRIVATE_PASSAGE/);
+  assert.equal(next.omissions?.restricted, 0);
+  assert.match(JSON.stringify(f.requests.at(-1)), /SENSITIVE/);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)), /PRIVATE_PASSAGE/);
   project = "beta";
   await assert.rejects(converse(ws, chat, "switch", options()), /\/new/);
   await assert.rejects(restoreChat(ws, chat.id, options().signal), /\/new/);

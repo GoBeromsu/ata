@@ -28,3 +28,41 @@ export function noteSearch(ws: Workspace, options?: Parameters<typeof buildIndex
     }
   };
 }
+
+// Chat creates new tool definitions on every turn. Keep only the local
+// lexical/graph index, never a result list or a tool's numbered passages.
+const sessions = new WeakMap<Workspace, { index: Index; idle?: NodeJS.Timeout }>();
+function releaseAfterIdle(owner: WeakRef<Workspace>) {
+  const timer = setTimeout(() => {
+    const ws = owner.deref();
+    if (ws && sessions.get(ws)?.idle === timer) sessions.delete(ws);
+  }, 5 * 60_000);
+  return timer.unref();
+}
+export async function searchNotes(
+  ws: Workspace,
+  query: string,
+  { signal, building }: { signal: AbortSignal; building: (active: boolean) => void },
+) {
+  const prior = sessions.get(ws);
+  clearTimeout(prior?.idle);
+  let index = prior?.index;
+  // A concurrent lookup must never observe a partially refreshed index.
+  sessions.delete(ws);
+  if (!index || !(await index.refresh(signal))) {
+    signal.throwIfAborted();
+    building(true);
+    try {
+      index = await buildIndex(ws, signal);
+    } finally {
+      building(false);
+    }
+  }
+  const result = await index.retrieveAsync(query, "hybrid", undefined, signal);
+  signal.throwIfAborted();
+  sessions.set(ws, {
+    index,
+    idle: index.notes >= 20000 ? releaseAfterIdle(new WeakRef(ws)) : undefined,
+  });
+  return result;
+}

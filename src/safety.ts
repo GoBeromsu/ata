@@ -15,22 +15,81 @@ export function clean(value: string): string {
     .replace(/[\p{Cc}\p{Cf}]/gu, (c) => (c === "\n" || c === "\t" || c === "\u200d" ? c : ""));
 }
 
+const credentialWord =
+  /(?:^|[^\p{L}\p{N}])(?:access|refresh|auth|authorization|authentication|bearer|api|secret|password(?: reset)?|passcode|pin|otp|2fa|mfa|login|session|verification|one[- ]time|인증(?:번호|용)?|로그인|보안|비밀번호|액세스|일회용)[\s():]*$/iu;
+// Closed endings, not a prefix match: decimals, truncated passages (…) and code suffixes stay hidden.
+const tokenCount =
+  /^token\s*[:=]\s*\d{1,7}(?:k|개|건|회|번|자|줄|명|장|원|초|분|시간)?(?:은|는|이|가|을|를|의|에|에서|로|으로|와|과|도|만|까지|까지만|부터|당|씩|만큼|보다|정도|가량|쯤|이다|입니다|면|이면|인데|라서|쯤이야)?[.,!?;:。！？、，]*$/i;
+
+function countContext(text: string, start: number) {
+  return (
+    (!start || /\s/.test(text.charAt(start - 1))) &&
+    !credentialWord.test(text.slice(0, start).trimEnd().slice(-40))
+  );
+}
+
 export function redact(value: string): string {
-  return clean(value)
-    .replace(
-      /(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[\w-]{12,}|AKIA[0-9A-Z]{16})/g,
-      "[redacted]",
-    )
-    .replace(
-      /((?:authorization|(?:api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret|token))["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s&"']+/gi,
-      "$1[redacted]",
-    )
-    .replace(/\bBearer\s+[\w.~+/=-]+/gi, "Bearer [redacted]")
-    .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, "$1[redacted]@")
-    .replace(
-      /-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g,
-      "[redacted]",
-    );
+  return (
+    clean(value)
+      .replace(
+        /(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[\w-]{12,}|AKIA[0-9A-Z]{16})/g,
+        "[redacted]",
+      )
+      // Consume whole number groups, never the start of a following label such as 2FA.
+      .replace(
+        /(token\s*[:=]\s*)\d+(?:(?:[.,]?[ \t]+|,)\p{N}+(?=$|[\s.,!?;:。！？、，)]))+/giu,
+        (match: string, prefix: string, offset: number, text: string) => {
+          // A single sentence separator can introduce a second, unrelated count.
+          const pair = /^\d{1,7}[.,][ \t]+\p{N}+$/u.test(match.slice(prefix.length));
+          if (pair && countContext(text, offset)) return match;
+          return `${prefix}[redacted]`;
+        },
+      )
+      .replace(
+        /((?:authorization|(?:api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret|token))["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s&"']+/gi,
+        (match: string, prefix: string, offset: number, text: string) => {
+          // Only an unquoted, standalone count in prose. Never a URL/key suffix or bearer value.
+          const wrapped = text.charAt(offset - 1) === "(" && match.endsWith(")");
+          const start = wrapped ? offset - 1 : offset;
+          if (
+            tokenCount.test(wrapped ? match.slice(0, -1) : match) &&
+            countContext(text, start) &&
+            (offset + match.length === text.length || /\s/.test(text.charAt(offset + match.length)))
+          )
+            return match;
+          return `${prefix}[redacted]`;
+        },
+      )
+      .replace(/\bBearer\s+[\w.~+/=-]+/gi, "Bearer [redacted]")
+      .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, "$1[redacted]@")
+      .replace(
+        /-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g,
+        "[redacted]",
+      )
+  );
+}
+
+// A local refusal happens before a request or transcript write. Never put the raw value in errors.
+export class RejectedQuestion extends UserError {
+  readonly hint?: string;
+  readonly limit: number;
+  constructor(message: string, query: string, limit: number) {
+    super(message);
+    this.limit = limit;
+    const masked = redact(query);
+    const original = clean(query);
+    if (masked !== original) {
+      let start = 0;
+      while (start < masked.length && masked[start] === original[start]) start++;
+      // Bearer spelling and whitespace can change before the inserted marker.
+      const previous = masked.lastIndexOf("[redacted]", start);
+      const at =
+        previous >= 0 && start < previous + "[redacted]".length
+          ? previous
+          : masked.indexOf("[redacted]", start);
+      this.hint = masked.slice(Math.max(0, at - 24), at + "[redacted]".length).replace(/\s+/g, " ");
+    }
+  }
 }
 
 export function explain(error: unknown): string {

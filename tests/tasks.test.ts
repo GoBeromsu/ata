@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Response } from "node-fetch";
 import { fixture } from "./fixture.ts";
 import { provider } from "./provider.ts";
 
@@ -197,6 +198,7 @@ test("The native ChatGPT OAuth prompt receives a persistent Senpi installation I
         "chatgpt-subscription",
         false,
         AbortSignal.any([controller.signal, AbortSignal.timeout(6500)]),
+        f.ws.home,
         {
           async prompt(question) {
             if (question.type === "select") return "siwc";
@@ -220,4 +222,33 @@ test("The native ChatGPT OAuth prompt receives a persistent Senpi installation I
   assert.match(hosts[0] ?? "", /^urn:uuid:/);
   assert.equal(hosts[0], hosts[1]);
   assert.deepEqual(await readdir(f.ws.vault), []);
+});
+
+test("Every kind of task sends the chosen effort and records the one that was used", async (t) => {
+  const { ws, requests, behavior } = await provider(t, { reasoning: true });
+  const { runTask, resume, history, composition } = await import("../src/tasks.ts");
+  const pages = [{ key: "Retrieval", title: "Retrieval", excerpt: "retrieval" }];
+  const transport = async () =>
+    new Response(JSON.stringify({ pages, message: { items: [] } }), {
+      headers: { "content-type": "application/json" },
+    });
+  const hooks = () => ({ signal: AbortSignal.timeout(8000), thinking: "high", transport }) as const;
+  for (const mode of ["ask", "verify", "compose", "research"] as const) {
+    const answer = await runTask(ws, mode, "retrieval", hooks());
+    assert.ok(answer.summary, mode);
+    if (mode === "compose") assert.equal(composition(ws, answer).execution.effort, "high");
+  }
+  behavior.mode = "expired";
+  await assert.rejects(runTask(ws, "ask", "retrieval", hooks()));
+  behavior.mode = "answer";
+  const failed = (await history(ws))[0];
+  assert.equal(failed?.status, "failed");
+  assert.ok((await resume(ws, failed.id, hooks())).summary);
+  const fallback = await runTask(ws, "compose", "retrieval", { ...hooks(), thinking: "max" });
+  assert.equal(composition(ws, fallback).execution.effort, "medium");
+  assert.deepEqual(
+    [...new Set(requests.slice(0, -1).map((request) => request.reasoning_effort))],
+    ["high"],
+  );
+  assert.equal(requests.at(-1)?.reasoning_effort, "medium");
 });

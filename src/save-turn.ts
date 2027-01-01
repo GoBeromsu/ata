@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { capture, textSource } from "./capture.ts";
 import { checkSensitive } from "./capture-state.ts";
 import { type Chat, restoreChat } from "./chat.ts";
+import { sourceNumbers } from "./chat-references.ts";
 import type { Workspace } from "./config.ts";
 import { authorized, currentScope, replyText } from "./context.ts";
 import { checkFidelity } from "./fidelity.ts";
@@ -10,7 +11,7 @@ import { openAccess } from "./permissions.ts";
 import { capturePolicy, stampExecution } from "./policy.ts";
 import { styleExamples } from "./project.ts";
 import { hash, readBounded, UserError } from "./safety.ts";
-import { requireNote } from "./scope.ts";
+import { noteStamp, requireNote } from "./scope.ts";
 import { type Answer, composition } from "./tasks.ts";
 import { type Evidence, MAX_NOTE } from "./vault.ts";
 
@@ -25,6 +26,7 @@ export type SavePreview = {
   readonly interpretation: string;
   readonly quotes: readonly Quote[];
   readonly references: readonly Citation[];
+  readonly plain: boolean;
   readonly partial: boolean;
   readonly status: "ready" | "unverified";
   readonly model?: string;
@@ -78,6 +80,7 @@ async function original(ws: Workspace, input: SaveSelection, context: SaveContex
       interpretation: replyText(turn.reply),
       execution: turn.execution,
       sources: turn.sources,
+      sourceStarts: turn.sourceStarts,
       partial: !!turn.partial,
       session: stored.id,
     };
@@ -117,11 +120,12 @@ async function fresh(ws: Workspace, refs: Reference[]) {
   return Promise.all(
     refs.map(async ({ path, line, end, digest, route }, index) => {
       for (const via of route ?? []) requireNote(ws, via);
-      const stamp = requireNote(ws, path);
+      const stamp = noteStamp(ws, path);
+      if (!stamp) throw new UserError("Original source unavailable.");
       const bytes = await readBounded(join(ws.vault, path), MAX_NOTE);
       const raw = bytes.toString("utf8");
       if (stamp !== requireNote(ws, path) || hash(bytes) !== digest || !Buffer.from(raw).equals(bytes))
-        throw new UserError("Source bytes or passage changed.");
+        throw new UserError("Original source unavailable: source bytes or passage changed.");
       // Keep the actual separators: CRLF must not verify a generated LF quotation.
       const rows = raw.split(/(\r\n?|\n)/);
       if (
@@ -140,8 +144,12 @@ async function fresh(ws: Workspace, refs: Reference[]) {
 
 // The compose advisory check folds whitespace. Publication instead requires a literal
 // match, including short quotations, in the indicated original passage.
-function trace(text: string, query: string, sources: Awaited<ReturnType<typeof fresh>>) {
-  const ids = new Set([...text.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
+function trace(
+  text: string,
+  query: string,
+  evidence: { sources: Awaited<ReturnType<typeof fresh>>; ids: Set<number> },
+) {
+  const { sources, ids } = evidence;
   const references = sources
     .filter((s) => ids.has(s.id))
     .map(({ id, path, line, digest }) => ({ id, path, line, digest }));
@@ -197,15 +205,26 @@ async function review(ws: Workspace, input: SaveSelection, context: SaveContext)
     throw new UserError("Incomplete or redacted original.");
   const policy = await capturePolicy(data.ws);
   const sources = await fresh(data.ws, data.sources);
-  const { quotes, references, valid } = trace(interpretation, userText, sources);
+  const ids =
+    "chat" in input
+      ? sourceNumbers(interpretation, "sourceStarts" in data ? data.sourceStarts : undefined)
+      : new Set([...interpretation.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
+  const plain = "chat" in input && (!sources.length || !ids.size);
+  const { quotes, references, valid } = plain
+    ? { quotes: [], references: [], valid: true }
+    : trace(interpretation, userText, { sources, ids });
   const { servedModel: model, effort } = execution;
   const content = [
     "## User message",
     literal(userText),
-    "## Verified quotations",
-    ...quotes.map((q) => `${location(q)}\n${literal(q.text)}`),
-    "## Passage references",
-    ...references.map(location),
+    ...(plain
+      ? ["## Answer without a checked source"]
+      : [
+          "## Verified quotations",
+          ...quotes.map((q) => `${location(q)}\n${literal(q.text)}`),
+          "## Passage references",
+          ...references.map(location),
+        ]),
     "## Model interpretation (not verified)",
     literal(interpretation),
     ...(partial ? ["Search coverage may be incomplete."] : []),
@@ -237,6 +256,7 @@ async function review(ws: Workspace, input: SaveSelection, context: SaveContext)
     interpretation,
     quotes,
     references,
+    plain,
     partial,
     status,
     model,

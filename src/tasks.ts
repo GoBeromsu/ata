@@ -24,6 +24,7 @@ import {
   exclusive,
   hash,
   publicUrl,
+  RejectedQuestion,
   readBounded,
   redact,
   statIfPresent,
@@ -32,7 +33,7 @@ import {
 import { noteStamp } from "./scope.ts";
 import type { LocalEmbedding } from "./search-embedding.ts";
 import type { SearchMode } from "./search-index.ts";
-import { type Execution, synthesize, type Usage } from "./senpi.ts";
+import { type Effort, type Execution, synthesize, type Usage } from "./senpi.ts";
 import { buildIndex, type Evidence, MAX_NOTE, readNote } from "./vault.ts";
 
 const reference = z.object({ path: z.string(), line: z.number(), digest: z.string() });
@@ -134,6 +135,7 @@ export type Hooks = {
   searchMode?: SearchMode;
   embedding?: LocalEmbedding;
   transport?: Transport;
+  thinking?: Effort;
   onProgress?: (stage: string) => void;
   onStart?: (id: string) => void;
   onModelFailure?: (answer: Answer) => void;
@@ -181,7 +183,11 @@ export async function history(ws: Workspace, limit = 20, signal?: AbortSignal, i
 function checked(mode: Mode, raw: string) {
   const query = clean(raw).trim();
   if (!query || query.length > 4000 || query !== redact(query))
-    throw new UserError("Enter a question without credentials (up to 4000 characters).");
+    throw new RejectedQuestion(
+      "Enter a question without credentials (up to 4000 characters).",
+      query,
+      4000,
+    );
   if (mode === "research" && /^[a-z][a-z0-9+.-]*:\/\//i.test(query)) publicUrl(query);
   return query;
 }
@@ -317,6 +323,7 @@ async function execute(
         mode: run.mode,
         items,
         signal: combined,
+        thinking: hooks.thinking,
         onProgress,
         onExecution(value) {
           execution = value;

@@ -36,6 +36,9 @@ export function lexicalIndex() {
   const shards: MiniSearch<Row>[] = [];
   const rows: Row[] = [];
   const queries = new Map<string, Hit[]>();
+  const ids = new Map<string, number[]>();
+  const indexed = (row: Row) =>
+    row.heading.toLowerCase() === row.title.toLowerCase() ? { ...row, heading: "" } : row;
   function add(row: Row) {
     if (rows.length % 20000 === 0) {
       shards.push(
@@ -46,9 +49,20 @@ export function lexicalIndex() {
       );
     }
     rows.push(row);
-    shards
-      .at(-1)
-      ?.add(row.heading.toLowerCase() === row.title.toLowerCase() ? { ...row, heading: "" } : row);
+    shards.at(-1)?.add(indexed(row));
+    const bucket = ids.get(row.path) ?? [];
+    bucket.push(row.id);
+    ids.set(row.path, bucket);
+    queries.clear();
+  }
+  function remove(path: string) {
+    for (const id of ids.get(path) ?? []) {
+      const row = rows[id];
+      if (row) shards[Math.floor(id / 20000)]?.remove(indexed(row));
+      delete rows[id];
+    }
+    ids.delete(path);
+    queries.clear();
   }
   function search(terms: string) {
     const previous = queries.get(terms);
@@ -68,7 +82,7 @@ export function lexicalIndex() {
     if (ranked.length <= 2048) queries.set(terms, ranked);
     return ranked;
   }
-  return { rows, add, search };
+  return { rows, add, remove, search };
 }
 
 export function fuse(lists: readonly Hit[][]) {

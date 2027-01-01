@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { ModelRuntime } from "@code-yeongyu/senpi";
-import { DraftRequired, providerFailure } from "../src/auth.ts";
+import { AdmissionFailure, DraftRequired, providerFailure } from "../src/auth.ts";
 import { type Chat, converse, pendingTurn, restoreChat } from "../src/chat.ts";
 import { login, replyText } from "../src/senpi.ts";
 import { signIn } from "../src/terminal/choose.ts";
@@ -14,6 +14,30 @@ const limit = () => AbortSignal.timeout(12000);
 const question = "합성 질문 A";
 const english = (_ko: string, en: string) => en;
 const noPrompt = async () => assert.fail("Unexpected prompt");
+
+test("In-memory supersession retires only the selected ID among identical questions", async (t) => {
+  const f = await provider(t);
+  const chat: Chat = { turns: [] };
+  f.behavior.mode = "unavailable";
+  for (let i = 0; i < 2; i++)
+    await assert.rejects(converse(f.ws, chat, question, { signal: limit() }), /503/);
+  const [first, other] = chat.unanswered ?? [];
+  assert.ok(first && other);
+  f.behavior.mode = "answer";
+  f.behavior.answer = "Done";
+  await converse(f.ws, chat, question, { signal: limit(), supersedes: [first.id] });
+  assert.deepEqual(
+    chat.unanswered?.map((row) => row.id),
+    [other.id],
+  );
+  assert.throws(() => pendingTurn(chat, first.id), /unanswered/);
+  assert.ok(chat.id);
+  const reopened = await restoreChat(f.ws, chat.id, limit());
+  assert.deepEqual(
+    reopened.unanswered?.map((row) => row.id),
+    [other.id],
+  );
+});
 
 for (const mode of ["local", "ssh", "failure"]) {
   test(`OAuth ${mode}: progress keeps the manual link through callback and first answer`, async (t) => {
@@ -37,6 +61,7 @@ for (const mode of ["local", "ssh", "failure"]) {
       },
       english,
       limit(),
+      f.ws.home,
     );
     await Promise.race([ready.promise, done]);
     assert.ok(active);
@@ -70,7 +95,7 @@ test("Device codes and API keys never open a browser; unsafe URLs fail closed", 
   assert.equal(browser.opened.length, 0);
 });
 
-test("Rejected pinned refresh, cancelled callback and anonymous re-login preserve only a draft", async (t) => {
+test("Cancelled callback preserves the draft; anonymous re-login cannot resume another account's turn", async (t) => {
   const browser = interceptBrowser(t);
   const f = await oauthProvider(t);
   await f.store("account-a", ["account-a"]);
@@ -87,6 +112,7 @@ test("Rejected pinned refresh, cancelled callback and anonymous re-login preserv
       },
       english,
       AbortSignal.any([limit(), stop.signal]),
+      f.ws.home,
     ),
     { name: "AbortError" },
   );
@@ -100,6 +126,7 @@ test("Rejected pinned refresh, cancelled callback and anonymous re-login preserv
     },
     english,
     limit(),
+    f.ws.home,
   );
   const url = await Promise.race([ready.promise, done.then(() => assert.fail("Missing callback"))]);
   await f.approve(url.href, "account-b");
@@ -116,6 +143,11 @@ test("Rejected pinned refresh, cancelled callback and anonymous re-login preserv
   assert.deepEqual(f.refreshes, ["account-a"]);
   assert.equal(f.requests.length, 0);
   assert.equal((await f.stored()).pinned, "account-a");
+  f.behavior.answer = "Fresh answer";
+  const fresh: Chat = { turns: [] };
+  await converse(f.ws, fresh, row.query, { signal: limit(), refused: row.refused });
+  assert.deepEqual(f.accounts, ["account-b"]);
+  assert.equal(fresh.turns.length, 1);
 });
 
 test("A busy callback port is actionable without printing the provider error or launching", async (t) => {
@@ -125,7 +157,7 @@ test("A busy callback port is actionable without printing the provider error or 
     throw new Error("EADDRINUSE private diagnostic");
   });
   await assert.rejects(
-    signIn(oauthId, noPrompt, (text) => assert.equal(text, ""), english, limit()),
+    signIn(oauthId, noPrompt, (text) => assert.equal(text, ""), english, limit(), f.ws.home),
     (error) =>
       error instanceof Error && /port is busy/.test(error.message) && !error.message.includes("private"),
   );
@@ -149,9 +181,12 @@ test("Reauthentication sends nothing; explicit retry reuses one user ID and actu
   await assert.rejects(converse(f.ws, chat, question, { signal: limit(), thinking: "high" }), /401/);
   assert.ok(chat.id && chat.file);
   const { id } = pendingTurn(chat);
-  await assert.rejects(converse(f.ws, chat, question, { signal: limit(), resumeId: id }), /Sign in/);
+  await assert.rejects(
+    converse(f.ws, chat, question, { signal: limit(), resumeId: id }),
+    (error) => error instanceof AdmissionFailure && error.code === "sign_in_required",
+  );
   assert.equal(pendingTurn(chat).attempt, 1);
-  await login("fixture", true, limit(), { prompt: async () => f.secret, notify() {} });
+  await login("fixture", true, limit(), f.ws.home, { prompt: async () => f.secret, notify() {} });
   const restored = await restoreChat(f.ws, chat.id, limit());
   assert.equal(f.requests.length, 1);
   f.behavior.mode = "answer";
@@ -192,7 +227,7 @@ test("Explicit turn ID completes only the selected failure across restart", asyn
   const restored = await restoreChat(f.ws, chat.id, limit());
   const second = restored.unanswered?.[1];
   assert.ok(second);
-  await login("fixture", true, limit(), { prompt: async () => f.secret, notify() {} });
+  await login("fixture", true, limit(), f.ws.home, { prompt: async () => f.secret, notify() {} });
   f.behavior.mode = "answer";
   f.behavior.answer = "합성 답변 B";
   await converse(f.ws, restored, second.query, { signal: limit(), resumeId: second.id });
@@ -209,7 +244,7 @@ test("A second 401 stops with account guidance and no further retries", async (t
   f.behavior.mode = "expired";
   const chat: Chat = { turns: [] };
   await assert.rejects(converse(f.ws, chat, question, { signal: limit() }), /401/);
-  await login("fixture", true, limit(), { prompt: async () => f.secret, notify() {} });
+  await login("fixture", true, limit(), f.ws.home, { prompt: async () => f.secret, notify() {} });
   const retry = { signal: limit(), resumeId: pendingTurn(chat).id };
   await assert.rejects(
     converse(f.ws, chat, question, retry),
@@ -328,7 +363,7 @@ for (const outcome of ["answer", "expired"]) {
     await assert.rejects(converse(f.ws, chat, question, { signal: limit() }), /401.*login/);
     assert.ok(chat.id);
     const restored = await restoreChat(f.ws, chat.id, limit());
-    await login("fixture", true, limit(), { prompt: async () => f.secret, notify() {} });
+    await login("fixture", true, limit(), f.ws.home, { prompt: async () => f.secret, notify() {} });
     f.behavior.mode = outcome;
     f.behavior.answer = "ok";
     const retry = () => converse(f.ws, restored, question, { signal: limit(), resumeId: id });

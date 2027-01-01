@@ -1,13 +1,145 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { appendFile, mkdir, readdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { fixture } from "./fixture.ts";
-import { provider } from "./provider.ts";
+import { provider, selectFirstKey } from "./provider.ts";
 
 const cli = resolve("src/cli.ts");
+test("Account repair: unreadable choices identify the profile, not a provider outage", async (t) => {
+  const f = await provider(t);
+  const path = join(f.ws.home, "accounts.json");
+  await chmod(path, 0);
+  f.cleanup.defer(() => chmod(path, 0o600));
+  await assert.rejects(
+    promisify(execFile)(process.execPath, [cli, "--model", "fixture/fixture", "-p", "hi"], {
+      env: f.env,
+      timeout: 18000,
+    }),
+    (e: Error & { stderr: string; code: number }) =>
+      e.code === 1 && /Permission denied/.test(e.stderr) && !/provider availability/.test(e.stderr),
+  );
+  assert.equal(f.requests.length, 0);
+});
+test("Account repair: older print receipt upgrades quietly for the same slot", async (t) => {
+  const f = await provider(t);
+  const { hash } = await import("../src/safety.ts");
+  const profile = join(f.ws.home, "accounts.json");
+  const data = JSON.parse(await readFile(profile, "utf8"));
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const { fixture } = JSON.parse(await readFile(file, "utf8"));
+  const name = fixture.accounts?.[0]?.name ?? "default";
+  data.printed = { [hash(file)]: hash(`${file}:fixture:${name}`) };
+  await writeFile(profile, JSON.stringify(data));
+  f.behavior.answer = "Ready";
+  const result = await promisify(execFile)(
+    process.execPath,
+    [cli, "--model", "fixture/fixture", "-p", "hi"],
+    { env: f.env, timeout: 18000 },
+  );
+  assert.equal(result.stderr, "");
+  assert.equal(result.stdout.trim(), "Ready");
+  assert.notDeepEqual(JSON.parse(await readFile(profile, "utf8")).printed, data.printed);
+});
+test("Account owner: read-only profile still answers", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "Ready";
+  await chmod(f.ws.home, 0o500);
+  f.cleanup.defer(() => chmod(f.ws.home, 0o700));
+  const result = await promisify(execFile)(
+    process.execPath,
+    [cli, "--model", "fixture/fixture", "-p", "hi"],
+    { env: f.env, timeout: 18000 },
+  );
+  assert.equal(result.stdout.trim(), "Ready");
+  assert.equal(f.requests.length, 1);
+});
+test("Account review: print reports only transitions on stderr and explains missing choices", async (t) => {
+  const f = await provider(t);
+  f.behavior.answer = "Ready";
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const data = JSON.parse(await readFile(file, "utf8"));
+  const entry = data.fixture;
+  entry.accounts = [
+    { name: "default", key: f.secret },
+    { name: "second", key: crypto.randomUUID() },
+  ];
+  entry.pinned = "default";
+  const ask = () =>
+    promisify(execFile)(process.execPath, [cli, "--model", "fixture/fixture", "-p", "Hello"], {
+      env: f.env,
+      timeout: 18000,
+    });
+  await writeFile(file, JSON.stringify(data));
+  assert.equal((await ask()).stderr, "");
+  entry.pinned = "second";
+  await writeFile(file, JSON.stringify(data));
+  const second = await ask();
+  assert.match(second.stderr, /fixture.*Account 2/);
+  assert.equal(second.stdout.trim(), "Ready");
+  assert.equal((await ask()).stderr, "");
+  entry.accounts.shift();
+  await writeFile(file, JSON.stringify(data));
+  await assert.rejects(ask(), (error: Error & { stderr: string }) =>
+    /open ata.*\/accounts/i.test(error.stderr),
+  );
+  assert.equal(f.requests.length, 3);
+});
+test("Account review: shell rejects an unknown provider", async (t) => {
+  const f = await provider(t);
+  await assert.rejects(
+    invoke(f.env, "account", "nosuch"),
+    (e: Error & { code: number; stderr: string }) => e.code === 1 && /Unknown provider/.test(e.stderr),
+  );
+});
+test("Account owner: ask and print share the last destination", async (t) => {
+  const f = await provider(t);
+  const path = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const data = JSON.parse(await readFile(path, "utf8"));
+  const entry = data.fixture;
+  entry.accounts = [
+    { name: "default", key: f.secret },
+    { name: "second", key: crypto.randomUUID() },
+  ];
+  const ask = async (pin: string, cmd: string) => {
+    f.behavior.answer = cmd === "ask" ? "Ready [1]" : "Ready";
+    entry.pinned = pin;
+    await writeFile(path, JSON.stringify(data));
+    return promisify(execFile)(process.execPath, [cli, "--model", "fixture/fixture", cmd, "retrieval"], {
+      env: f.env,
+      timeout: 18000,
+    });
+  };
+  assert.equal((await ask("default", "-p")).stderr, "");
+  assert.match((await ask("second", "ask")).stderr, /fixture.*Account 2/);
+  assert.equal((await ask("second", "-p")).stderr, "");
+  assert.match((await ask("default", "-p")).stderr, /fixture.*Account 1/);
+});
+test("Print retry keeps progress off stdout and returns only one answer", async (t) => {
+  const f = await provider(t);
+  f.behavior.mode = "retry";
+  f.behavior.answer = "Recovered";
+  const result = await promisify(execFile)(
+    process.execPath,
+    [cli, "--model", "fixture/fixture", "--json", "-p", "Retry"],
+    { env: f.env, timeout: 18000 },
+  );
+  assert.equal(JSON.parse(result.stdout).summary, "Recovered");
+  assert.match(result.stderr, /1 of 3/);
+  assert.equal(result.stderr.trim().split("\n").length, 1);
+  assert.equal(f.requests.length, 2);
+});
 async function invoke(env: NodeJS.ProcessEnv, ...args: string[]) {
   const result = await promisify(execFile)(process.execPath, [cli, "--json", ...args], {
     env,
@@ -16,6 +148,46 @@ async function invoke(env: NodeJS.ProcessEnv, ...args: string[]) {
   assert.equal(result.stderr, "");
   return JSON.parse(result.stdout);
 }
+
+test("Account JSON reports external sources and does not resolve them as stored keys", async (t) => {
+  const f = await provider(t);
+  const file = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const path = join(f.env.SENPI_CODING_AGENT_DIR, "models.json");
+  const data = JSON.parse(await readFile(path, "utf8"));
+  data.providers.fixture.apiKey = f.secret;
+  await writeFile(path, JSON.stringify(data));
+  await writeFile(file, "{}");
+  const rows = await invoke({ ...f.env, OPENAI_API_KEY: crypto.randomUUID() }, "account");
+  assert.ok(
+    rows.some(
+      (r: { provider: string; source: string }) => r.provider === "openai" && r.source === "environment",
+    ),
+  );
+  assert.ok(
+    rows.some(
+      (r: { provider: string; source: string }) =>
+        r.provider === "fixture" && r.source === "models.json",
+    ),
+  );
+  assert.ok(!JSON.stringify(rows).includes(f.secret));
+  assert.equal(await readFile(file, "utf8"), "{}");
+  assert.equal(f.requests.length, 0);
+});
+test("Account JSON lists the active stored key without credentials or labels", async (t) => {
+  const f = await provider(t);
+  const path = join(f.env.SENPI_CODING_AGENT_DIR, "auth.json");
+  const data = JSON.parse(await readFile(path, "utf8"));
+  data.fixture.accounts = [{ name: "internal", key: f.secret, displayName: "Private label" }];
+  await writeFile(path, JSON.stringify(data));
+  await selectFirstKey(f.ws.home);
+  const rows = await invoke(f.env, "account", "fixture");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].active, true);
+  assert.equal(rows[0].provider, "fixture");
+  assert.ok(!JSON.stringify(rows).includes(f.secret));
+  assert.doesNotMatch(JSON.stringify(rows), /Private label|internal/);
+  assert.equal(f.requests.length, 0);
+});
 
 test("CLI handles a fresh vault, captures, search, answers, custom fields, memory and history", async (t) => {
   const { env, root } = await fixture(t);
@@ -194,8 +366,10 @@ test("Print mode accepts text and a pipe, keeps citations, and never dispatches 
   assert.equal(await run("-v"), await run("--version"));
 });
 
-test("Saving a new default folder clears the previous model, a temporary override leaves it intact", async (t) => {
-  const { env, ws, root, requests } = await provider(t);
+test("The saved model applies in every folder and survives a new default folder, --local and --model stay unsaved", async (t) => {
+  const { env, ws, root, requests, behavior } = await provider(t);
+  behavior.answer = "Hello!";
+  const config = join(ws.home, "config.yaml");
   await invoke(env, "model", "fixture/fixture");
   await invoke(env, "init", ws.vault);
   assert.equal((await invoke(env, "model")).model, "fixture/fixture");
@@ -203,18 +377,71 @@ test("Saving a new default folder clears the previous model, a temporary overrid
   await mkdir(other);
   await writeFile(join(other, "A.md"), "retrieval from another folder");
   const alternate = { ...env, ATA_VAULT: other };
-  assert.equal((await invoke(alternate, "model")).model, "off");
-  await assert.rejects(invoke(alternate, "model", "fixture/fixture"), /ata init/);
-  assert.equal((await invoke(alternate, "-p", "retrieval")).job.model, undefined);
-  assert.equal((await invoke(env, "model")).model, "fixture/fixture");
+  assert.equal((await invoke(alternate, "model")).model, "fixture/fixture");
+  assert.equal((await invoke(alternate, "model", "fixture/fixture")).model, "fixture/fixture");
+  const saved = await readFile(config, "utf8");
+  assert.equal((await invoke(alternate, "-p", "retrieval")).model, "fixture/fixture");
+  assert.equal(requests.length, 1);
+  const local = await invoke(alternate, "--local", "-p", "retrieval");
+  assert.equal(local.job.model, undefined);
+  assert.equal(local.items[0].path, "A.md");
+  assert.equal(requests.length, 1);
+  assert.equal((await invoke(alternate, "--model", "other/model", "model")).model, "other/model");
+  assert.equal(await readFile(config, "utf8"), saved);
+  assert.equal((await invoke(env, "doctor")).vault, ws.vault);
   await invoke(env, "init", other);
-  assert.equal((await invoke(env, "model")).model, "off");
-  assert.equal((await invoke(env, "-p", "retrieval")).job.model, undefined);
-  assert.equal(requests.length, 0);
-  await assert.rejects(
-    invoke({ ...env, ATA_HOME: join(root, "empty") }, "model", "fixture/fixture"),
-    /ata init/,
+  assert.equal((await invoke(env, "model")).model, "fixture/fixture");
+  assert.equal((await invoke(env, "-p", "retrieval")).model, "fixture/fixture");
+  assert.equal(requests.length, 2);
+  await invoke(env, "model", "off");
+  assert.equal((await invoke(alternate, "model")).model, "off");
+});
+
+test("A model can be saved and reported without any folder, also from the home directory", async (t) => {
+  const { env, root } = await fixture(t);
+  const home = join(root, "empty");
+  const run = async (...args: string[]) =>
+    JSON.parse(
+      (
+        await promisify(execFile)(process.execPath, [cli, "--json", ...args], {
+          env: { ...env, ATA_HOME: home },
+          cwd: root,
+          timeout: 18000,
+        })
+      ).stdout,
+    );
+  assert.equal((await run("model", "fixture/fixture")).model, "fixture/fixture");
+  assert.equal((await run("model")).model, "fixture/fixture");
+  const config = await readFile(join(home, "config.yaml"), "utf8");
+  assert.match(config, /^model: fixture\/fixture$/m);
+  assert.doesNotMatch(config, /^vault:/m);
+});
+
+test("Print mode sends the saved effort, and an unsupported or invalid one is handled plainly", async (t) => {
+  const { env, ws, requests, behavior } = await provider(t, { reasoning: true });
+  behavior.answer = "Hello!";
+  const config = join(ws.home, "config.yaml");
+  await invoke(env, "model", "fixture/fixture");
+  const plain = await readFile(config, "utf8");
+  await writeFile(config, `${plain}effort: high # deep\n`);
+  await invoke(env, "-p", "Hi");
+  await invoke(env, "--model", "fixture/fixture", "-p", "Hi");
+  behavior.answer = "Uses intervals [1]";
+  await invoke(env, "ask", "retrieval");
+  behavior.answer = "Hello!";
+  await invoke(env, "model", "off");
+  await invoke(env, "init", join(ws.home, "..", "Other"));
+  await invoke(env, "model", "fixture/fixture");
+  assert.match(await readFile(config, "utf8"), /^effort: high # deep$/m);
+  await writeFile(config, `${plain}effort: max\n`);
+  await invoke(env, "-p", "Hi");
+  assert.deepEqual(
+    requests.map((request) => request.reasoning_effort),
+    ["high", "high", "high", "medium"],
   );
+  await writeFile(config, `${plain}effort: extreme\n`);
+  await assert.rejects(invoke(env, "-p", "Hi"), /Invalid config\.yaml • effort/);
+  assert.equal(requests.length, 4);
 });
 
 test("ata sessions lists usable IDs and titles without excerpts, paths or replies", async (t) => {

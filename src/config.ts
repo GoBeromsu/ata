@@ -4,6 +4,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import Mustache from "mustache";
 import { parse, parseDocument } from "yaml";
 import { z } from "zod";
+import { type Appearance, saveAppearance } from "./language.ts";
 import {
   directory,
   exclusive,
@@ -16,6 +17,7 @@ import {
   subdirectory,
   UserError,
 } from "./safety.ts";
+import type { Effort } from "./senpi.ts";
 
 const field = z.union([
   z.string().max(512),
@@ -84,6 +86,17 @@ export const modelName = z
   .string()
   .max(180)
   .regex(/^[\w.-]+\/[\w:/.-]+$/);
+// Weakest first. The type keeps the names equal to Senpi's.
+export const effortName = z.enum({
+  off: "off",
+  minimal: "minimal",
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: "xhigh",
+  max: "max",
+  persistent: "persistent",
+} satisfies { [Level in Effort]: Level });
 export const configSchema = z
   .strictObject({
     version: z.literal(1),
@@ -98,6 +111,7 @@ export const configSchema = z
       })
       .optional(),
     model: modelName.optional(),
+    effort: effortName.optional(),
     defaultTemplate: templateName,
     templates: z.record(templateName, template),
     limits: z
@@ -154,8 +168,16 @@ export async function configText(home: string) {
   return (await optionalText(join(home, "config.yaml"))) ?? (await defaultFile("config.yaml"));
 }
 
-async function settings(options: Location) {
+async function profileRoot(options: Location) {
   const home = homePath(options);
+  if (await statIfPresent(home)) return realpath(home);
+  const parent = dirname(home);
+  return (await statIfPresent(parent))
+    ? resolve(await realpath(parent), home.slice(parent.length + 1))
+    : home;
+}
+async function settings(options: Location) {
+  const home = await profileRoot(options);
   const config = parseConfig(await configText(home));
   if (options.model) {
     if (!modelName.safeParse(options.model).success)
@@ -167,7 +189,6 @@ async function settings(options: Location) {
 
 export async function conversationOnly(options: Location): Promise<Workspace> {
   const { home, config } = await settings(options);
-  config.model = options.model;
   return { home, config, vault: "", state: join(home, "workspaces", "chat") };
 }
 
@@ -194,15 +215,8 @@ export async function resolveWorkspace(
     if (inferred) return;
     throw new UserError("Keep your Ataraxia profile outside your vault.");
   }
-  // A model configured for one default folder is not consent to transmit another.
   if (config.knowledge && (!saved || vault !== (await realpath(saved).catch(() => undefined))))
     delete config.knowledge;
-  if (
-    config.model &&
-    !options.model &&
-    (!saved || (chosen && vault !== (await realpath(saved).catch(() => undefined))))
-  )
-    delete config.model;
   const state = join(home, "workspaces", hash(vault).slice(0, 24));
   return { home, config, vault, state };
 }
@@ -215,38 +229,28 @@ export async function workspace(options: Location = {}, currentFolder?: string):
 
 export async function updateSetting(
   home: string,
-  change: { vault: string; model?: string } | { model: string | undefined; folder?: string },
+  change: { vault?: string; model?: string; effort?: Effort } | { appearance: Appearance },
 ) {
+  if ("appearance" in change) return saveAppearance(home, change.appearance);
   await directory(home);
   const file = join(home, "config.yaml");
   await exclusive(file, async () => {
     const original = await configText(home);
     const previous = parseConfig(original);
     const doc = parseDocument(original);
-    const saved = previous.vault
-      ? await realpath(resolve(home, previous.vault)).catch(() => undefined)
-      : undefined;
-    if ("vault" in change) {
-      if (previous.model && saved !== change.vault) doc.delete("model");
+    if (change.vault !== undefined) {
+      const saved = previous.vault
+        ? await realpath(resolve(home, previous.vault)).catch(() => undefined)
+        : undefined;
       if (previous.knowledge && saved !== change.vault) doc.delete("knowledge");
       doc.set("vault", change.vault);
-      if (change.model) doc.set("model", modelName.parse(change.model));
-    } else {
-      const folder = change.folder || process.env.ATA_VAULT;
-      if (folder && (!saved || saved !== (await realpath(folder).catch(() => undefined))))
-        throw new UserError(
-          "Select the default folder with ata init first, or use --model for one session.",
-        );
-      if (change.model) {
-        if (!saved)
-          throw new UserError(
-            "Choose a default folder with ata init . first, or use --model for one session.",
-          );
-        if (!modelName.safeParse(change.model).success)
-          throw new UserError("Use ata model provider/id or ata model off.");
-        doc.set("model", change.model);
-      } else doc.delete("model");
     }
+    if (change.model) {
+      if (!modelName.safeParse(change.model).success)
+        throw new UserError("Use ata model provider/id or ata model off.");
+      doc.set("model", change.model);
+    } else if ("model" in change) doc.delete("model");
+    if (change.effort) doc.set("effort", change.effort);
     const next = doc.toString();
     parseConfig(next);
     await replaceOwned(file, next);
@@ -254,7 +258,7 @@ export async function updateSetting(
 }
 
 export async function initialize(options: Location & { vault: string }) {
-  const home = homePath(options);
+  const home = await profileRoot(options);
   const vault = await directory(resolve(options.vault));
   const root = await realpath(home).catch(() => home);
   if (vault === root || vault.startsWith(root + sep) || root.startsWith(vault + sep))

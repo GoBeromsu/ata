@@ -7,6 +7,19 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { fixture } from "./fixture.ts";
 
+// Replacing the synthetic pool also removes the initial sign-in's chosen slot.
+export async function selectFirstKey(home: string) {
+  const { inventory } = await import("../src/accounts.ts");
+  const { runtime } = await import("../src/model-runtime.ts");
+  const signal = AbortSignal.timeout(5000);
+  const list = await inventory(await runtime(signal), { home, provider: "fixture", signal });
+  assert.equal(
+    list.rows.some((row) => row.active),
+    false,
+  );
+  assert.ok(await list.rows[0]?.select());
+}
+
 type Packet = {
   model: string;
   messages: { role: string; content: unknown }[];
@@ -16,6 +29,8 @@ type Packet = {
 const failures: Record<string, { status: number; message: string; type: string }> = {
   unsupported: { status: 400, message: "model_not_found", type: "invalid_request_error" },
   expired: { status: 401, message: "unauthorized", type: "authentication_error" },
+  forbidden: { status: 403, message: "network access denied", type: "permission_error" },
+  malformed: { status: 400, message: "invalid request", type: "invalid_request_error" },
   limited: { status: 429, message: "rate limited", type: "rate_limit_error" },
   unavailable: { status: 503, message: "temporarily unavailable", type: "server_error" },
 };
@@ -26,11 +41,13 @@ export async function provider(
     reasoning?: boolean;
     syntheticKey?: string;
     alternate?: boolean;
+    replyGate?: Promise<void>;
   } = {},
 ) {
   const f = await fixture(t);
   const secret = options.syntheticKey ?? randomUUID();
   const requests: Packet[] = [];
+  const checks: boolean[] = [];
   const authorized: boolean[] = [];
   // Access tokens issued by the OAuth fixture, and the account each request was sent with.
   const tokens = new Map<string, string>();
@@ -38,23 +55,54 @@ export async function provider(
   const behavior = {
     mode: "answer",
     answer: "Retrieved evidence [1]",
+    answerPrefix: [] as string[],
     servedModel: "fixture",
+    retryAfter: "",
+    checkStatus: 200,
+    redirectHits: 0,
+    html: false,
+    cut: () => {},
+    pieces: [] as string[],
+    beforeTool: "",
+    searches: 1,
+    source: 1,
+    stream: (_content: string): void => {
+      throw new Error("No partial response");
+    },
     onStart: () => {},
   };
   const server = createServer(async (req, res) => {
     let raw = "";
+    req.setEncoding("utf8");
     for await (const chunk of req) raw += chunk;
+    if (req.url === "/redirected") {
+      behavior.redirectHits++;
+      return res.end();
+    }
+    if (req.method === "GET" && req.url === "/v1/models") {
+      checks.push(!raw && req.headers.authorization === `Bearer ${secret}`);
+      if (behavior.checkStatus === 302) res.setHeader("Location", "/redirected");
+      if (behavior.html) {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        return res.end("<html>Login</html>");
+      }
+      res.writeHead(behavior.checkStatus, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ data: [] }));
+    }
     const packet = JSON.parse(raw) as Packet;
     requests.push(packet);
     const bearer = req.headers.authorization?.replace(/^Bearer /, "") ?? "";
     accounts.push(tokens.get(bearer));
     authorized.push(bearer === secret || tokens.has(bearer));
     behavior.onStart();
+    if (options.replyGate) await options.replyGate;
     if (behavior.mode === "stall") return;
+    if (behavior.mode === "offline") return res.destroy();
     const failure = failures[behavior.mode === "retry" ? "unavailable" : behavior.mode];
     if (failure) {
       if (behavior.mode === "retry") behavior.mode = "answer";
       const { status, message, type } = failure;
+      if (behavior.retryAfter) res.setHeader("Retry-After", behavior.retryAfter);
       res.writeHead(status, { "Content-Type": "application/json" });
       return res.end(
         JSON.stringify({
@@ -80,22 +128,56 @@ export async function provider(
     const delta = tool
       ? {
           role: "assistant",
-          tool_calls: [
-            {
-              index: 0,
-              id,
-              type: "function",
-              function: search
-                ? { name: "search_notes", arguments: JSON.stringify({ query: "retrieval" }) }
-                : { name: "read_passage", arguments: JSON.stringify({ source: 1 }) },
-            },
-          ],
+          tool_calls: Array.from({ length: search ? behavior.searches : 1 }, (_, index) => ({
+            index,
+            id: index ? `${id}_${index}` : id,
+            type: "function",
+            function: search
+              ? {
+                  name: "search_notes",
+                  arguments: JSON.stringify({ query: index ? `retrieval ${index}` : "retrieval" }),
+                }
+              : { name: "read_passage", arguments: JSON.stringify({ source: behavior.source }) },
+          })),
         }
       : { role: "assistant", content: behavior.answer };
     const response = { id, object: "chat.completion.chunk", created: 1, model: behavior.servedModel };
+    if (behavior.mode === "partial") {
+      behavior.cut = () => res.destroy();
+      behavior.stream = (content: string) => {
+        const choices = [{ index: 0, delta: { content }, finish_reason: null }];
+        res.write(`data: ${JSON.stringify({ ...response, choices })}\n\n`);
+      };
+      for (const content of behavior.pieces) behavior.stream(content);
+      return;
+    }
     for (const data of [
+      ...(tool && behavior.beforeTool
+        ? [
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: "assistant", content: behavior.beforeTool },
+                  finish_reason: null,
+                },
+              ],
+            },
+          ]
+        : []),
+      ...(tool ? [] : behavior.answerPrefix).map((content) => ({
+        choices: [{ index: 0, delta: { content }, finish_reason: null }],
+      })),
       { choices: [{ index: 0, delta, finish_reason: null }] },
-      { choices: [{ index: 0, delta: {}, finish_reason: tool ? "tool_calls" : "stop" }] },
+      {
+        choices: [
+          {
+            index: 0,
+            delta: {},
+            finish_reason: tool ? "tool_calls" : behavior.mode === "length" ? "length" : "stop",
+          },
+        ],
+      },
       {
         choices: [],
         usage: {
@@ -142,7 +224,7 @@ export async function provider(
   const { getAgentDir } = await import("@code-yeongyu/senpi");
   assert.equal(getAgentDir(), f.env.SENPI_CODING_AGENT_DIR);
   let prompts = 0;
-  await login("fixture", true, AbortSignal.timeout(5000), {
+  await login("fixture", true, AbortSignal.timeout(5000), f.ws.home, {
     async prompt() {
       prompts++;
       return secret;
@@ -157,5 +239,5 @@ export async function provider(
   );
   f.ws.config.model = "fixture/fixture";
   f.ws.config.limits.seconds = 7;
-  return { ...f, secret, requests, authorized, accounts, tokens, behavior, baseUrl };
+  return { ...f, secret, requests, authorized, accounts, tokens, behavior, baseUrl, checks };
 }

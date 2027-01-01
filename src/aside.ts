@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { clean, redact, UserError } from "./safety.ts";
+import { clean, RejectedQuestion, redact, UserError } from "./safety.ts";
 
 export const asideDocs = "https://docs.aside.com/help/developers";
 const sessionId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/);
@@ -32,7 +32,11 @@ function request(input: string) {
   )
     throw new UserError(invalid);
   if (prompt.length > 4000 || clean(prompt) !== prompt || redact(prompt) !== prompt)
-    throw new UserError("Enter an Aside request without credentials (up to 4000 characters).");
+    throw new RejectedQuestion(
+      "Enter an Aside request without credentials (up to 4000 characters).",
+      prompt,
+      4000,
+    );
   return { id, prompt };
 }
 
