@@ -10,6 +10,9 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { lexMarkdownTokens } from "@earendil-works/pi-tui/dist/components/markdown.js";
+import { tokenSource } from "@earendil-works/pi-tui/dist/components/markdown-source.js";
+import { rangeAt } from "@earendil-works/pi-tui/dist/source-ranges.js";
 import wrap from "wrap-ansi";
 import { type AsideResult, asideDocs } from "../aside.ts";
 import { type AuditItem, type AuditReport, formatFindings } from "../audit.ts";
@@ -447,34 +450,61 @@ export function browserPage(result: AsideResult, t: Translate): Page {
   return { title: "Aside", text: result.text, details: `/aside exec --session ${result.id} <prompt>` };
 }
 
-// Every fenced block of a Markdown text: its lines as written and where they are.
-function fences(text: string) {
-  const blocks: { from: number; to: number; lines: string[]; open?: boolean }[] = [];
-  let open: { closes: RegExp; strip: RegExp; from: number; lines: string[] } | undefined;
-  const lines = text.split("\n");
-  for (const [i, line] of lines.entries()) {
-    if (open) {
-      const body = line.replace(open.strip, "");
-      if (!open.closes.test(body)) open.lines.push(body);
-      else {
-        blocks.push({ from: open.from, to: i + 1, lines: open.lines });
-        open = undefined;
+type MarkdownToken = ReturnType<typeof lexMarkdownTokens>[number];
+// Every code block pi-tui will frame, in order, with the columns it has inside its lists and quotes.
+function* codeTokens(
+  tokens: MarkdownToken[],
+  width: number,
+  depth = 0,
+): Generator<{ token: MarkdownToken & { text: string; lang?: string }; width: number }> {
+  for (const token of tokens) {
+    if (token.type === "code") yield { token: token as MarkdownToken & { text: string }, width };
+    else if (token.type === "blockquote") yield* codeTokens(token.tokens ?? [], width - 2);
+    else if (token.type === "list")
+      for (const [i, item] of (token.items as { task?: boolean; tokens: MarkdownToken[] }[]).entries()) {
+        const mark = token.ordered ? `${(Number(token.start) || 0) + i}. ` : "- ";
+        const room = width - 4 * depth - mark.length - (item.task ? 4 : 0);
+        for (const child of item.tokens)
+          yield* child.type === "list"
+            ? codeTokens([child], width, depth + 1)
+            : codeTokens([child], room);
       }
-      continue;
-    }
-    const start = /^((?:[ \t]*>)*)([ \t]*)(\x60{3,}|~{3,})(.*)$/.exec(line);
-    const [, quotes = "", indent = "", mark = "", info = ""] = start ?? [];
-    if (!start || (mark.startsWith("\x60") && info.includes("\x60"))) continue;
-    const depth = quotes.split(">").length - 1;
-    const strip = new RegExp(`^(?:[ \\t]*> ?){${depth}}[ \\t]{0,${indent.length}}`);
-    const closes = new RegExp(`^ {0,3}${mark[0]}{${mark.length},}[ \\t]*$`);
-    open = { closes, strip, from: i, lines: [] };
   }
-  if (open) blocks.push({ from: open.from, to: lines.length, lines: open.lines, open: true });
+}
+
+// The code blocks of a Markdown text as the parser that draws them sees them:
+// the code as it was written, and the lines the block takes.
+function fences(text: string) {
+  const blocks: { from: number; to: number; code: string; open: boolean }[] = [];
+  const line = (at: number) => text.slice(0, at).split("\n").length - 1;
+  for (const { token } of codeTokens(lexMarkdownTokens(text, { collectSources: true }), 0)) {
+    const source = tokenSource(token);
+    if (!source) continue;
+    const raw = source.raw.text.trimEnd();
+    const start = rangeAt(source.raw.ranges, 0)?.start ?? 0;
+    const end = rangeAt(source.raw.ranges, raw.length - 1)?.end ?? start;
+    let code = "";
+    for (let i = 0; i < token.text.length; ) {
+      const range = source.text && rangeAt(source.text.ranges, i);
+      // The parser reads a tab as three spaces. One that is still whole is a tab again.
+      const tab =
+        range &&
+        text.slice(range.start, range.end) === "\t" &&
+        [1, 2].every(
+          (n) => rangeAt(source.text?.ranges ?? source.raw.ranges, i + n)?.start === range.start,
+        );
+      code += tab ? "\t" : token.text[i];
+      i += tab ? 3 : 1;
+    }
+    const mark = /^ {0,3}(\x60{3,}|~{3,})/.exec(raw)?.[1];
+    const last = raw.includes("\n") ? raw.slice(raw.lastIndexOf("\n") + 1).trim() : "";
+    const closed = !mark || (last.startsWith(mark) && !last.replaceAll(mark[0] ?? "", ""));
+    blocks.push({ from: line(start), to: line(end) + 1, code, open: !closed });
+  }
   return blocks;
 }
-// What /copy code offers: the text between the fences, byte for byte.
-export const codeBlocks = (text: string) => fences(text).map((block) => block.lines.join("\n"));
+// What /copy code offers: the code inside each frame, byte for byte.
+export const codeBlocks = (text: string) => fences(text).map((block) => block.code);
 
 // pi-tui shrinks a table that is too wide until words are cut. Such a table is
 // written as one record per row, which reads at any width.
@@ -504,17 +534,18 @@ function* records(text: string, width: number, links: boolean) {
   const lines = text.split("\n");
   const starts = [0];
   for (const line of lines) starts.push((starts.at(-1) ?? 0) + line.length + 1);
-  const fenced = fences(text);
+  let fenced: ReturnType<typeof fences> | undefined;
   for (let i = 0; i < lines.length - 1; i++) {
+    const head = lines[i] ?? "";
+    if (!head.includes("|") || !rule.test(lines[i + 1] ?? "")) continue;
+    const names = cells(head);
+    if (names.length !== cells(lines[i + 1] ?? "").length) continue;
+    fenced ??= fences(text);
     const block = fenced.find((row) => i >= row.from && i < row.to);
     if (block) {
       i = block.to - 1;
       continue;
     }
-    const head = lines[i] ?? "";
-    if (!head.includes("|") || !rule.test(lines[i + 1] ?? "")) continue;
-    const names = cells(head);
-    if (names.length !== cells(lines[i + 1] ?? "").length) continue;
     let end = i + 2;
     while (end < lines.length && lines[end]?.trim() && lines[end]?.includes("|")) end++;
     const rows = lines.slice(i + 2, end).map(cells);
@@ -527,12 +558,13 @@ function* records(text: string, width: number, links: boolean) {
     yield {
       start: starts[i] ?? 0,
       end: (starts[end - 1] ?? 0) + (lines[end - 1]?.length ?? 0),
-      text: rows
+      // A table without rows yet still shows its column names.
+      text: (rows.length ? rows : [names.map(() => "")])
         .map((row) =>
           names
             .map((name, n) => {
               const label = !name || /[*_\x60[]/.test(name) ? name : `**${name}**`;
-              return `${indent}${label ? `${label}: ` : ""}${row[n] || "—"}`;
+              return `${indent}${label ? `${label}: ` : ""}${row[n] || (rows.length ? "—" : "")}`.trimEnd();
             })
             .join("  \n"),
         )
@@ -591,15 +623,26 @@ function web(address: string) {
   return url;
 }
 const site = (url: URL) => url.hostname.replace(/^www\./, "");
-// The host a label claims to lead to, when the label is an address or a bare domain.
-function claimed(label: string) {
-  const text = label.trim();
-  const address = /^https?:\/\//i.test(text)
-    ? text
-    : /^[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.\p{L}{2,}(?:[:/?#]\S*)?$/u.test(text)
-      ? `https://${text}`
-      : "";
-  return URL.canParse(address) ? site(new URL(address)) : undefined;
+// Endings of file and project names. The first kind is no top-level domain; the second is also one.
+const FILE =
+  /\.(?:jsx?|tsx?|mjs|cjs|json|ya?ml|toml|html?|css|txt|csv|pdf|xml|java|go|rb|php|cpp|hpp|ipynb|lock|docx?|xlsx?|pptx?|png|jpe?g|gif|svg)$/i;
+const FILE_OR_HOST = /\.(?:md|sh|py|rs|pl|cc|so|ps|zip|mov)$/i;
+// Whether a label names a host, as an address or a bare domain, other than the one it leads to.
+function misleading(label: string, url: URL) {
+  const words = label.trim().split(/\s+/);
+  return words.some((word) => {
+    const text = word.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, "");
+    let address = text;
+    if (!/^https?:\/\//i.test(text)) {
+      if (!/^[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.\p{L}{2,}(?:[:/?#]\S*)?$/u.test(text)) return false;
+      if (FILE.test(text) && !text.includes("/")) return false;
+      // README.md is a file when it is part of a title or the address ends with it.
+      if (FILE_OR_HOST.test(text) && (words.length > 1 || url.pathname.endsWith(`/${text}`)))
+        return false;
+      address = `https://${text}`;
+    }
+    return URL.canParse(address) && site(new URL(address)) !== site(url);
+  });
 }
 
 // Senpi colors code with its own dark or light theme, and washes a language
@@ -668,14 +711,32 @@ function linked(rows: string[]) {
   });
 }
 
+// The first characters of a row with the colors written before each of them.
+const leading = (row: string, n: number) =>
+  new RegExp(`^(?:(?:${"\x1b"}\\[[\\d;]*m)*[^${"\x1b"}]){${n}}`).exec(row)?.[0] ?? "";
+
 type Wrapped = Map<string, { line: string; lead: number; texts: string[] }>;
 function bodyLines(body: string, w: number, p: Colors) {
   const source = redact(body);
   const { text, restore, edits } = prepare(source, w, p.links);
   const wrapped: Wrapped = new Map();
+  // pi-tui does not say how wide a block may be inside a list or a quote, and it draws equal
+  // code once for every place. The narrowest place of each code and language fits them all.
+  let places: { widths: Map<string, number>; least: number } | undefined;
+  function within(key: string) {
+    if (!places) {
+      places = { widths: new Map(), least: w };
+      for (const { token, width } of codeTokens(lexMarkdownTokens(text), w)) {
+        for (const name of [`code:${token.text}`, `lang:${token.lang ?? ""}`])
+          places.widths.set(name, Math.min(width, places.widths.get(name) ?? w));
+        places.least = Math.min(places.least, width);
+      }
+    }
+    return places.widths.get(key) ?? places.least;
+  }
   // A code line wider than the frame continues under its own indentation.
-  function hang(line: string) {
-    const room = Math.max(4, w - FIRST.length);
+  function hang(line: string, width: number) {
+    const room = Math.max(4, width - FIRST.length);
     if (visibleWidth(line) <= room) return line;
     const plain = stripTerminalSequences(line);
     const indent = visibleWidth(/^ */.exec(plain)?.[0] ?? "");
@@ -716,9 +777,7 @@ function bodyLines(body: string, w: number, p: Colors) {
         if (!p.links) return p.quiet(suffix);
         const written = suffix.slice(2, -1);
         const url = web(restore(written));
-        const host = claimed(label);
-        const honest =
-          url && !(host && host !== site(url) && !url.pathname.endsWith(`/${label.trim()}`));
+        const honest = url && !misleading(label, url);
         const note = `${NOTE}${encodeURIComponent(label)};${honest ? encodeURIComponent(url.href) : ""}${BEL}`;
         if (honest) return note;
         if (!url) return note + p.quiet(suffix);
@@ -736,11 +795,16 @@ function bodyLines(body: string, w: number, p: Colors) {
       codeBlockBorder(fence) {
         framed = !framed;
         const language = fence.slice(3).trim().split(/\s+/)[0];
-        return framed ? `╭─${language ? ` ${clipped(language, w - 3)}` : ""}` : "╰─";
+        return framed
+          ? `╭─${language ? ` ${clipped(language, Math.max(1, within(`lang:${fence.slice(3)}`) - 3))}` : ""}`
+          : "╰─";
       },
       // Plain text: pi-tui matches a code row to its source line by this length.
       codeBlockIndent: FIRST,
-      highlightCode: (code, lang) => colored(code, lang?.trim().split(/\s+/)[0], p).map(hang),
+      highlightCode(code, lang) {
+        const width = within(`code:${code}`);
+        return colored(code, lang?.trim().split(/\s+/)[0], p).map((line) => hang(line, width));
+      },
       quote: p.quiet,
       quoteBorder: p.line,
       hr: p.line,
@@ -757,7 +821,10 @@ function bodyLines(body: string, w: number, p: Colors) {
   // Color each frame ata drew: a top row, code rows and a bottom row in one column.
   const frames: Frame[] = [];
   for (let top = 0; top < lines.length; top++) {
-    const indent = /^( *)╭─/.exec(stripTerminalSequences(lines[top] ?? ""))?.[1]?.length;
+    // Before the frame: the indentation, quote bars and list marks it sits in.
+    const indent = /^((?: |│ |- |\d+\. |\[[ x]\] )*)╭─/.exec(
+      stripTerminalSequences(lines[top] ?? ""),
+    )?.[1]?.length;
     if (indent === undefined) continue;
     const inner = (row: number) => stripTerminalSequences(lines[row] ?? "").slice(indent);
     let bottom = top + 1;
@@ -765,10 +832,12 @@ function bodyLines(body: string, w: number, p: Colors) {
     if (!inner(bottom).startsWith("╰─")) continue;
     for (let row = top; row <= bottom; row++) {
       const mark = inner(row).slice(0, row === top || row === bottom ? 2 : 1);
-      const rest = (lines[row] ?? "").slice((lines[row] ?? "").indexOf(mark) + mark.length);
+      const line = lines[row] ?? "";
+      const before = leading(line, indent);
+      const rest = line.slice(before.length + leading(line.slice(before.length), mark.length).length);
       // The mark of a continued line is brighter than the frame, so a wrap is not read as a new line.
       const tone = mark === CONTINUED[0] ? p.quiet : p.mist;
-      lines[row] = spaces(indent) + p.well(tone(mark) + (row === top ? p.quiet(rest) : rest));
+      lines[row] = before + p.well(tone(mark) + (row === top ? p.quiet(rest) : rest));
     }
     frames.push({ top, bottom, indent });
     top = bottom;
@@ -854,7 +923,10 @@ export function show(page: Page, width: number, p: Colors, t: Translate) {
 // While an answer arrives, a fence line that is still being written would
 // show as backticks and then as half a label. It appears once its line is complete.
 const settled = (live: string) =>
-  live.replace(/(^|\n) {0,3}(?:\x60{1,2}|~{1,2}|(?:\x60{3,}|~{3,})[^\n]*)$/, "$1");
+  live.replace(
+    /(^|\n)((?:[ \t>]|[-+*][ \t]|\d{1,9}[.)][ \t])*)(?:\x60{1,2}|~{1,2}|(?:\x60{3,}|~{3,})[^\n]*)$/,
+    (_, start: string, before: string) => start + (/[^\s>]/.test(before) ? before : ""),
+  );
 
 const frames = new WeakMap<
   Chat,
@@ -891,6 +963,12 @@ function inOrder(chat: Chat, pending = activePending(chat)) {
       ("position" in a ? (a.position ?? a.at) : a.at) - ("position" in b ? (b.position ?? b.at) : b.at),
   );
 }
+// Every text that may hold code for /copy code: the answers, and what arrived of one that was stopped.
+export const answerTexts = (chat: Chat) =>
+  inOrder(chat).flatMap((turn) => {
+    const text = "reply" in turn ? replyText(turn.reply) : turn.stopped ? turn.fragment : undefined;
+    return text ? [text] : [];
+  });
 // The conversation as text for /copy all: each question quoted, each answer as it was written.
 export function conversationText(chat: Chat) {
   return inOrder(chat)
@@ -956,8 +1034,11 @@ export function conversation(
     const kept = lines.slice(0, 3);
     // A code block left open by the cut would draw the notice as code.
     const cut = markdown ? fences(kept.join("\n")).find((block) => block.open) : undefined;
-    if (cut?.lines.length) kept.push((kept[cut.from] ?? "").replace(/(\x60{3,}|~{3,}).*$/, "$1"));
-    else if (cut) kept.length = cut.from;
+    if (cut && cut.from < kept.length - 1) {
+      // The closing fence stands in the same quote or list item as the opening one.
+      const [, before = "", mark = ""] = /^(.*?)(\x60{3,}|~{3,})/.exec(kept[cut.from] ?? "") ?? [];
+      kept.push(before.replace(/[^\s>]/g, " ") + mark);
+    } else if (cut) kept.length = cut.from;
     return `${kept.join("\n")}\n${t(`… +${n}줄 (Ctrl+O 펼치기)`, `… +${n} lines (Ctrl+O to expand)`)}`;
   }
   function user(question: string) {

@@ -15,10 +15,11 @@ import { type TestContext, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { TerminalScreen, TerminalSession } from "@earendil-works/pi-pty";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { resolveSourceSelection } from "@earendil-works/pi-tui/dist/selection-source.js";
 import type { Chat } from "../src/chat.ts";
 import { cover, hud, palette } from "../src/terminal/design.ts";
 import { highlights } from "../src/terminal/find.ts";
-import { conversation, help, show } from "../src/terminal/views.ts";
+import { answerTexts, codeBlocks, conversation, help, show } from "../src/terminal/views.ts";
 import { draftClock, readingTime } from "./draft-clock.ts";
 import { fixture } from "./fixture.ts";
 import { provider } from "./provider.ts";
@@ -2756,6 +2757,189 @@ test("Code block: a folded answer never draws its fold notice as code", () => {
     );
     assert.ok(open.some((row) => row.endsWith("line 13")));
   }
+});
+
+// Places a code block can stand in: what leads its first line and every line after it.
+const nests: [string, string, string][] = [
+  ["bullet", "- ", "  "],
+  ["numbered", "1. ", "   "],
+  ["task", "- [x] do\n\n  ", "  "],
+  ["nested", "- a\n  - b\n    - ", "      "],
+  ["quote", "> ", "> "],
+  ["list in a quote", "> 1. ", ">    "],
+  ["quote in a list", "- > ", "  > "],
+];
+const answered = (text: string) =>
+  ({
+    turns: [{ query: "Q", at: 1, sources: [], reply: { content: [{ type: "text", text }] } }],
+  }) as unknown as Chat;
+
+test("Code block: a long line stays in its frame inside lists and quotes, and drags as written", () => {
+  const code = `if ready:\n    total = add(${Array.from({ length: 16 }, (_, i) => `value_${i}`).join(", ")})\n    done()`;
+  for (const [name, first, next] of nests)
+    for (const width of [50, 80, 120]) {
+      const inner = code.replaceAll("\n", `\n${next}`);
+      const text = `Top\n\n${first}${fence}python\n${next}${inner}\n${next}${fence}\n\nEnd`;
+      const raw = conversation(answered(text), "", "", true, width, palette(false, 3), english);
+      const rows = grid(raw);
+      const state = `${name} ${width}\n${rows.join("\n")}`;
+      assert.ok(
+        raw.every((row) => visibleWidth(row) <= width),
+        state,
+      );
+      const top = rows.findIndex((row) => row.includes("╭─ python"));
+      const bottom = rows.findIndex((row) => row.includes("╰─"));
+      const left = (rows[top] ?? "").indexOf("╭");
+      const body = rows.slice(top + 1, bottom).map((row) => row.slice(left));
+      assert.ok(body.length > 3 || width === 120, state);
+      assert.ok(
+        body.every((row) => /^[│┆] /.test(row)),
+        state,
+      );
+      const whole = body.map((row) =>
+        row.startsWith("┆") ? row.slice(2).trimStart() : `\n${row.slice(2)}`,
+      );
+      assert.equal(whole.join("").replace(/\s/g, ""), code.replace(/\s/g, ""), state);
+      // The background covers the code in every place.
+      assert.ok(
+        raw.slice(top, bottom + 1).every((row) => row.includes("\x1b[48;")),
+        state,
+      );
+      // A drag over the code copies the answer's own text, one row or all of them.
+      const rowsOf = (from: number, to: number) =>
+        Array.from({ length: to - from }, (_, i) => ({
+          row: from + i,
+          start: i ? 0 : left + 2,
+          end: (rows[from + i] ?? "").length,
+        }));
+      assert.deepEqual(resolveSourceSelection(raw, rowsOf(top + 1, bottom)), { text: inner }, state);
+      for (let row = top + 1; row < bottom; row++) {
+        const picked = resolveSourceSelection(raw, rowsOf(row, row + 1));
+        assert.ok(picked && "text" in picked, state);
+        assert.equal(picked.text.trim(), (rows[row] ?? "").slice(left + 2).trim(), state);
+      }
+    }
+});
+
+test("/copy code offers the code of every frame on screen, in the same order", () => {
+  const texts: [string, string[]][] = [
+    [`1. ${fence}bash\n   npm install\n   ${fence}\n2. Then run it.`, ["npm install"]],
+    [`- ${fence}\n  a\n\n  \tb\n  ${fence}`, ["a\n\n\tb"]],
+    [`> ${fence}make\n> all:\n> \tcc x.c\n>     four\n> ${fence}`, ["all:\n\tcc x.c\n    four"]],
+    [`- a\n  ${fence}\n  left open\n\nAfter the list`, ["left open"]],
+    [`> ${fence}\n> left open\n\nAfter the quote`, ["left open"]],
+    [`<!--\n${fence}\nhidden\n${fence}\n-->\n\n${fence}\nshown\n${fence}`, ["shown"]],
+    [`${fence}${"\x60"}md\n${fence}sh\nls\n${fence}\n${fence}${"\x60"}`, [`${fence}sh\nls\n${fence}`]],
+    [`~~~\n${fence}\n~~~\n\ntext\n\n${fence}sh\n  a  \n\n\tb\n`, [fence, "  a  \n\n\tb"]],
+    ["Indented:\n\n    one\n    \ttwo\n\nEnd", ["one\n\ttwo"]],
+    [`${fence}\n${fence}`, [""]],
+    ["No code, only \x60inline\x60.", []],
+  ];
+  for (const [text, expected] of texts) {
+    assert.deepEqual(codeBlocks(text), expected, text);
+    const rows = grid(drawn(text));
+    const shown: string[] = [];
+    let left = -1;
+    for (const row of rows) {
+      if (left < 0 && /^[\s│\d.-]*╭─/.test(row)) {
+        left = row.indexOf("╭");
+        shown.push("");
+      } else if (left >= 0 && row.slice(left).startsWith("╰─")) left = -1;
+      else if (left >= 0) shown.push(`${shown.pop() ?? ""}${row.slice(left + 2)}\n`);
+    }
+    assert.deepEqual(
+      shown.map((code) => code.trimEnd()),
+      expected.map((code) => code.replaceAll("\t", "   ").replace(/ +$/gm, "").trimEnd()),
+      rows.join("\n"),
+    );
+  }
+  // What arrived of a stopped answer counts too, in the order of the questions.
+  const chat = {
+    turns: [{ query: "A", at: 1, sources: [], reply: { content: [{ type: "text", text: "first" }] } }],
+    unanswered: [
+      { id: "s", query: "B", at: 2, stopped: true, cancelled: true, fragment: `${fence}\nhalf` },
+      { id: "f", query: "C", at: 3, fragment: "still arriving" },
+    ],
+  } as unknown as Chat;
+  assert.deepEqual(answerTexts(chat).flatMap(codeBlocks), ["half"]);
+  assert.equal(answerTexts(chat)[0], "first");
+});
+
+test("Code block: a fence inside a list or quote is never half drawn, folded or arriving", () => {
+  for (const [name, first, next] of nests) {
+    const full = `Top\n\n${first}${fence}sh\n${next}npm install\n${next}${fence}\n\nEnd`;
+    for (let end = 1; end <= full.length; end++) {
+      const rows = grid(
+        conversation(
+          { turns: [] },
+          "Question",
+          full.slice(0, end),
+          false,
+          60,
+          palette(false, 3),
+          english,
+        ),
+      );
+      const state = `${name} ${end}\n${rows.join("\n")}`;
+      assert.ok(!rows.some((row) => row.includes("\x60")), state);
+      assert.equal(
+        rows.filter((row) => row.includes("╭─")).length,
+        rows.filter((row) => row.includes("╰─")).length,
+        state,
+      );
+    }
+    const code = Array.from({ length: 14 }, (_, i) => `${next}line ${i}`).join("\n");
+    const rows = grid(
+      conversation(
+        answered(`${first}${fence}sh\n${code}\n${next}${fence}`),
+        "",
+        "",
+        false,
+        80,
+        palette(false, 3),
+        english,
+      ),
+    );
+    const notice = rows.findIndex((row) => row.includes("… +"));
+    const bottom = rows.findIndex((row) => row.includes("╰─"));
+    assert.ok(notice > bottom, rows.join("\n"));
+    assert.doesNotMatch(rows[notice] ?? "", /│ … \+.*│|┆/);
+  }
+});
+
+test("Wrapping: a table too wide for the screen keeps its column names before its first row arrives", () => {
+  const head = "| Internationalization | Troubleshooting | Responsibilities |\n|---|---|---|";
+  const rows = grid(drawn(head, 30)).join("\n");
+  for (const name of ["Internationalization", "Troubleshooting", "Responsibilities"])
+    assert.ok(rows.includes(name), rows);
+  assert.doesNotMatch(rows, /—/);
+});
+
+test("Links: a label with another host in any form shows the real address, and a file name does not", () => {
+  for (const label of [
+    "bank.example",
+    "//bank.example",
+    "(bank.example)",
+    "Sign in at bank.example now",
+    "https://bank.example",
+  ]) {
+    const rows = drawn(`[${label}](https://evil.example/bank.example)`, 120, { links: true });
+    assert.deepEqual(
+      hyperlinks(rows).map((link) => link.text),
+      ["https://evil.example/bank.example"],
+      label,
+    );
+  }
+  for (const [label, href] of [
+    ["Node.js", "https://nodejs.org/"],
+    ["next.js", "https://nextjs.org/docs"],
+    ["How to write README.md files", "https://docs.example/readme"],
+    ["install.sh", "https://files.example/install.sh"],
+    ["Sign in at bank.example", "https://www.bank.example/login"],
+  ] as const)
+    assert.deepEqual(hyperlinks(drawn(`[${label}](${href})`, 120, { links: true })), [
+      { url: href, text: label },
+    ]);
 });
 
 // Each hyperlink a row writes: its address and the text it covers. A row never leaves one open.

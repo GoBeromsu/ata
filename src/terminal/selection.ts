@@ -70,7 +70,7 @@ type Row = SourceLine | null | undefined;
 // wrapped under its own indentation is found again in the text under the fence.
 function wrappedCode(rows: Row[], texts: string[], prepared: string, { frames, wrapped }: Answer) {
   for (const { top, bottom, indent } of frames) {
-    const fence = rows[top]?.ranges.spans.find((span) => span.source)?.source;
+    const fence = rows[top]?.ranges.spans.find((span) => span.source && span.offset >= indent)?.source;
     if (!fence) continue;
     let start = fence.end + 1;
     for (let row = top + 1; row < bottom; ) {
@@ -93,7 +93,7 @@ function wrappedCode(rows: Row[], texts: string[], prepared: string, { frames, w
         for (const [n, text] of entry.texts.entries()) {
           const found = entry.line.indexOf(text, cursor);
           const line = rows[row + n];
-          const hole = line?.ranges.spans.find((span) => span.source === null);
+          const hole = line?.ranges.spans.find((span) => span.source === null && span.offset >= indent);
           if (found < 0 || !line || !hole) break;
           cursor = found + text.length;
           const range = { start: at(base + found), end: at(base + cursor) };

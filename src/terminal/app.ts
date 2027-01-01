@@ -102,6 +102,7 @@ import { ChatTerminal } from "./selection.ts";
 import { tab } from "./tab.ts";
 import { anchorView } from "./transcript.ts";
 import {
+  answerTexts,
   browserPage,
   codeBlocks,
   commands,
@@ -1372,7 +1373,7 @@ export async function terminal(options: Options, signal: AbortSignal) {
       text = conversationText(room.chat);
       done = t("대화 전체를 복사했습니다.", "Copied the conversation.");
     } else if (kind === "code") {
-      const blocks = (result ? [result] : answers).flatMap(codeBlocks);
+      const blocks = (result ? [result] : answerTexts(room.chat)).flatMap(codeBlocks);
       text = pick(blocks);
       done =
         n === 1
@@ -1401,6 +1402,8 @@ export async function terminal(options: Options, signal: AbortSignal) {
         );
     }
     if (!text) {
+      if (text === "" && kind === "code")
+        message = t("이 코드 블록은 비어 있습니다.", "That code block is empty.");
       message ||= t("아직 복사할 답변이 없습니다.", "Nothing to copy yet.");
       return refresh();
     }
